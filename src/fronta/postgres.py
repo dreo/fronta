@@ -587,7 +587,7 @@ class PostgresStore:
             "metadata": task.metadata_json,
         }
         deadline = time.monotonic() + self.settings.statement_timeout_s
-        cur = conn.cursor(row_factory=tuple_row)  # the caller's connection may return dicts
+        cur = conn.cursor(row_factory=tuple_row)  # not the caller's: it may fail on our columns
         while True:
             try:
                 await cur.execute(_ENQUEUE, params)
@@ -597,7 +597,7 @@ class PostgresStore:
             rec = await cur.fetchone()
             if rec is not None:
                 if notify:
-                    await conn.execute(
+                    await cur.execute(
                         "SELECT pg_notify('fronta_wake', %s), pg_notify('fronta_feed', 'queued')",
                         (task.type,),
                     )

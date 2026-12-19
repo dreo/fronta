@@ -8,7 +8,7 @@ from typing import Any
 
 import psycopg
 import pytest
-from psycopg.rows import dict_row
+from psycopg.rows import dict_row, namedtuple_row
 
 from fronta import (
     Client,
@@ -257,13 +257,14 @@ async def test_the_client_of_a_handler_uses_the_workers_own_caps(client, dsn, ru
     assert (await client.get_task(big)).state is not State.FAILED
 
 
+@pytest.mark.parametrize("factory", [dict_row, namedtuple_row])
 @pytest.mark.parametrize("autocommit", [True, False])
-async def test_enqueue_accepts_a_caller_connection_that_returns_dicts(
-    client, conn, dsn, autocommit
+async def test_enqueue_accepts_any_row_factory_of_the_caller(
+    client, conn, dsn, autocommit, factory
 ):
     await publish(client, conn, sleep_task)
     async with await psycopg.AsyncConnection.connect(
-        dsn, autocommit=autocommit, row_factory=dict_row
+        dsn, autocommit=autocommit, row_factory=factory
     ) as caller:
         task_id = await client.bind(caller).enqueue(sleep_task, In(), key="k")
         assert await client.bind(caller).enqueue(sleep_task, In(), key="k") == task_id

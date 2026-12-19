@@ -27,7 +27,8 @@ is now 2 and older workers cannot claim from it.
   attempt when the old one ends. Before, the new attempt was not renewed or counted: its lease
   expired, its outcome was rejected, and the retries of the task could be used up the same way.
 - `enqueue(..., conn=conn)` works on connections with any row factory. With `dict_row` in
-  autocommit mode it stored the task and then raised `KeyError`, so a retry stored it twice.
+  autocommit mode, and with `namedtuple_row` in a transaction, it stored the task and then raised
+  an error, so a retry stored it twice.
 - A result that PostgreSQL refuses fails only its own task (`ResultSerializationError`, no retry).
   Before, every outcome in the same completion batch was lost and charged as an expired lease.
 - A claim no longer locks queued rows of published types that its worker does not accept. Such
