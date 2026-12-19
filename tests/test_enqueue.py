@@ -8,6 +8,7 @@ from typing import Any
 
 import psycopg
 import pytest
+from psycopg.rows import dict_row
 
 from fronta import (
     ConfigurationError,
@@ -263,3 +264,15 @@ async def test_worker_context_enqueue_uses_the_workers_own_caps(conn, dsn, setti
         await wait_until(lambda: _is(conn, parent_id, State.SUCCEEDED))
     assert (await store.get_task(conn, parent_id)).result == "capped"  # ... unlike the worker
     assert (await store.get_task(conn, big)).state is not State.FAILED
+
+
+@pytest.mark.parametrize("autocommit", [True, False])
+async def test_enqueue_accepts_a_caller_connection_that_returns_dicts(conn, dsn, autocommit):
+    await publish(conn, sleep_task)
+    async with await psycopg.AsyncConnection.connect(
+        dsn, autocommit=autocommit, row_factory=dict_row
+    ) as caller:
+        task_id = await sleep_task.enqueue(In(), conn=caller, key="k")
+        assert await sleep_task.enqueue(In(), conn=caller, key="k") == task_id
+    assert (await (await conn.execute("SELECT id FROM fronta.tasks")).fetchall()) == [(task_id,)]
+    await runtime.close_hints()

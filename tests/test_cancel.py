@@ -110,7 +110,7 @@ async def test_delayed_cancel_hint_does_not_stop_a_requeued_attempt(conn, settin
         await wait_until(lambda: _state(conn, task_id, State.CANCELLED))
         await store.requeue(conn, task_id)
         await asyncio.wait_for(second_started.wait(), 5)
-        attempt = worker.attempts[task_id]
+        [attempt] = [a for a in worker.attempts.values() if a.row.id == task_id]
         renewed = attempt._renewed_at
         worker._on_notify(store.CANCEL_CHANNEL, str(task_id))
 

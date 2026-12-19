@@ -72,7 +72,6 @@ def db() -> None:
 
 @db.command("init")
 @click.option("--dsn", envvar="FRONTA_DSN", required=True, help="PostgreSQL DSN (or FRONTA_DSN).")
-@click.option("--prune", is_flag=True, help="Drop older claim functions after their workers stop.")
 @click.option(
     "--timeout",
     default=300.0,
@@ -81,7 +80,7 @@ def db() -> None:
     show_default=True,
     help="Seconds allowed for schema initialization, including lock waits.",
 )
-def db_init(dsn: str, prune: bool, timeout: float) -> None:
+def db_init(dsn: str, timeout: float) -> None:
     """Create the `fronta` schema (idempotent)."""
 
     async def run() -> None:
@@ -89,7 +88,7 @@ def db_init(dsn: str, prune: bool, timeout: float) -> None:
         async with await psycopg.AsyncConnection.connect(
             dsn, **runtime.connection_kwargs(settings, "fronta-init")
         ) as conn:
-            await store.init_schema(conn, prune=prune)
+            await store.init_schema(conn)
 
     try:
         asyncio.run(run())
@@ -97,6 +96,8 @@ def db_init(dsn: str, prune: bool, timeout: float) -> None:
         raise click.ClickException(f"invalid settings: {exc}") from exc
     except psycopg.Error as exc:
         raise click.ClickException(f"database error: {exc}") from exc
+    except ConfigurationError as exc:  # the database belongs to a newer release
+        raise click.ClickException(str(exc)) from exc
     click.echo("fronta schema is ready")
 
 

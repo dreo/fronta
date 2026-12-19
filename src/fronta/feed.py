@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING
 import psycopg
 
 from fronta import runtime, store
-from fronta.errors import ConfigurationError
 from fronta.model import State, TaskEvent
 
 if TYPE_CHECKING:
@@ -38,21 +37,6 @@ def _normalize_backfill(backfill: bool | float | timedelta | None) -> bool | flo
         msg = "backfill must be a boolean or a finite, nonnegative duration in seconds"
         raise ValueError(msg)
     return float(window)
-
-
-async def _register(
-    conn: store.Conn,
-    name: str,
-    states: list[str],
-    types: list[str] | None,
-    *,
-    backfill: bool | float,
-) -> store.Subscription:
-    try:
-        return await store.register_subscription(conn, name, states, types, backfill)
-    except psycopg.errors.UndefinedColumn as exc:
-        msg = "Feed subscriptions require a schema upgrade; run `fronta db init`"
-        raise ConfigurationError(msg) from exc
 
 
 async def _wait_for_transactions(conn: store.Conn, name: str, generation: UUID) -> bool:
@@ -238,13 +222,10 @@ async def subscribe(  # noqa: PLR0913  # additive public call arguments
         runtime.dsn_of(current),
         **runtime.connection_kwargs(current, "fronta-feed"),
     ) as conn:
+        await store.check_schema(conn)
         await conn.execute("LISTEN fronta_feed")
-        registration = await _register(
-            conn,
-            name,
-            selected,
-            None if types is None else list(types),
-            backfill=backfill,
+        registration = await store.register_subscription(
+            conn, name, selected, None if types is None else list(types), backfill
         )
         generation, marker = registration["generation"], registration["backfill"]
         ready = marker is None or await _backfill(conn, name, generation, marker)

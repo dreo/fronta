@@ -45,6 +45,7 @@ from fronta.model import Completion, CompletionKind, State
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
     from datetime import datetime
+    from uuid import UUID
 
     from psycopg_pool import AsyncConnectionPool
 
@@ -440,7 +441,9 @@ class Worker[StateT]:
         self._settings = settings
         self.state: StateT = cast("StateT", None)
         self.worker_id = sandbox.worker_id()
-        self.attempts: dict[int, Attempt] = {}
+        # Keyed by execution token, not task id: after a lost lease this worker can claim the same
+        # task again while the earlier attempt is still winding down.
+        self.attempts: dict[UUID, Attempt] = {}
         self._completions = _Completions(self._write_completions)
         self._pool: AsyncConnectionPool[Any] | None = None
         self._renewal_pool: AsyncConnectionPool[Any] | None = None
@@ -534,18 +537,19 @@ class Worker[StateT]:
             os._exit(EXIT_FATAL)
 
     async def _write_completions(self, completions: list[Completion]) -> dict[int, State]:
-        applied = (
-            await fenced_write(
-                self.pool, log, "completion batch", lambda conn: store.complete(conn, completions)
-            )
-            or {}
-        )
+        applied: dict[int, State] = {}
+
+        async def write(conn: store.Conn) -> dict[int, State]:
+            await _complete(conn, completions, applied)
+            return applied
+
+        await fenced_write(self.pool, log, "completion batch", write)
         if applied:
             runtime.hints(self.settings).feed(applied.values())
             runtime.hints(self.settings).wake(
-                self.attempts[i].row.type
-                for i, state in applied.items()
-                if state is State.QUEUED and i in self.attempts
+                self.attempts[c.token].row.type
+                for c in completions
+                if applied.get(c.id) is State.QUEUED and c.token in self.attempts
             )
         return applied
 
@@ -659,7 +663,7 @@ class Worker[StateT]:
             await self._wait_all(pending, self._stop_budget_s(), stop_on_immediate=False)
         pending = {a.task for a in self.attempts.values() if a.task is not None}
         if pending:
-            left = sorted(self.attempts)
+            left = sorted(a.row.id for a in self.attempts.values())
             log.error("immediate shutdown abandoned unsettled attempt(s): %s", left)
             for task in pending:
                 task.cancel()
@@ -676,7 +680,8 @@ class Worker[StateT]:
         }
         if not pending:
             return
-        log.error("exit with %d unsettled attempt(s): %s", len(pending), sorted(self.attempts))
+        left = sorted(a.row.id for a in self.attempts.values())
+        log.error("exit with %d unsettled attempt(s): %s", len(pending), left)
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
@@ -792,13 +797,13 @@ class Worker[StateT]:
 
     def _start_attempt(self, row: TaskRow, claimed_at: float | None = None) -> None:
         attempt = Attempt(self, row, claimed_at=claimed_at)
-        self.attempts[row.id] = attempt
+        self.attempts[attempt.token] = attempt
         attempt.ctx.log.info("claimed")
         attempt.task = asyncio.create_task(attempt.run(), name=f"attempt-{row.id}")
         attempt.task.add_done_callback(lambda _: self._attempt_done(attempt))
 
     def _attempt_done(self, attempt: Attempt) -> None:
-        self.attempts.pop(attempt.row.id, None)
+        self.attempts.pop(attempt.token, None)
         task = attempt.task
         if task is not None and not task.cancelled() and task.exception() is not None:
             attempt.ctx.log.error("attempt controller crashed", exc_info=task.exception())
@@ -850,12 +855,13 @@ class Worker[StateT]:
                 self._wake.set()
         elif channel == store.CANCEL_CHANNEL:
             with contextlib.suppress(ValueError):
-                attempt = self.attempts.get(int(payload))
-                if attempt is not None:
-                    # Hints can arrive after requeue: only the current token's durable flag
-                    # authorizes cancellation. Wake the reserved renewal connection to check it.
-                    attempt._renew_requested = True
-                    self._renew_now.set()
+                task_id = int(payload)
+                for attempt in self.attempts.values():
+                    if attempt.row.id == task_id:
+                        # Hints can arrive after requeue: only the current token's durable flag
+                        # authorizes cancellation. Wake the reserved renewal connection to check.
+                        attempt._renew_requested = True
+                        self._renew_now.set()
 
     async def _renew_attempts(self, attempts: list[Attempt]) -> bool:
         settings = self.settings
@@ -881,12 +887,12 @@ class Worker[StateT]:
             log.warning("lease renewal unconfirmed: %s", exc)
             return False
         for attempt in attempts:
-            if attempt.row.id not in beats:
+            if attempt.token not in beats:
                 attempt.ctx.log.warning("heartbeat rejected: lease lost")
                 attempt.stop(Cause.LOST)
             else:
                 attempt._renewed_at = started
-                if beats[attempt.row.id] is not None:
+                if beats[attempt.token] is not None:
                     attempt.stop(Cause.CANCEL)
         return True
 
@@ -1001,6 +1007,37 @@ async def _finish_cleanup(operation: Awaitable[None]) -> None:
     cleanup.result()
     if cancelled:
         raise asyncio.CancelledError
+
+
+async def _complete(
+    conn: store.Conn, completions: list[Completion], applied: dict[int, State]
+) -> None:
+    """Write a batch; a value PostgreSQL refuses costs only its own task, never its neighbours.
+
+    The codec rejects what `jsonb` is known to refuse. This is the backstop for the rest: the rows
+    are written one by one, and the refused value is replaced by an error that can be stored.
+    `applied` collects the committed rows, so a retry after a lost connection skips them.
+    """
+    completions = [c for c in completions if c.id not in applied]
+    try:
+        applied |= await store.complete(conn, completions)
+    except psycopg.DataError as exc:
+        if len(completions) > 1:
+            log.warning("completion batch refused (%s); writing its rows one by one", exc)
+            for completion in completions:
+                await _complete(conn, [completion], applied)
+            return
+        [refused] = completions
+        log.error("task %s: the database refused its %s value: %s", refused.id, refused.kind, exc)
+        error = codec.encode(
+            {
+                "type": ResultSerializationError.__name__,
+                "message": f"the database refused the value (SQLSTATE {exc.sqlstate})",
+            }
+        )
+        # The same result would be refused again; a failure keeps its retry policy.
+        kind: CompletionKind = "fail_final" if refused.kind == "succeed" else refused.kind
+        applied |= await store.complete(conn, [Completion(refused.id, refused.token, kind, error)])
 
 
 async def fenced_write[T](

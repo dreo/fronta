@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
+from dataclasses import replace
 from typing import Any
 from uuid import uuid4
 
@@ -30,6 +31,10 @@ async def _row(conn, task_id):
 
 async def _state(conn, task_id, state):
     return (await _row(conn, task_id)).state is state
+
+
+async def _finished(conn, task_id):
+    return (await _row(conn, task_id)).finished_at is not None
 
 
 async def _remaining_lease(conn, task_id) -> float:
@@ -76,7 +81,7 @@ async def test_a_heartbeat_delayed_by_a_row_lock_carries_a_full_lease(conn, dsn)
         await asyncio.sleep(1.5)
         assert not beating.done()
         await holder.rollback()
-        assert await beating == {row.id: None}
+        assert await beating == {row.token: None}
     assert await _remaining_lease(conn, task_id) > 1.5
 
 
@@ -93,7 +98,7 @@ async def test_completion_locks_follow_renewal_id_order(conn, dsn, operation):
     async with await psycopg.AsyncConnection.connect(dsn) as holder:
         # Renewal creates a new row version before the completion's snapshot. The completion
         # must follow that version after waiting; targeting the new ctid would silently miss it.
-        assert await store.heartbeat(holder, [(low.id, low.token)], 30) == {low.id: None}
+        assert await store.heartbeat(holder, [(low.id, low.token)], 30) == {low.token: None}
         write = asyncio.create_task(
             store.complete(conn, [Completion(r.id, r.token, "succeed", "null") for r in rows[::-1]])
             if operation == "complete"
@@ -332,6 +337,59 @@ async def test_worker_batch_retries_outage_and_uncertain_commit(
         await wait_until(lambda: batch_all_done(conn, ids), timeout=10)
     assert calls >= 2
     assert [(await store.get_task(conn, i)).attempt for i in ids] == [1] * len(ids)
+
+
+async def test_a_result_the_database_refuses_fails_only_its_own_task(
+    conn, dsn, monkeypatch, run_worker
+):
+    """Stands for any value the codec accepts and `jsonb` refuses: here a number out of range."""
+    original = store.complete
+    sizes = []
+
+    async def poisoned(c, batch):
+        sizes.append(len(batch))
+        return await original(
+            c,
+            [
+                replace(b, data="1" + "0" * 140_000)
+                if b.id == ids[0] and b.kind == "succeed"
+                else b
+                for b in batch
+            ],
+        )
+
+    monkeypatch.setattr(store, "complete", poisoned)
+    ids = await batch_seed(conn, count=5)
+    async with run_worker(Worker([sleep_task], settings=Settings(dsn=dsn, **FAST))):
+        for i in ids:
+            await wait_until(lambda i=i: _finished(conn, i), timeout=10)
+    rows = [await store.get_task(conn, i) for i in ids]
+    assert max(sizes) > 1  # the refused value shared its batch
+    assert [r.state for r in rows] == [State.FAILED] + [State.SUCCEEDED] * 4
+    assert [r.failures for r in rows] == [1, 0, 0, 0, 0]
+    assert rows[0].error["type"] == "ResultSerializationError"
+
+
+async def test_rows_committed_before_a_lost_connection_are_not_written_again(conn, monkeypatch):
+    original = store.complete
+    ids = await batch_seed(conn, count=3)
+    rows = await store.claim(conn, types=["sleep"], worker="w", lease_s=30, deadline_s=1, count=3)
+    outage = [psycopg.OperationalError("injected lost connection")]
+
+    async def flaky(c, batch):
+        if len(batch) == 1 and batch[0].id == ids[1] and outage:
+            raise outage.pop()
+        return await original(c, batch)
+
+    monkeypatch.setattr(store, "complete", flaky)
+    data = ["1" + "0" * 140_000, "1", "1"]  # the first is refused: the batch is split
+    batch = [Completion(r.id, r.token, "succeed", d) for r, d in zip(rows, data, strict=True)]
+    applied = {}
+    with pytest.raises(psycopg.OperationalError):
+        await worker_module._complete(conn, batch, applied)
+    assert applied == {ids[0]: State.FAILED}
+    await worker_module._complete(conn, batch, applied)
+    assert applied == {ids[0]: State.FAILED, ids[1]: State.SUCCEEDED, ids[2]: State.SUCCEEDED}
 
 
 async def test_batched_retry_events_and_attempts(conn, dsn, run_worker):

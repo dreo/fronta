@@ -6,6 +6,35 @@ All notable changes to Fronta are documented here. The format follows
 contracts. Backward compatibility with older Fronta releases or schemas is not supported;
 follow each release's database initialization instructions.
 
+## [Unreleased]
+
+Run `fronta db init` after stopping all older workers, consumers and servers: the schema version
+is now 2 and older workers cannot claim from it.
+
+### Fixed
+
+- A worker that lost a lease and claimed the same task again no longer loses track of the new
+  attempt when the old one ends. Before, the new attempt was not renewed or counted: its lease
+  expired, its outcome was rejected, and the retries of the task could be used up the same way.
+- `enqueue(..., conn=conn)` works on connections with any row factory. With `dict_row` in
+  autocommit mode it stored the task and then raised `KeyError`, so a retry stored it twice.
+- A result that PostgreSQL refuses fails only its own task (`ResultSerializationError`, no retry).
+  Before, every outcome in the same completion batch was lost and charged as an expired lease.
+- A claim no longer locks queued rows of published types that its worker does not accept. Such
+  locks could make the queue look empty to the workers of those types until their next poll.
+- Workers, servers and subscriptions refuse a database whose schema version differs from their
+  release, older or newer. A 0.5.0 database passed the 0.6 check and failed later.
+
+### Changed
+
+- `fronta db init` refuses a database that belongs to a newer release, and drops the claim
+  functions of earlier releases.
+
+### Removed
+
+- `fronta db init --prune` and versioned claim functions (`claim_v1` is now `claim`): they served
+  mixed-version operation, which is not supported.
+
 ## [0.6.1] - 2026-11-13
 
 Dependency maintenance. No API or schema changes: 0.6.0 databases need no `fronta db init`, and

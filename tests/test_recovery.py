@@ -6,11 +6,12 @@ import asyncio
 import contextlib
 import signal
 import time
+from uuid import uuid4
 
 import psycopg
 import pytest
 
-from fronta import Settings, State, Worker, runtime, store, task
+from fronta import Backoff, Settings, State, Worker, runtime, store, task
 from fronta.model import NewTask
 from tests.conftest import FAST, wait_until
 from tests.workers import In, sleep_task
@@ -97,7 +98,7 @@ async def test_worker_whose_heartbeat_is_rejected_stops_its_task(conn, settings,
     async with run_worker(Worker([sleep_task], settings=settings)) as worker:
         task_id = await sleep_task.enqueue(In(sleep_s=60))
         await wait_until(lambda: _state(conn, task_id, State.RUNNING))
-        assert task_id in worker.attempts
+        assert not await _gone(worker, task_id)
         # Someone else owns the row now (a new token): this worker's writes must all fail.
         await conn.execute(
             "UPDATE fronta.tasks SET token = gen_random_uuid() WHERE id = %s", (task_id,)
@@ -155,7 +156,7 @@ async def _state(conn, task_id, state):
 
 
 async def _gone(worker, task_id):
-    return task_id not in worker.attempts
+    return task_id not in [a.row.id for a in worker.attempts.values()]
 
 
 @pytest.mark.usefixtures("sdk")
@@ -263,8 +264,52 @@ async def test_orphan_release_excludes_live_attempts_and_other_workers(conn):
         conn, types=["sleep"], worker="two", lease_s=30, deadline_s=1, count=1
     )
     await store.request_cancel(conn, rows[1].id)
-    assert await store.release_orphans(conn, "one", [rows[0].id]) == [
+    assert await store.release_orphans(conn, "one", [rows[0].token]) == [
         (rows[1].id, "sleep", State.CANCELLED)
     ]
     assert (await store.get_task(conn, rows[0].id)).state is State.RUNNING
     assert (await store.get_task(conn, other[0].id)).state is State.RUNNING
+    # A live attempt whose token is gone does not protect a newer, orphaned claim of its task.
+    assert await store.release_orphans(conn, "one", [uuid4()]) == [
+        (rows[0].id, "sleep", State.QUEUED)
+    ]
+
+
+@pytest.mark.usefixtures("sdk")
+async def test_a_reclaimed_task_is_renewed_while_its_lost_attempt_cleans_up(
+    conn, settings, run_worker
+):
+    """One worker can own two attempts of one task; the end of the first must not orphan the other.
+
+    The second attempt outlives several leases, so it succeeds only if its renewals continue.
+    """
+    ended = []
+
+    @task("reclaimed", input=In, max_attempts=3, backoff=Backoff(0, 1, 0))
+    async def handler(ctx, _inp):
+        if ctx.attempt > 1:
+            await asyncio.sleep(4 * settings.lease_s)
+            ended.append(ctx.attempt)
+            return
+        try:
+            await asyncio.sleep(60)
+        finally:
+            await asyncio.sleep(1.5 * settings.lease_s)  # cleanup within the grace period
+            ended.append(ctx.attempt)
+
+    patient = settings.model_copy(update={"grace_s": 5.0})
+    async with run_worker(Worker([handler], settings=patient)) as worker:
+        task_id = await handler.enqueue(In())
+        await wait_until(lambda: _state(conn, task_id, State.RUNNING))
+        async with conn.transaction():  # no renewal may slip in between
+            await conn.execute("UPDATE fronta.tasks SET lease_until = now() - interval '1 s'")
+            await store.reap(conn)
+
+        async def two_attempts():
+            return [a.row.attempt for a in worker.attempts.values()] == [1, 2]
+
+        await wait_until(two_attempts)
+        await wait_until(lambda: _state(conn, task_id, State.SUCCEEDED), timeout=15)
+    row = await get(conn, task_id)
+    assert (row.attempt, row.failures) == (2, 1)  # only the lost lease was charged
+    assert ended == [1, 2]
