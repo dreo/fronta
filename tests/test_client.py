@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import secrets
+import weakref
 
 import psycopg
 import pytest
@@ -87,9 +89,13 @@ def test_a_client_of_a_module_serves_one_event_loop_after_the_other(dsn):
             return await client.enqueue(sleep_task, In())
 
     async def use():  # several users at once wait for each other
+        loops.append(weakref.ref(asyncio.get_running_loop()))
         return await asyncio.gather(*(enqueue() for _ in range(3)))
 
+    loops = []
     assert max(asyncio.run(use())) < min(asyncio.run(use()))
+    gc.collect()
+    assert [loop() for loop in loops] == [None, None]  # the client keeps no closed loop
 
 
 async def test_a_cancelled_open_or_close_still_disconnects(dsn, conn):
@@ -249,23 +255,75 @@ async def test_a_batch_that_lost_its_transaction_cannot_be_acknowledged(client, 
     assert [t.id for t in await client.list_tasks()] == [task_id]
 
 
-async def test_a_lost_connection_does_not_replace_the_error_of_a_consumer(client):
-    """Nor a cancellation: there is nothing to roll back."""
+@pytest.mark.parametrize("fails", [False, True])
+async def test_a_commit_waits_for_the_results_of_a_pipeline(client, fails):
+    """Both commits after application code; a failed statement may still be on its way."""
+    statement = f"SELECT 1 / {0 if fails else 1}"
+    outcome = pytest.raises(psycopg.errors.DivisionByZero) if fails else contextlib.nullcontext()
+    async with client.subscribe("orders", states=["queued"], types=["sleep"]) as feed:
+        with outcome:
+            async with contextlib.AsyncExitStack() as stack, client.transaction() as tx:
+                await tx.enqueue(sleep_task, In(n=1))
+                await stack.enter_async_context(tx.conn.pipeline())  # still open at the commit
+                await tx.conn.execute(statement)
+        assert len(await client.list_tasks()) == (0 if fails else 1)
+
+        task_id = await client.enqueue(sleep_task, In(n=2))
+        async for batch in feed:
+            if task_id in [e.id for e in batch.events]:
+                break
+            await batch.ack()
+        with outcome:
+            async with batch.conn.pipeline():
+                await batch.enqueue(sleep_task, In(n=3))
+                await batch.conn.execute(statement)
+                await batch.ack()
+        reactions = [t.id for t in await client.list_tasks() if t.id > task_id]
+        assert len(reactions) == (0 if fails else 1)
+        assert [e.id for e in (await anext(feed)).events] == (reactions or [task_id])
+
+
+async def _cut(conn, name):
+    await conn.execute(
+        "SELECT pg_terminate_backend(pid, 2000) FROM pg_stat_activity "
+        "WHERE application_name = %s AND datname = current_database()",
+        (name,),
+    )
+
+
+@pytest.mark.parametrize("noticed", [False, True])
+async def test_a_lost_connection_does_not_replace_the_error_of_a_consumer(client, conn, noticed):
+    """Nor a cancellation. Without another error, it is reported."""
 
     class Declined(Exception):
         pass
 
-    async def consume():
+    async def consume(end):
         async with client.subscribe("orders", states=["queued"]) as feed:
             batch = await anext(feed)
-            with contextlib.suppress(psycopg.Error):
-                await batch.conn.execute("SELECT pg_terminate_backend(pg_backend_pid())")
-            raise Declined
+            await _cut(conn, "fronta-feed")
+            if noticed:  # else the driver learns of it in the rollback
+                with contextlib.suppress(psycopg.Error):
+                    await batch.conn.execute("SELECT 1")
+            await end()
+
+    async def decline():
+        raise Declined
+
+    async def be_cancelled():
+        asyncio.current_task().cancel()
+        await asyncio.sleep(0)
+
+    async def leave(): ...
 
     async with client.subscribe("orders", states=["queued"]):
         await client.enqueue(sleep_task, In())
     with pytest.raises(Declined):
-        await consume()
+        await consume(decline)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.create_task(consume(be_cancelled))
+    with pytest.raises(client.store.TEMPORARY_ERRORS):
+        await consume(leave)
 
 
 async def test_open_transactions_do_not_take_the_connections_of_the_workers(dsn):
@@ -348,10 +406,7 @@ async def test_a_lost_connection_fails_its_transaction_and_the_client_goes_on(cl
     async def lose():
         async with client.transaction() as tx:
             await tx.enqueue(sleep_task, In())
-            await conn.execute(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                "WHERE application_name = 'fronta-transaction' AND datname = current_database()"
-            )
+            await _cut(conn, "fronta-transaction")
 
     with pytest.raises(client.store.TEMPORARY_ERRORS):
         await lose()

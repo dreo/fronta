@@ -30,8 +30,9 @@ is now 2 and older workers cannot claim from it.
 - An enqueue on a connection of the application works with any row factory. With `dict_row` in
   autocommit mode, and with `namedtuple_row` in a transaction, it stored the task and then raised
   an error, so a retry stored it twice.
-- A subscription whose connection is lost keeps the error or the cancellation that ended the
-  consumer; before, the error of the rollback replaced it.
+- If the connection of a subscription is lost, the error or the cancellation that ends the consumer
+  stays; before, the error of the rollback replaced it. Without another error, the lost connection
+  is reported, as before.
 - A result that PostgreSQL refuses fails only its own task (`ResultSerializationError`, no retry).
   Before, every outcome in the same completion batch was lost and charged as an expired lease.
 - A claim no longer locks queued rows of published types that its worker does not accept. Such

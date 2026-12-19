@@ -8,7 +8,7 @@ import sys
 from datetime import timedelta
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Self
-from weakref import WeakKeyDictionary
+from weakref import WeakValueDictionary
 
 from fronta import codec
 from fronta.cleanup import finish_cleanup
@@ -115,6 +115,11 @@ class Feed:
             self._batch = None
         await self._client.store.rollback(self.conn)
 
+    async def _abandon(self) -> None:
+        """Roll back after an error, which a lost connection must not replace."""
+        with contextlib.suppress(*self._client.store.ERRORS):
+            await self._rollback()
+
     async def __anext__(self) -> Batch:
         store = self._client.store
         try:
@@ -131,7 +136,7 @@ class Feed:
                 else:
                     await store.wait_for_events(self.conn, self._client.settings.poll_interval_s)
         except BaseException:
-            await self._rollback()
+            await self._abandon()
             raise
         await self._rollback()
         raise StopAsyncIteration
@@ -148,8 +153,8 @@ class Client:
     def __init__(self, dsn: str | None = None, *, settings: Settings | None = None) -> None:
         self._dsn, self._settings = dsn, settings
         self._users = 0
-        self._locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
-            WeakKeyDictionary()
+        self._locks: WeakValueDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+            WeakValueDictionary()
         )
         self._listeners: set[Callable[[Hint], None]] = set()  # the workers of this process
 
@@ -168,7 +173,10 @@ class Client:
 
     @property
     def _lock(self) -> asyncio.Lock:
-        """One for each event loop: a lock works only on the loop that first waited for it."""
+        """One for each event loop: a lock works only on the loop that first waited for it.
+
+        It lives as long as somebody holds it or waits for it, so no closed loop stays in memory.
+        """
         return self._locks.setdefault(asyncio.get_running_loop(), asyncio.Lock())
 
     async def open(self) -> Self:
@@ -368,8 +376,10 @@ class Client:
             feed = Feed(self, conn, name, generation, batch_size)
             try:
                 yield feed
-            finally:
-                await feed._rollback()
+            except BaseException:
+                await feed._abandon()
+                raise
+            await feed._rollback()
 
     async def unsubscribe(self, name: str) -> None:
         """Remove a subscription and its backlog; coordinate with transitions already in flight."""

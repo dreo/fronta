@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, TypedDict
 
 import psycopg
 from psycopg import sql
-from psycopg.pq import TransactionStatus
+from psycopg.pq import PipelineStatus, TransactionStatus
 from psycopg.rows import dict_row, tuple_row
 from psycopg_pool import AsyncConnectionPool
 
@@ -372,11 +372,14 @@ def _refused(completion: Completion, exc: psycopg.DataError) -> Completion:
     return Completion(completion.id, completion.token, kind, error)
 
 
-def _require_transaction(conn: Conn) -> None:
+async def _require_transaction(conn: Conn) -> None:
     """Raise when a commit would silently do nothing.
 
     The application may have caught the error that ended its transaction.
     """
+    if conn.info.pipeline_status is not PipelineStatus.OFF:
+        async with conn.pipeline():  # waits for the open results and raises their error
+            pass
     if conn.info.transaction_status is not TransactionStatus.INTRANS:
         msg = (
             "the transaction did not commit: a statement in it failed or ended it. Run a statement"
@@ -553,7 +556,7 @@ class PostgresStore:
         await pool.open()
         async with pool.connection() as conn, conn.transaction():
             yield conn
-            _require_transaction(conn)
+            await _require_transaction(conn)
 
     def join(self, conn: Any) -> Conn:  # noqa: ANN401  # the driver connection of the application
         if not isinstance(conn, psycopg.AsyncConnection):
@@ -1008,7 +1011,7 @@ class PostgresStore:
                 break
 
     async def ack(self, conn: Conn, name: str, events: list[TaskEvent]) -> None:
-        _require_transaction(conn)
+        await _require_transaction(conn)
         await conn.execute(
             "DELETE FROM fronta.events WHERE subscription = %s AND seq = ANY(%s)",
             (name, [e.seq for e in events]),
@@ -1016,8 +1019,7 @@ class PostgresStore:
         await conn.commit()
 
     async def rollback(self, conn: Conn) -> None:
-        if not conn.closed:  # else there is nothing to do, and an error would hide the first one
-            await conn.rollback()
+        await conn.rollback()
 
     async def unregister(self, conn: Conn, name: str) -> None:
         async with conn.transaction():
