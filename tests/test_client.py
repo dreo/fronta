@@ -260,24 +260,23 @@ async def test_a_lost_connection_fails_its_transaction_and_the_client_goes_on(cl
     assert [t.id for t in await client.list_tasks()] == committed
 
 
-async def test_tasks_of_a_batch_start_at_once_after_its_ack(client, dsn):
-    settings = Settings(dsn=dsn, **{**FAST, "poll_interval_s": 30.0})
-    started = asyncio.Event()
-
+async def test_workers_hear_of_the_tasks_of_a_batch_after_its_ack(client, dsn):
     @task("follow-up", input=In)
-    async def follow_up(_ctx, _inp):
-        started.set()
+    async def follow_up(_ctx, _inp): ...
 
     async with (
         client.subscribe("chain", states=["queued"], types=["sleep"]) as feed,
-        running(Worker(Client(settings=settings), [follow_up])),
+        await psycopg.AsyncConnection.connect(dsn, autocommit=True) as listener,
     ):
         await client.enqueue(sleep_task, In())
         batch = await anext(feed)
+        await asyncio.sleep(0.3)  # the hint for the first task has passed
+        await listener.execute("LISTEN fronta_wake")
         await batch.enqueue(follow_up, In())
-        await asyncio.sleep(0.3)
-        assert not started.is_set()
+        assert [n async for n in listener.notifies(timeout=0.3)] == []
         await batch.ack()
-        await asyncio.wait_for(started.wait(), 5)
+        assert [n.payload async for n in listener.notifies(timeout=2, stop_after=1)] == [
+            "follow-up"
+        ]
         with pytest.raises(RuntimeError, match="transaction has ended"):
             await batch.enqueue(follow_up, In())
