@@ -35,7 +35,7 @@ Fronta's internal batching or durability.
 - **Preloaded drain:** startup and warmup precede timing. Due tasks are held behind an unpublished
   type, then admitted by one publication transaction. SQL seeding prevents producer speed from
   limiting the measured worker rate.
-- **Live producers:** ordinary SDK enqueue calls run concurrently with workers. Their commits,
+- **Live producers:** ordinary `client.enqueue` calls run concurrently with workers. Their commits,
   startup and final drain are timed. A terminal subscription adds a consumer that acknowledges
   every completion and checks task identity and attempt.
 - **Enqueue/claim exploration:** the harness also supports producer transaction sizes and claim
@@ -53,7 +53,7 @@ The three-run throughput grader retains fixed comparison bounds and the compact 
 ## Feed backfill
 
 The feed-backfill validation uses the `feed` matrix's worker/producer/concurrency counts,
-one million retained terminal rows and sustained SDK producers at 3,000 tasks/s:
+one million retained terminal rows and sustained producers at 3,000 tasks/s:
 
 ```bash
 uv run --locked python -m tests.stress.acceptance backfill --output .scratch/benchmarks/backfill.json

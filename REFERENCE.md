@@ -67,7 +67,8 @@ a module can create its client at import time; `dsn` replaces the DSN of the set
   connection raises a `psycopg.OperationalError` and the pool replaces the connection. Repeat the
   call; with a `key`, an enqueue whose commit was not confirmed gives no second active task.
   Workers repeat their own operations.
-- A client belongs to the event loop in which it is open.
+- A client belongs to the event loop in which it is open. Workers and application code that share a
+  client share its connections; give a busy worker its own client or a larger `pool_size`.
 - `await client.init()` creates the schema, like `fronta db init`.
 - `client.bind(conn)` needs neither a DSN nor an open client.
 
@@ -120,8 +121,7 @@ over-cap `progress()` raises in the task, and error metadata is truncated.
 
 `await client.enqueue(task, input, *, priority=0, run_at=None, key=None, concurrency_key=None,
 metadata=None) -> int` commits the task and returns its id (a monotonic bigint). `input` is the
-input model or a mapping that the model accepts.
-`priority` is a 32-bit integer; names are 1..255 and keys 1..1024 UTF-8 bytes without NUL or
+input model or a mapping that the model accepts. `priority` is a 32-bit integer; names are 1..255 and keys 1..1024 UTF-8 bytes without NUL or
 lone surrogates; `run_at` must be timezone-aware. An invalid argument raises `InvalidInput`
 (also a `ValueError`) before anything is written; the server answers 422 and MCP a tool error.
 
@@ -541,8 +541,9 @@ at startup. Durations are seconds and must be finite; caps are bytes.
 Fronta's connections carry an `application_name`, so `pg_stat_activity` tells them apart:
 `fronta-client` (claims, completions and the operations of a client, up to `pool_size`),
 `fronta-transaction` (open `client.transaction()` blocks, up to `pool_size`, none before the first
-one), `fronta-hints` (one, after the first wake-up), `fronta-renewal` and `fronta-listener` (one each
-for a worker), `fronta-feed` (one for each open feed) and `fronta-init`. A worker whose handlers open
+one), `fronta-hints` (one, after the first wake-up), `fronta-renewal` (one, if a worker uses the
+client), `fronta-listener` (one for each worker), `fronta-feed` (one for each open feed) and
+`fronta-init`. A worker whose handlers open
 no transactions therefore uses up to `pool_size + 3` connections.
 
 ## Database
