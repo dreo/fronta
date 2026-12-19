@@ -233,3 +233,32 @@ async def test_batch_claim_refills_past_a_fully_locked_head_in_priority_order(co
         assert [row.id for row in second] == ordered[512:]
         assert await batch_claims(conn, count=256) == []
     assert [row.id for row in await batch_claims(conn, count=256)] == ordered[:256]
+
+
+@pytest.mark.parametrize("accepted", [["sleep"], ["sleep", "fail"]])
+async def test_a_claim_never_locks_rows_of_a_type_it_does_not_accept(conn, dsn, accepted):
+    """Locked rows are invisible to other claims: they would look like an empty queue there."""
+    await publish(conn, sleep_task, fail_task, limited_task)
+    for _ in range(5):
+        await store.enqueue(conn, NewTask("limited", "{}", Policy(), priority=10))
+    for name in accepted:
+        await store.enqueue(conn, NewTask(name, "{}", Policy()))
+    args = {"lease_s": 30, "deadline_s": 1, "count": 10}
+    async with await psycopg.AsyncConnection.connect(dsn) as busy:
+        rows = await store.claim(busy, types=accepted, worker="one", **args)
+        assert sorted(r.type for r in rows) == sorted(accepted)
+        # `busy` still holds its locks: its transaction is open.
+        other = await store.claim(conn, types=["limited"], worker="two", **args)
+        assert len(other) == limited_task.policy.max_concurrency
+
+
+async def test_workers_that_share_types_do_not_hide_rows_from_each_other(conn, dsn):
+    """An idle foreign type must not make a claim lock more rows than it takes."""
+    await publish(conn, sleep_task, fail_task, limited_task)  # nothing of `limited` is queued
+    for name in ("sleep", "fail"):
+        await store.enqueue(conn, NewTask(name, "{}", Policy()))
+    args = {"types": ["sleep", "fail"], "lease_s": 30, "deadline_s": 1, "count": 1}
+    async with await psycopg.AsyncConnection.connect(dsn) as busy:
+        [first] = await store.claim(busy, worker="one", **args)
+        [second] = await store.claim(conn, worker="two", **args)
+        assert {first.type, second.type} == {"sleep", "fail"}

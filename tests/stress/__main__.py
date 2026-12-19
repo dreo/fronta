@@ -701,10 +701,7 @@ async def run_case(dsn, config, directory):
         functions = await rows(
             conn,
             "SELECT prosrc FROM pg_proc WHERE oid=to_regprocedure(%s)",
-            (
-                f"fronta.claim_v{store.SCHEMA_VERSION}"
-                "(text[],text,double precision,double precision,integer)",
-            ),
+            ("fronta.claim(text[],text,double precision,double precision,integer)",),
         )
         result["claim_function_sha256"] = (
             hashlib.sha256(functions[0]["prosrc"].encode()).hexdigest() if functions else None

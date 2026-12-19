@@ -638,10 +638,11 @@ async def test_backfilled_events_get_fresh_retention(conn, settings):
 
 @pytest.mark.parametrize("backfill", [None, False, True, 0])
 @pytest.mark.parametrize("column", ["backfill", "generation"])
-async def test_missing_column_is_actionable(conn, settings, backfill, column):
+async def test_an_old_schema_is_actionable(conn, settings, backfill, column):
     await conn.execute(
         sql.SQL("ALTER TABLE fronta.subscriptions DROP COLUMN {}").format(sql.Identifier(column))
     )
+    await conn.execute("UPDATE fronta.meta SET value='1' WHERE key='schema_version'")
     try:
         with pytest.raises(ConfigurationError, match="fronta db init"):
             await register(settings, backfill=backfill)

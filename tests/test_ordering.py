@@ -99,7 +99,7 @@ async def test_stale_writer_cannot_touch_the_replacement_attempt(conn):
 async def test_cancel_request_then_completion_succeeds(conn):
     (row,) = await setup(conn)
     assert await store.request_cancel(conn, row.id) is State.RUNNING
-    assert (await store.heartbeat(conn, [(row.id, row.token)], 30))[row.id] is not None
+    assert (await store.heartbeat(conn, [(row.id, row.token)], 30))[row.token] is not None
     assert (await store.complete(conn, [Completion(row.id, row.token, "succeed", "1")])).get(row.id)
     final = await store.get_task(conn, row.id)
     assert final.state is State.SUCCEEDED

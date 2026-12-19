@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 import psycopg
 from psycopg import sql
-from psycopg.rows import dict_row
+from psycopg.rows import dict_row, tuple_row
 
 from fronta.errors import (
     ConfigurationError,
@@ -45,9 +45,11 @@ if TYPE_CHECKING:
     from fronta.model import Completion, NewTask, TaskFilter, TaskTypeSpec
 
 type Conn = psycopg.AsyncConnection[Any]
-"""Any connection; each query sets its own row factory, so the connection row type is moot."""
+"""Any connection. SQL that runs on a caller's connection must set its own row factory; Fronta's
+own connections return tuples."""
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+"""Raise it with every change of `schema.sql` or the claim function. Clients require exactly it."""
 
 WAKE_CHANNEL = "fronta_wake"
 CANCEL_CHANNEL = "fronta_cancel"
@@ -132,10 +134,10 @@ WHERE type = %(type)s AND key = %(key)s AND state IN ('queued', 'running')
 # Shared by the server-side claim function and the benchmark EXPLAINs.
 _CANDIDATE = sql.SQL(resources.files("fronta").joinpath("claim_candidate.sql").read_text())
 _CLAIM = sql.SQL("""
-SELECT {cols} FROM fronta.{function}(
+SELECT {cols} FROM fronta.claim(
     %(types)s::text[], %(worker)s::text, %(lease_s)s::float8, %(deadline_s)s::float8,
     %(count)s::integer)
-""").format(cols=_columns(_TASK_COLUMNS), function=sql.Identifier(f"claim_v{SCHEMA_VERSION}"))
+""").format(cols=_columns(_TASK_COLUMNS))
 
 
 def _completion_statement(outcomes: str) -> sql.Composed:
@@ -152,7 +154,7 @@ _COMPLETE = _completion_statement("""
 """)
 _ORPHANS = _completion_statement("""
     SELECT id, token, 'release'::text AS kind, NULL::text AS data FROM fronta.tasks
-    WHERE worker = %(worker)s AND state = 'running' AND id <> ALL(%(live)s::bigint[])
+    WHERE worker = %(worker)s AND state = 'running' AND token <> ALL(%(live)s::uuid[])
     ORDER BY id LIMIT 256
 """)
 
@@ -169,7 +171,7 @@ WITH renewals AS (
 UPDATE fronta.tasks t
 SET lease_until = clock_timestamp() + make_interval(secs => %(lease_s)s)
 FROM locked WHERE t.id = locked.id AND t.state = 'running' AND t.token = locked.token
-RETURNING t.id, t.cancel_requested_at
+RETURNING t.token, t.cancel_requested_at
 """)
 
 _PROGRESS = sql.SQL("""
@@ -376,38 +378,24 @@ def schema_sql() -> str:
     ddl = resources.files("fronta").joinpath("schema.sql").read_text()
     function = resources.files("fronta").joinpath("claim.sql").read_text()
     function = function.replace("{candidate}", candidate_sql()).replace("{published}", _PUBLISHED)
-    function = function.replace("{version}", str(SCHEMA_VERSION))
     return (
-        ddl + "\n" + function + "\nINSERT INTO fronta.meta (key, value) "
+        ddl.replace("{version}", str(SCHEMA_VERSION)) + "\n" + function + "\n"
+        "INSERT INTO fronta.meta (key, value) "
         f"VALUES ('schema_version', '{SCHEMA_VERSION}') "
-        "ON CONFLICT (key) DO UPDATE SET value = greatest(\n"
-        "fronta.meta.value::int, EXCLUDED.value::int)::text;\n"
+        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;\n"
     )
 
 
-async def init_schema(conn: Conn, *, prune: bool = False) -> None:
-    async with conn.transaction():
-        await conn.execute(sql.SQL(schema_sql()))
-        if prune:
-            rows = await (
-                await conn.execute("""
-                SELECT proname, pg_get_function_identity_arguments(p.oid)
-                FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-                WHERE n.nspname = 'fronta'
-                  AND (proname ~ '^claim_v[0-9]+$' OR proname = 'claim_tasks')
-            """)
-            ).fetchall()
-            for name, arguments in rows:
-                if name == "claim_tasks" or int(name.removeprefix("claim_v")) < SCHEMA_VERSION:
-                    await conn.execute(
-                        sql.SQL("DROP FUNCTION fronta.{}({})").format(
-                            sql.Identifier(name),
-                            sql.SQL(arguments),
-                        )
-                    )
+async def init_schema(conn: Conn) -> None:
+    try:
+        async with conn.transaction():
+            await conn.execute(sql.SQL(schema_sql()))
+    except psycopg.errors.ObjectNotInPrerequisiteState as exc:  # raised by schema.sql itself
+        raise ConfigurationError(exc.diag.message_primary or str(exc)) from exc
 
 
 async def check_schema(conn: Conn) -> None:
+    """Require exactly this release's schema: an older or a newer one fails in later statements."""
     try:
         row = await (
             await conn.execute("SELECT value FROM fronta.meta WHERE key = 'schema_version'")
@@ -415,12 +403,19 @@ async def check_schema(conn: Conn) -> None:
         installed = 0 if row is None else int(row[0])
     except (psycopg.errors.UndefinedTable, ValueError):
         installed = 0
-    if installed < SCHEMA_VERSION:
+    if installed == SCHEMA_VERSION:
+        return
+    if installed > SCHEMA_VERSION:
+        msg = (
+            f"Fronta schema version {installed} is newer than version {SCHEMA_VERSION} of this "
+            "release; install the Fronta release that matches the database"
+        )
+    else:
         msg = (
             f"Fronta schema version {installed} is behind required version {SCHEMA_VERSION}; "
-            "run `fronta db init` before starting workers or the server"
+            "run `fronta db init` before starting workers, consumers or the server"
         )
-        raise ConfigurationError(msg)
+    raise ConfigurationError(msg)
 
 
 async def publish_task_type(conn: Conn, spec: TaskTypeSpec) -> str | None:
@@ -485,8 +480,9 @@ async def enqueue(conn: Conn, task: NewTask, deadline_s: float = 30.0) -> int:
         "metadata": task.metadata_json,
     }
     deadline = time.monotonic() + deadline_s
+    cur = conn.cursor(row_factory=tuple_row)  # not the caller's: it may fail on our columns
     while True:
-        cur = await conn.execute(_ENQUEUE, params)
+        await cur.execute(_ENQUEUE, params)
         rec = await cur.fetchone()
         if rec is not None:
             task_id = int(rec[0])
@@ -494,13 +490,13 @@ async def enqueue(conn: Conn, task: NewTask, deadline_s: float = 30.0) -> int:
                 not conn.autocommit
                 or conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
             ):
-                await conn.execute(
+                await cur.execute(
                     "SELECT pg_notify('fronta_wake', %s), pg_notify('fronta_feed', 'queued')",
                     (task.type,),
                 )
             return task_id
         # Conflict with an active task of the same key: return its id, untouched.
-        cur = await conn.execute(_FIND_ACTIVE_BY_KEY, {"type": task.type, "key": task.key})
+        await cur.execute(_FIND_ACTIVE_BY_KEY, {"type": task.type, "key": task.key})
         existing = await cur.fetchone()
         if existing is not None:
             return int(existing[0])
@@ -543,7 +539,8 @@ async def heartbeat(
     conn: Conn,
     renewals: list[tuple[int, UUID]],
     lease_s: float,
-) -> dict[int, datetime | None]:
+) -> dict[UUID, datetime | None]:
+    """Renew the leases that still hold their token: token -> pending cancel request, if any."""
     if len(renewals) > 1000:  # noqa: PLR2004  # bounded renewal statement
         msg = "heartbeat batches accept at most 1000 ids"
         raise InvalidInput(msg)
@@ -584,7 +581,9 @@ async def complete(conn: Conn, completions: list[Completion]) -> dict[int, State
 # Control plane
 
 
-async def release_orphans(conn: Conn, worker: str, live: list[int]) -> list[tuple[int, str, State]]:
+async def release_orphans(
+    conn: Conn, worker: str, live: list[UUID]
+) -> list[tuple[int, str, State]]:
     rows = await (await conn.execute(_ORPHANS, {"worker": worker, "live": live})).fetchall()
     return [(int(i), str(t), State(s)) for i, t, s in rows]
 

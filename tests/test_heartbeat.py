@@ -131,9 +131,9 @@ async def test_renewal_batches_fence_each_row_and_report_cancellation(conn):
     result = await store.heartbeat(
         conn, [(rows[0].id, rows[0].token), (rows[1].id, rows[1].token), (rows[2].id, uuid4())], 30
     )
-    assert result[rows[0].id] is None
-    assert result[rows[1].id] is not None
-    assert rows[2].id not in result
+    assert result[rows[0].token] is None
+    assert result[rows[1].token] is not None
+    assert len(result) == 2  # the third row belongs to another token
 
 
 async def test_expired_attempt_does_not_consume_healthy_renewal_budget(conn, settings, monkeypatch):
@@ -181,7 +181,7 @@ async def test_renewal_loop_splits_more_than_one_thousand_attempts(conn, setting
         [sleep_task], settings=settings.model_copy(update={"heartbeat_s": 10, "lease_s": 30})
     )
     worker.attempts = {
-        row.id: Attempt(worker, row, claimed_at=time.monotonic() - 10) for row in rows
+        row.token: Attempt(worker, row, claimed_at=time.monotonic() - 10) for row in rows
     }
     original = store.heartbeat
     batches = []
@@ -201,7 +201,7 @@ async def test_renewal_loop_splits_more_than_one_thousand_attempts(conn, setting
     finally:
         await worker.renewal_pool.close()
     assert batches == [1000, 1]
-    assert worker.attempts[rows[-1].id].cause is Cause.CANCEL
+    assert worker.attempts[rows[-1].token].cause is Cause.CANCEL
     assert all(a.cause is not Cause.LOST for a in worker.attempts.values())
 
 

@@ -226,13 +226,15 @@ published by a worker and are enforced exactly at claim.
   the publish (last writer wins), so every worker enforces the same limits and a change takes
   effect at the next claim. Lowering a limit below existing occupancy admits nothing until it
   drops; existing valid leases are not revoked.
-- The candidate query reads a bounded global queue head first. If every row in that head is
-  eligible it uses the head; otherwise it takes bounded ordered index seeks per eligible type
-  and merges candidates globally. The function then locks task rows with `FOR UPDATE SKIP
-  LOCKED`. As each type is encountered, it locks its policy row with `FOR SHARE SKIP LOCKED`
-  (unlimited types) or `FOR UPDATE SKIP LOCKED` (limited types); a concurrent policy change is
-  rechecked after the lock, and a limit introduced meanwhile upgrades the lock without waiting
-  or skips the type. Raw SQL updates and publication therefore both coordinate with claims.
+- A worker that can currently run every published type reads a bounded global queue head. If it
+  cannot, or a row in that head is not eligible, the query takes bounded ordered index seeks per
+  eligible type and merges candidates globally. A claim therefore never locks, and so never
+  hides, queued rows of a published type that its worker does not accept. The function then
+  locks task rows with `FOR UPDATE SKIP LOCKED`. As each type is encountered, it locks its
+  policy row with `FOR SHARE SKIP LOCKED` (unlimited types) or `FOR UPDATE SKIP LOCKED` (limited
+  types); a concurrent policy change is rechecked after the lock, and a limit introduced
+  meanwhile upgrades the lock without waiting or skips the type. Raw SQL updates and publication
+  therefore both coordinate with claims.
 - Limited claims serialize per type and recount under a fresh read-committed snapshot,
   including admissions pending in the same batch. Busy or paused types are skipped for the call;
   type locks never wait, so claimers cannot deadlock.
@@ -357,7 +359,7 @@ numbers: during this window dedupe by that tuple or make reactions idempotent pe
 
 | Failure | Result |
 |---|---|
-| Any subscription on a schema missing `subscriptions.backfill` or `generation` | `ConfigurationError` naming `fronta db init`; nothing registered |
+| Any subscription on a schema of another release | `ConfigurationError` naming the remedy; nothing registered |
 | Older transaction stays open | Registration remains pending; only the starting consumer waits, with periodic blocker warnings |
 | Connection lost or consumer cancelled | Committed chunks and progress remain; subscribe with the same name to resume |
 | Chunk exceeds `statement_timeout_s` | The whole chunk, including its marker update, rolls back; the error surfaces; a later call resumes |
@@ -500,19 +502,19 @@ listener, renewal, hints); each feed consumer uses one.
 
 ### Initialization and upgrades
 
-`fronta db init` installs tables, additive columns, the versioned claim function and
-`fronta.meta.schema_version` atomically and idempotently. The 0.6.0 upgrade leaves queue and event
-rows in place and assigns a permanent UUID to every existing subscription; assigning UUIDs can
-rewrite the subscription table. It defaults to a five-minute statement deadline including lock
-waits; `--timeout SECONDS` or `FRONTA_STATEMENT_TIMEOUT_S` overrides it. `fronta db sql` prints the
-same transactional DDL for administrator review. Init never lowers a newer installed version.
-Workers and servers refuse to start behind the required version and name the command;
-subscriptions require `subscriptions.backfill` and `generation`, and statistics require `backfill`.
+`fronta db init` installs tables, additive columns, the claim function and
+`fronta.meta.schema_version` atomically and idempotently, and drops the claim functions of earlier
+releases. Queue and event rows stay in place. An upgrade from before 0.6.0 assigns a permanent
+UUID to every existing subscription, which can rewrite the subscription table. Init defaults to a
+five-minute statement deadline including lock waits; `--timeout SECONDS` or
+`FRONTA_STATEMENT_TIMEOUT_S` overrides it. `fronta db sql` prints the same transactional DDL for
+administrator review. Init refuses a database that belongs to a newer release. Workers, servers
+and subscriptions require exactly the schema version of their release; otherwise they refuse to
+start and name the remedy. Producers do not check it.
 
 Upgrade procedure for every release: pause producers and gracefully stop old workers, letting
-running attempts settle; install the new release and run `fronta db init`; start the new
-workers and consumers, then resume producers. Mixed-version operation is unsupported. Once old
-workers are gone, `fronta db init --prune` drops obsolete claim functions. Release-specific
+running attempts settle; install the new release and run `fronta db init`; start the new workers
+and consumers, then resume producers. Mixed-version operation is unsupported. Release-specific
 notes (renamed calls, removed settings) are in the [changelog](CHANGELOG.md).
 
 ### Schema notes

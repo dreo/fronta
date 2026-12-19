@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 import pytest_asyncio
 from psycopg import sql
 
@@ -116,6 +117,36 @@ async def test_claims_stay_fast_on_a_sixty_thousand_row_backlog(conn):
     durations = await timed_claims(conn, ["sleep", "limited"], 50)
     assert statistics.median(durations) < 0.05, statistics.median(durations)
     assert max(durations) < 0.5, max(durations)
+
+
+@pytest.mark.parametrize("rows", [1_000, 40_000])
+async def test_an_idle_published_type_does_not_make_a_claim_read_the_backlog(conn, rows):
+    """One probe for each type at every size: the planner picks other plans for small tables."""
+    await store.publish_task_type(conn, sleep_task.spec)
+    await store.publish_task_type(conn, workers.limited_task.spec)  # nothing of it is queued
+    await bulk(conn, "sleep", rows)
+    await conn.execute("ANALYZE fronta.tasks")
+    cur = await conn.execute(
+        sql.SQL("EXPLAIN (ANALYZE, FORMAT JSON) ") + store._CANDIDATE,
+        {
+            "types": ["sleep"],
+            "skip": [],
+            "skip_keys": [],
+            "skip_types": [],
+            "skip_key_types": [],
+            "count": 10,
+        },
+    )
+
+    def rows_read(node):
+        own = node["Actual Rows"] + node.get("Rows Removed by Filter", 0)
+        if node.get("Relation Name") == "tasks" and own * node["Actual Loops"] > 0:
+            yield own * node["Actual Loops"]
+        for child in node.get("Plans", []):
+            yield from rows_read(child)
+
+    plan = (await cur.fetchone())[0][0]["Plan"]
+    assert sum(rows_read(plan)) < 100, plan
 
 
 async def test_claims_stay_fast_behind_thirty_thousand_higher_priority_tasks_due_later(conn):

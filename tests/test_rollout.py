@@ -114,6 +114,6 @@ async def test_backfill_after_upgrade_preserves_history_and_live_events(conn, se
                 await (
                     await conn.execute("SELECT value FROM fronta.meta WHERE key='schema_version'")
                 ).fetchone()
-            )[0] == "1"
+            )[0] == str(store.SCHEMA_VERSION)
     finally:
         await store.init_schema(conn)

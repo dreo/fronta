@@ -23,6 +23,21 @@ BEGIN
 END;
 $fronta$;
 
+-- Never run this release's DDL over the schema of a newer one. This comes after the locks: a read of
+-- `meta` before them would hold a lock that defeats every concurrent init.
+DO $fronta$
+DECLARE installed integer;
+BEGIN
+    IF to_regclass('fronta.meta') IS NULL THEN RETURN; END IF;
+    SELECT value::integer INTO installed FROM fronta.meta WHERE key = 'schema_version';
+    IF installed > {version} THEN
+        RAISE EXCEPTION 'Fronta schema version % is newer than version {version} of this release; '
+            'install the Fronta release that matches the database', installed
+            USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
+END;
+$fronta$;
+
 CREATE TABLE IF NOT EXISTS fronta.meta (key text PRIMARY KEY, value text NOT NULL);
 
 CREATE TABLE IF NOT EXISTS fronta.task_types (
@@ -113,3 +128,16 @@ ALTER TABLE fronta.task_types ADD COLUMN IF NOT EXISTS paused boolean NOT NULL D
 ALTER TABLE fronta.tasks ADD COLUMN IF NOT EXISTS metadata jsonb;
 ALTER TABLE fronta.subscriptions ADD COLUMN IF NOT EXISTS backfill jsonb;
 ALTER TABLE fronta.subscriptions ADD COLUMN IF NOT EXISTS generation uuid NOT NULL DEFAULT gen_random_uuid();
+
+-- Earlier releases named the claim function after a version (`claim_v1`, before that `claim_tasks`).
+DO $fronta$
+DECLARE obsolete regprocedure;
+BEGIN
+    FOR obsolete IN
+        SELECT p.oid::regprocedure FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'fronta' AND (p.proname ~ '^claim_v[0-9]+$' OR p.proname = 'claim_tasks')
+    LOOP
+        EXECUTE 'DROP FUNCTION ' || obsolete;
+    END LOOP;
+END;
+$fronta$;

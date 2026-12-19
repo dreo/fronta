@@ -1,5 +1,5 @@
 -- Invoker privileges; VOLATILE gives the recount a fresh READ COMMITTED snapshot after locking.
-CREATE OR REPLACE FUNCTION fronta.claim_v{version}(
+CREATE OR REPLACE FUNCTION fronta.claim(
     p_types text[], p_worker text, p_lease double precision, p_deadline double precision,
     p_count integer
 ) RETURNS SETOF fronta.tasks
