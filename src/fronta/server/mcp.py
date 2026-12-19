@@ -11,7 +11,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
 from fronta.errors import FrontaError
-from fronta.model import JSON, State, TaskFilter
+from fronta.model import JSON, State
 from fronta.server.service import task_to_dict, task_type_to_dict
 
 if TYPE_CHECKING:
@@ -79,7 +79,7 @@ def make_mcp(service: Service) -> MCPServer[Any]:
     @mcp.tool(name="get_task", description="One task with its input, result, error and progress.")
     async def get_task(id: int) -> dict[str, Any]:
         with _tool_errors():
-            return task_to_dict(await service.get_task(id))
+            return task_to_dict(await service.client.get_task(id))
 
     @mcp.tool(name="list_tasks", description="Task summaries, newest first; keyset by `before`.")
     async def list_tasks(
@@ -89,35 +89,28 @@ def make_mcp(service: Service) -> MCPServer[Any]:
         before: int | None = None,
         limit: int | None = None,
     ) -> dict[str, Any]:
-        page = service.settings.list_page_size if limit is None else limit
         try:
-            flt = TaskFilter(
-                type,
-                None if state is None else State(state),
-                key,
-                before,
-                page,
-            )
+            selected = None if state is None else State(state)
         except ValueError as exc:
             raise ToolError(f"invalid state {state!r}") from exc
-        return await service.list_tasks(flt)
+        return await service.list_tasks(type, selected, key, before, limit)
 
     @mcp.tool(name="cancel", description="Cancel a queued task at once or a running one soon.")
     async def cancel(id: int) -> dict[str, Any]:
         with _tool_errors():
-            state = await service.cancel(id)
+            state = await service.client.cancel(id)
         return {"id": id, "state": state.value}
 
     @mcp.tool(name="pause", description="Pause new admissions of a task type.")
     async def pause(type: str) -> dict[str, bool]:
         with _tool_errors():
-            await service.pause(type)
+            await service.client.pause(task=type)
         return {"paused": True}
 
     @mcp.tool(name="resume", description="Resume admissions of a task type.")
     async def resume(type: str) -> dict[str, bool]:
         with _tool_errors():
-            await service.resume(type)
+            await service.client.resume(task=type)
         return {"paused": False}
 
     @mcp.tool(
@@ -126,11 +119,11 @@ def make_mcp(service: Service) -> MCPServer[Any]:
     )
     async def requeue(id: int) -> dict[str, Any]:
         with _tool_errors():
-            await service.requeue(id)
+            await service.client.requeue(id)
         return {"id": id, "state": "queued"}
 
     @mcp.tool(name="stats", description="Queue counts, oldest due work and subscription backlog.")
     async def stats() -> dict[str, Any]:
-        return await service.stats()
+        return await service.client.stats()
 
     return mcp

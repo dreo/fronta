@@ -7,7 +7,7 @@ import os
 import signal
 import sys
 
-from fronta import Settings, State, Worker, runtime, store, subscribe, task
+from fronta import Client, State, Worker, task
 from fronta.hints import Hints
 from tests.conftest import running
 from tests.stress.__main__ import rows
@@ -21,11 +21,12 @@ async def child(_ctx, inp):
 
 @task("hint_parent", input=Input)
 async def parent(ctx, inp):
-    return await ctx.enqueue(child, inp)
+    return await ctx.client.enqueue(child, inp)
 
 
 async def victim():
-    original = store.complete
+    client = Client()
+    original = client.store.complete
 
     async def complete(conn, outcomes):
         applied = await original(conn, outcomes)
@@ -36,8 +37,8 @@ async def victim():
     async def hold_hints(*_args):
         await asyncio.Event().wait()
 
-    store.complete, Hints._send = complete, hold_hints
-    worker = Worker([parent])
+    client.store.complete, Hints._send = complete, hold_hints
+    worker = Worker(client, [parent])
 
     async def announce():
         await worker.started.wait()
@@ -52,13 +53,13 @@ async def victim():
 
 
 async def measure(conn, dsn, _unused):
-    settings = Settings(dsn=dsn)
-    await runtime.open_pool(settings)
+    client = Client(dsn)
     process = None
     try:
         async with (
-            running(Worker([child], settings=settings)),
-            subscribe("crash", settings=settings) as feed,
+            client,
+            running(Worker(client, [child])),
+            client.subscribe("crash") as feed,
         ):
             # Let the child worker reach its idle poll ceiling before losing the enqueue hint.
             await asyncio.sleep(2)
@@ -74,7 +75,7 @@ async def measure(conn, dsn, _unused):
             )
             async with asyncio.timeout(15):
                 assert await process.stdout.readline() == b"ready\n"
-                task_id = await parent.enqueue(Input(n=7))
+                task_id = await client.enqueue(parent, Input(n=7))
                 out, err = await process.communicate()
             assert process.returncode == -signal.SIGKILL, (process.returncode, out, err)
             events = []
@@ -100,10 +101,10 @@ async def measure(conn, dsn, _unused):
             assert all(e.state is State.SUCCEEDED and e.attempt == 1 for e in events)
             delay = float(tasks[1]["delay_s"])
             return {
-                "passed": delay < settings.poll_interval_s,
+                "passed": delay < client.settings.poll_interval_s,
                 "worker_exit_code": process.returncode,
                 "child_enqueue_to_start_s": delay,
-                "poll_ceiling_s": settings.poll_interval_s,
+                "poll_ceiling_s": client.settings.poll_interval_s,
                 "tasks": tasks,
                 "events": [
                     {"seq": e.seq, "id": e.id, "state": e.state, "attempt": e.attempt}
@@ -114,7 +115,6 @@ async def measure(conn, dsn, _unused):
         if process is not None and process.returncode is None:
             process.kill()
             await process.wait()
-        await runtime.close_pool()
 
 
 if __name__ == "__main__":

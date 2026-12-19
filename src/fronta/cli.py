@@ -10,12 +10,12 @@ import sys
 from pathlib import Path
 
 import click
-import psycopg
 from pydantic import ValidationError
 
-from fronta import runtime, store
+from fronta.client import Client
 from fronta.config import Settings
 from fronta.errors import ConfigurationError
+from fronta.postgres import schema_sql
 from fronta.worker import Worker
 
 log = logging.getLogger(__name__)
@@ -82,19 +82,14 @@ def db() -> None:
 )
 def db_init(dsn: str, timeout: float) -> None:
     """Create the `fronta` schema (idempotent)."""
-
-    async def run() -> None:
-        settings = Settings(dsn=dsn, statement_timeout_s=timeout)  # type: ignore[call-arg]  # Field defaults
-        async with await psycopg.AsyncConnection.connect(
-            dsn, **runtime.connection_kwargs(settings, "fronta-init")
-        ) as conn:
-            await store.init_schema(conn)
-
     try:
-        asyncio.run(run())
+        settings = Settings(dsn=dsn, statement_timeout_s=timeout)  # type: ignore[call-arg]  # Field defaults
     except ValidationError as exc:
         raise click.ClickException(f"invalid settings: {exc}") from exc
-    except psycopg.Error as exc:
+    client = Client(settings=settings)
+    try:
+        asyncio.run(client.init())
+    except client.store.ERRORS as exc:
         raise click.ClickException(f"database error: {exc}") from exc
     except ConfigurationError as exc:  # the database belongs to a newer release
         raise click.ClickException(str(exc)) from exc
@@ -104,7 +99,7 @@ def db_init(dsn: str, timeout: float) -> None:
 @db.command("sql")
 def db_sql() -> None:
     """Print the complete, transactional schema DDL for a database administrator."""
-    click.echo("BEGIN;\n" + store.schema_sql() + "COMMIT;")
+    click.echo("BEGIN;\n" + schema_sql() + "COMMIT;")
 
 
 @main.command()
@@ -115,13 +110,13 @@ def worker(target: str) -> None:
     instance = load_object(target, Worker)
     assert isinstance(instance, Worker)  # noqa: S101  # narrowed by load_object
     try:
-        settings = instance.settings  # FRONTA_* is read here, not when the module was imported
+        settings = instance.client.settings  # FRONTA_* is read here, not at the import
     except ValidationError as exc:
         raise click.ClickException(f"invalid settings: {exc}") from exc
     log.info("worker target %s, concurrency %d", target, settings.concurrency)
     try:
         sys.exit(asyncio.run(instance.run()))
-    except psycopg.OperationalError as exc:  # could not reach the database at start
+    except instance.client.store.TEMPORARY_ERRORS as exc:  # could not reach the database at start
         raise click.ClickException(f"database unavailable: {exc}") from exc
     except ConfigurationError as exc:  # e.g. no FRONTA_DSN
         raise click.ClickException(str(exc)) from exc
@@ -151,9 +146,11 @@ def server(host: str | None, port: int | None) -> None:
             settings = Settings(**{**settings.model_dump(), **overrides})  # re-validated
     except ValidationError as exc:
         raise click.ClickException(f"invalid settings: {exc}") from exc
+    client = Client(settings=settings)
+    unavailable: tuple[type[Exception], ...] = (TimeoutError, *client.store.TEMPORARY_ERRORS)
     try:
-        serve(settings)
-    except (psycopg.OperationalError, TimeoutError) as exc:
+        serve(client)
+    except unavailable as exc:
         raise click.ClickException(f"database unavailable: {exc}") from exc
     except ConfigurationError as exc:
         raise click.ClickException(str(exc)) from exc

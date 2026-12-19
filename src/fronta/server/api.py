@@ -9,9 +9,8 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 
-from fronta.model import JSON, State, TaskFilter
+from fronta.model import JSON, MAX_PRIORITY, MIN_PRIORITY, State
 from fronta.server.service import Service, task_to_dict, task_type_to_dict
-from fronta.store import MAX_PRIORITY, MIN_PRIORITY
 
 
 def get_service(request: Request) -> Service:
@@ -79,7 +78,7 @@ async def enqueue(
 async def get_task(
     task_id: int, service: Annotated[Service, Depends(get_service)]
 ) -> dict[str, Any]:
-    return task_to_dict(await service.get_task(task_id))
+    return task_to_dict(await service.client.get_task(task_id))
 
 
 @router.get("/tasks")
@@ -92,14 +91,12 @@ async def list_tasks(  # noqa: PLR0913  # the filters, as specified
     before: int | None = None,
     limit: int | None = None,
 ) -> dict[str, Any]:
-    settings = service.settings
-    page = settings.list_page_size if limit is None else limit
-    return await service.list_tasks(TaskFilter(type, state, key, before, page))
+    return await service.list_tasks(type, state, key, before, limit)
 
 
 @router.post("/tasks/{task_id}/cancel")
 async def cancel(task_id: int, service: Annotated[Service, Depends(get_service)]) -> dict[str, Any]:
-    state = await service.cancel(task_id)
+    state = await service.client.cancel(task_id)
     return {"id": task_id, "state": state.value}
 
 
@@ -107,7 +104,7 @@ async def cancel(task_id: int, service: Annotated[Service, Depends(get_service)]
 async def pause(
     task_type: str, service: Annotated[Service, Depends(get_service)]
 ) -> dict[str, bool]:
-    await service.pause(task_type)
+    await service.client.pause(task=task_type)
     return {"paused": True}
 
 
@@ -115,7 +112,7 @@ async def pause(
 async def resume(
     task_type: str, service: Annotated[Service, Depends(get_service)]
 ) -> dict[str, bool]:
-    await service.resume(task_type)
+    await service.client.resume(task=task_type)
     return {"paused": False}
 
 
@@ -123,10 +120,10 @@ async def resume(
 async def requeue(
     task_id: int, service: Annotated[Service, Depends(get_service)]
 ) -> dict[str, Any]:
-    await service.requeue(task_id)
+    await service.client.requeue(task_id)
     return {"id": task_id, "state": "queued"}
 
 
 @router.get("/stats")
 async def stats(service: Annotated[Service, Depends(get_service)]) -> dict[str, Any]:
-    return await service.stats()
+    return await service.client.stats()

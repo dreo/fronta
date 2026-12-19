@@ -9,81 +9,72 @@ import time
 from uuid import uuid4
 
 import psycopg
-import pytest
 
-from fronta import Backoff, Settings, State, Worker, runtime, store, task
+from fronta import Backoff, Client, Settings, State, Worker, task
 from fronta.model import NewTask
 from tests.conftest import FAST, wait_until
 from tests.workers import In, sleep_task
 
 
-async def get(conn, task_id):
-    row = await store.get_task(conn, task_id)
-    assert row is not None
-    return row
-
-
-async def running_on(conn, task_id, worker_prefix):
-    row = await get(conn, task_id)
+async def running_on(client, task_id, worker_prefix):
+    row = await client.get_task(task_id)
     return row.state is State.RUNNING and (row.worker or "").startswith(worker_prefix)
 
 
-@pytest.mark.usefixtures("sdk")
 async def test_sigkilled_worker_is_reaped_and_its_task_rerun(
-    conn, settings, run_worker, subprocess_worker
+    client, conn, settings, run_worker, subprocess_worker
 ):
-    await store.publish_task_type(conn, sleep_task.spec)
-    task_id = await sleep_task.enqueue(In(n=3, sleep_s=3))
+    await client.store.publish_types(conn, [sleep_task.spec])
+    task_id = await client.enqueue(sleep_task, In(n=3, sleep_s=3))
     victim = subprocess_worker()
-    await wait_until(lambda: running_on(conn, task_id, ""), timeout=20)
-    claimed = await get(conn, task_id)
+    await wait_until(lambda: running_on(client, task_id, ""), timeout=20)
+    claimed = await client.get_task(task_id)
     assert claimed.attempt == 1
     killed_at = time.monotonic()
     victim.kill()
     victim.wait(timeout=10)
-    async with run_worker(Worker([sleep_task], settings=settings)):
+    async with run_worker(Worker(client, [sleep_task])):
         await wait_until(
-            lambda: _reaped(conn, task_id),
+            lambda: _reaped(client, task_id),
             timeout=settings.lease_s + settings.reaper_interval_s + 5,
         )
-        reaped = await get(conn, task_id)
+        reaped = await client.get_task(task_id)
         assert time.monotonic() - killed_at <= settings.lease_s + settings.reaper_interval_s + 3
         assert reaped.failures == 1
         assert reaped.error["type"] == "LeaseExpired"
         assert claimed.worker in reaped.error["message"]
         # ... and the fresh worker cannot run it before the retry delay, then runs it.
-        await wait_until(lambda: _state(conn, task_id, State.SUCCEEDED), timeout=30)
-    final = await get(conn, task_id)
+        await wait_until(lambda: _state(client, task_id, State.SUCCEEDED), timeout=30)
+    final = await client.get_task(task_id)
     assert final.attempt == 2
     assert final.failures == 1
     assert final.result["n"] == 3
     assert final.worker != claimed.worker
 
 
-@pytest.mark.usefixtures("sdk")
 async def test_fencing_rejects_the_stale_completion_of_a_stopped_worker(
-    conn, settings, run_worker, subprocess_worker
+    client, conn, settings, run_worker, subprocess_worker
 ):
-    await store.publish_task_type(conn, sleep_task.spec)
-    task_id = await sleep_task.enqueue(In(n=1, sleep_s=3))
+    await client.store.publish_types(conn, [sleep_task.spec])
+    task_id = await client.enqueue(sleep_task, In(n=1, sleep_s=3))
     stale = subprocess_worker()
-    await wait_until(lambda: running_on(conn, task_id, ""), timeout=20)
-    first = await get(conn, task_id)
+    await wait_until(lambda: running_on(client, task_id, ""), timeout=20)
+    first = await client.get_task(task_id)
     stale.send_signal(signal.SIGSTOP)
-    async with run_worker(Worker([sleep_task], settings=settings)) as fresh:
+    async with run_worker(Worker(client, [sleep_task])) as fresh:
         await wait_until(
-            lambda: _reaped(conn, task_id),
+            lambda: _reaped(client, task_id),
             timeout=settings.lease_s + settings.reaper_interval_s + 5,
         )
-        await wait_until(lambda: _state(conn, task_id, State.SUCCEEDED), timeout=30)
-        second = await get(conn, task_id)
+        await wait_until(lambda: _state(client, task_id, State.SUCCEEDED), timeout=30)
+        second = await client.get_task(task_id)
         assert second.attempt == 2
         assert second.worker == fresh.worker_id
         stale.send_signal(signal.SIGCONT)
         await asyncio.sleep(2.0)  # the stale worker wakes up and tries to complete attempt 1
         stale.send_signal(signal.SIGTERM)
         stale.wait(timeout=15)
-    final = await get(conn, task_id)
+    final = await client.get_task(task_id)
     assert final.state is State.SUCCEEDED
     assert final.attempt == 2
     assert final.worker == fresh.worker_id
@@ -93,11 +84,12 @@ async def test_fencing_rejects_the_stale_completion_of_a_stopped_worker(
     assert first.worker != fresh.worker_id
 
 
-@pytest.mark.usefixtures("sdk")
-async def test_worker_whose_heartbeat_is_rejected_stops_its_task(conn, settings, run_worker):
-    async with run_worker(Worker([sleep_task], settings=settings)) as worker:
-        task_id = await sleep_task.enqueue(In(sleep_s=60))
-        await wait_until(lambda: _state(conn, task_id, State.RUNNING))
+async def test_worker_whose_heartbeat_is_rejected_stops_its_task(
+    client, conn, settings, run_worker
+):
+    async with run_worker(Worker(client, [sleep_task])) as worker:
+        task_id = await client.enqueue(sleep_task, In(sleep_s=60))
+        await wait_until(lambda: _state(client, task_id, State.RUNNING))
         assert not await _gone(worker, task_id)
         # Someone else owns the row now (a new token): this worker's writes must all fail.
         await conn.execute(
@@ -106,15 +98,14 @@ async def test_worker_whose_heartbeat_is_rejected_stops_its_task(conn, settings,
         await wait_until(
             lambda: _gone(worker, task_id), timeout=settings.heartbeat_s + settings.grace_s + 5
         )
-    row = await get(conn, task_id)
+    row = await client.get_task(task_id)
     assert row.state is State.RUNNING  # untouched: the outcome was discarded, not written
     assert row.attempt == 1
 
 
-@pytest.mark.usefixtures("sdk")
-async def test_listener_reconnects_after_its_backend_is_terminated(conn, dsn, run_worker):
+async def test_listener_reconnects_after_its_backend_is_terminated(client, conn, dsn, run_worker):
     slow_beats = Settings(dsn=dsn, **{**FAST, "heartbeat_s": 30.0, "lease_s": 60.0})
-    async with run_worker(Worker([sleep_task], settings=slow_beats)):
+    async with run_worker(Worker(Client(settings=slow_beats), [sleep_task])):
         await wait_until(lambda: _listening(conn), timeout=10)
         old = await _listener_pids(conn)
         await conn.execute(
@@ -123,12 +114,11 @@ async def test_listener_reconnects_after_its_backend_is_terminated(conn, dsn, ru
         )
         # A terminated backend can linger in pg_stat_activity: wait for a *new* listener.
         await wait_until(lambda: _fresh_listener(conn, old), timeout=10)
-        task_id = await sleep_task.enqueue(In(sleep_s=60))
-        await wait_until(lambda: _state(conn, task_id, State.RUNNING), timeout=10)
-        await store.request_cancel(conn, task_id)
-        runtime.hints(slow_beats).cancel([task_id])
+        task_id = await client.enqueue(sleep_task, In(sleep_s=60))
+        await wait_until(lambda: _state(client, task_id, State.RUNNING), timeout=10)
+        assert await client.cancel(task_id) is State.RUNNING
         # Only NOTIFY can deliver this in time (heartbeats are 30 s apart).
-        await wait_until(lambda: _state(conn, task_id, State.CANCELLED), timeout=5)
+        await wait_until(lambda: _state(client, task_id, State.CANCELLED), timeout=5)
 
 
 async def _listener_pids(conn) -> set[int]:
@@ -147,38 +137,37 @@ async def _fresh_listener(conn, old: set[int]):
     return bool(await _listener_pids(conn) - old)
 
 
-async def _reaped(conn, task_id):
-    return (await get(conn, task_id)).failures >= 1
+async def _reaped(client, task_id):
+    return (await client.get_task(task_id)).failures >= 1
 
 
-async def _state(conn, task_id, state):
-    return (await get(conn, task_id)).state is state
+async def _state(client, task_id, state):
+    return (await client.get_task(task_id)).state is state
 
 
 async def _gone(worker, task_id):
     return task_id not in [a.row.id for a in worker.attempts.values()]
 
 
-@pytest.mark.usefixtures("sdk")
 async def test_heartbeats_end_when_the_attempt_settles_even_if_a_cancellation_is_lost(
-    conn, dsn, run_worker, monkeypatch
+    client, dsn, run_worker, monkeypatch
 ):
     """psycopg-pool < 3.2.8 could swallow the controller's cancellation inside `connection()`;
     the heartbeat loop must still end by itself, or a finished attempt keeps beating (and the
     worker cannot stop) until the pool closes."""
-    real_heartbeat = store.heartbeat
+    quick = Client(settings=Settings(dsn=dsn, **{**FAST, "heartbeat_s": 0.05, "lease_s": 60.0}))
+    real_heartbeat = quick.store.renew
 
     async def heartbeat_that_loses_cancellation(conn, renewals, lease_s):
         with contextlib.suppress(asyncio.CancelledError):  # the controller's cancel lands
             await asyncio.sleep(30)  # here and is lost, as in the buggy library
         return await real_heartbeat(conn, renewals, lease_s)
 
-    monkeypatch.setattr(store, "heartbeat", heartbeat_that_loses_cancellation)
-    quick = Settings(dsn=dsn, **{**FAST, "heartbeat_s": 0.05, "lease_s": 60.0})
+    monkeypatch.setattr(quick.store, "renew", heartbeat_that_loses_cancellation)
     started = time.monotonic()
-    async with run_worker(Worker([sleep_task], settings=quick)):
-        task_id = await sleep_task.enqueue(In(sleep_s=0.2))
-        await wait_until(lambda: _state(conn, task_id, State.SUCCEEDED), timeout=10)
+    async with run_worker(Worker(quick, [sleep_task])):
+        task_id = await client.enqueue(sleep_task, In(sleep_s=0.2))
+        await wait_until(lambda: _state(client, task_id, State.SUCCEEDED), timeout=10)
     assert time.monotonic() - started < 10, "the worker could not stop: heartbeats kept running"
 
 
@@ -192,8 +181,7 @@ async def slow_to_stop_task(_ctx, inp):
         raise
 
 
-@pytest.mark.usefixtures("sdk")
-async def test_a_lost_lease_stops_the_heartbeats(conn, dsn, run_worker, monkeypatch):
+async def test_a_lost_lease_stops_the_heartbeats(client, dsn, run_worker, monkeypatch):
     """After the store reports the lease lost, the attempt is stopped and never beaten again,
     however long its handler takes to wind down."""
     calls = 0
@@ -203,11 +191,11 @@ async def test_a_lost_lease_stops_the_heartbeats(conn, dsn, run_worker, monkeypa
         calls += 1
         return {}
 
-    monkeypatch.setattr(store, "heartbeat", heartbeat_lost)
-    quick = Settings(dsn=dsn, **{**FAST, "heartbeat_s": 0.05, "lease_s": 60.0})
-    async with run_worker(Worker([slow_to_stop_task], settings=quick)):
-        task_id = await slow_to_stop_task.enqueue(In(sleep_s=30))
-        await wait_until(lambda: _state(conn, task_id, State.RUNNING), timeout=10)
+    quick = Client(settings=Settings(dsn=dsn, **{**FAST, "heartbeat_s": 0.05, "lease_s": 60.0}))
+    monkeypatch.setattr(quick.store, "renew", heartbeat_lost)
+    async with run_worker(Worker(quick, [slow_to_stop_task])):
+        task_id = await client.enqueue(slow_to_stop_task, In(sleep_s=30))
+        await wait_until(lambda: _state(client, task_id, State.RUNNING), timeout=10)
         await wait_until(lambda: _beats_at_least(lambda: calls, 1), timeout=10)
         await asyncio.sleep(1.0)  # the handler winds down; twenty intervals pass
     assert calls == 1
@@ -218,16 +206,19 @@ async def _beats_at_least(count, n):
 
 
 async def test_lost_claim_response_releases_orphans_without_charging_failure(
-    conn, settings, run_worker, monkeypatch
+    client, conn, run_worker, monkeypatch
 ):
 
-    await store.publish_task_type(conn, sleep_task.spec)
-    ids = [await store.enqueue(conn, NewTask("sleep", "{}", sleep_task.policy)) for _ in range(5)]
-    original_claim, original_release = store.claim, store.release_orphans
+    await client.store.publish_types(conn, [sleep_task.spec])
+    ids = [
+        await client.store.enqueue(conn, NewTask("sleep", "{}", sleep_task.policy), notify=False)
+        for _ in range(5)
+    ]
+    original_claim, original_release = client.store.claim, client.store.release_orphans
     lost, released = [], []
 
-    async def lose_response(c, **kwargs):
-        rows = await original_claim(c, **kwargs)
+    async def lose_response(c, *args):
+        rows = await original_claim(c, *args)
         if rows and not lost:
             lost.extend(r.id for r in rows)
             await c.close()
@@ -239,45 +230,42 @@ async def test_lost_claim_response_releases_orphans_without_charging_failure(
         released.extend(i for i, _, _ in rows)
         return rows
 
-    monkeypatch.setattr(store, "claim", lose_response)
-    monkeypatch.setattr(store, "release_orphans", release)
-    async with run_worker(Worker([sleep_task], settings=settings)):
+    monkeypatch.setattr(client.store, "claim", lose_response)
+    monkeypatch.setattr(client.store, "release_orphans", release)
+    async with run_worker(Worker(client, [sleep_task])):
 
         async def done():
-            return all([(await store.get_task(conn, i)).state is State.SUCCEEDED for i in ids])
+            return all([(await client.get_task(i)).state is State.SUCCEEDED for i in ids])
 
         await wait_until(done)
     assert sorted(lost) == sorted(released) == ids
     for i in ids:
-        row = await store.get_task(conn, i)
+        row = await client.get_task(i)
         assert row.failures == 0
         assert row.attempt == 2
 
 
-async def test_orphan_release_excludes_live_attempts_and_other_workers(conn):
+async def test_orphan_release_excludes_live_attempts_and_other_workers(client, conn):
 
-    await store.publish_task_type(conn, sleep_task.spec)
+    await client.store.publish_types(conn, [sleep_task.spec])
     for _ in range(3):
-        await store.enqueue(conn, NewTask("sleep", "{}", sleep_task.policy))
-    rows = await store.claim(conn, types=["sleep"], worker="one", lease_s=30, deadline_s=1, count=2)
-    other = await store.claim(
-        conn, types=["sleep"], worker="two", lease_s=30, deadline_s=1, count=1
-    )
-    await store.request_cancel(conn, rows[1].id)
-    assert await store.release_orphans(conn, "one", [rows[0].token]) == [
+        await client.store.enqueue(conn, NewTask("sleep", "{}", sleep_task.policy), notify=False)
+    rows = await client.store.claim(conn, types=["sleep"], worker="one", lease_s=30, count=2)
+    other = await client.store.claim(conn, types=["sleep"], worker="two", lease_s=30, count=1)
+    await client.store.request_cancel(conn, rows[1].id)
+    assert await client.store.release_orphans(conn, "one", [rows[0].token]) == [
         (rows[1].id, "sleep", State.CANCELLED)
     ]
-    assert (await store.get_task(conn, rows[0].id)).state is State.RUNNING
-    assert (await store.get_task(conn, other[0].id)).state is State.RUNNING
+    assert (await client.get_task(rows[0].id)).state is State.RUNNING
+    assert (await client.get_task(other[0].id)).state is State.RUNNING
     # A live attempt whose token is gone does not protect a newer, orphaned claim of its task.
-    assert await store.release_orphans(conn, "one", [uuid4()]) == [
+    assert await client.store.release_orphans(conn, "one", [uuid4()]) == [
         (rows[0].id, "sleep", State.QUEUED)
     ]
 
 
-@pytest.mark.usefixtures("sdk")
 async def test_a_reclaimed_task_is_renewed_while_its_lost_attempt_cleans_up(
-    conn, settings, run_worker
+    client, conn, settings, run_worker
 ):
     """One worker can own two attempts of one task; the end of the first must not orphan the other.
 
@@ -298,18 +286,18 @@ async def test_a_reclaimed_task_is_renewed_while_its_lost_attempt_cleans_up(
             ended.append(ctx.attempt)
 
     patient = settings.model_copy(update={"grace_s": 5.0})
-    async with run_worker(Worker([handler], settings=patient)) as worker:
-        task_id = await handler.enqueue(In())
-        await wait_until(lambda: _state(conn, task_id, State.RUNNING))
+    async with run_worker(Worker(Client(settings=patient), [handler])) as worker:
+        task_id = await client.enqueue(handler, In())
+        await wait_until(lambda: _state(client, task_id, State.RUNNING))
         async with conn.transaction():  # no renewal may slip in between
             await conn.execute("UPDATE fronta.tasks SET lease_until = now() - interval '1 s'")
-            await store.reap(conn)
+            await client.store.reap(conn)
 
         async def two_attempts():
             return [a.row.attempt for a in worker.attempts.values()] == [1, 2]
 
         await wait_until(two_attempts)
-        await wait_until(lambda: _state(conn, task_id, State.SUCCEEDED), timeout=15)
-    row = await get(conn, task_id)
+        await wait_until(lambda: _state(client, task_id, State.SUCCEEDED), timeout=15)
+    row = await client.get_task(task_id)
     assert (row.attempt, row.failures) == (2, 1)  # only the lost lease was charged
     assert ended == [1, 2]

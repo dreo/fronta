@@ -29,8 +29,10 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
 
-from fronta import Settings, State, runtime, store, subscribe
+import fronta
+from fronta import Client, Settings, State, postgres
 from fronta.model import TaskFilter
 from tests.stress.worker import Input, definition, payload_text
 
@@ -39,7 +41,7 @@ REPO = Path(__file__).resolve().parents[2]
 
 def source_fingerprint():
     source_hash = hashlib.sha256()
-    source_root = Path(store.__file__).resolve().parent
+    source_root = Path(fronta.__file__).resolve().parent
     for source in sorted(
         p
         for p in source_root.rglob("*")
@@ -315,14 +317,21 @@ def worker_metrics(files, start, end):
     }
 
 
+async def wake(conn, definitions):
+    await conn.execute(
+        "SELECT pg_notify('fronta_wake', name) FROM unnest(%s::text[]) AS name",
+        ([d.name for d in definitions],),
+    )
+
+
 async def drain(conn, dsn, config, directory):
     processes, files, handles = [], [], []
     producer_metrics = None
     feed_metrics, feeding = {}, None
     n = config.get("jobs", 2000)
     definitions = [definition(config, name) for name in config.get("types", ["stress"])]
-    for definition_ in definitions:
-        await store.publish_task_type(conn, definition_.spec)
+    store = Client(dsn).store
+    await store.publish_types(conn, [d.spec for d in definitions])
     try:
         for i in range(config.get("workers", 1)):
             output = directory / f"worker-{i}.json"
@@ -347,7 +356,7 @@ async def drain(conn, dsn, config, directory):
                 await asyncio.sleep(0.05)
         warmup = config.get("warmup", 100)
         await seed(conn, config, warmup)
-        await conn.execute("SELECT pg_notify('fronta_wake', '')")
+        await wake(conn, definitions)
         await wait_done(conn, warmup, processes, 120)
         # Empty tables after warmup: prepared connections stay warm; measured backlog is exact.
         await conn.execute("TRUNCATE fronta.tasks, fronta.events RESTART IDENTITY")
@@ -374,11 +383,10 @@ async def drain(conn, dsn, config, directory):
         else:
             async with conn.transaction():
                 if config.get("gate") == "publish":
-                    for definition_ in definitions:
-                        await store.publish_task_type(conn, definition_.spec)
+                    await store.publish_types(conn, [d.spec for d in definitions])
                 else:
                     await conn.execute("UPDATE fronta.tasks SET run_at=now() WHERE state='queued'")
-                await conn.execute("SELECT pg_notify('fronta_wake', '')")
+                await wake(conn, definitions)
         await wait_done(conn, n + config.get("history", 0), processes, config.get("timeout_s", 180))
         if feeding is not None:
             await asyncio.wait_for(feeding, 30)
@@ -442,7 +450,7 @@ async def drain(conn, dsn, config, directory):
 
 async def consume_feed(dsn, expected, ready, metrics):
     seen, ages = set(), []
-    async with subscribe("benchmark", settings=Settings(dsn=dsn)) as feed:
+    async with Client(dsn) as client, client.subscribe("benchmark") as feed:
         clock = await feed_clock(feed.conn)
         metrics["clock"] = clock
         metrics["latency_bound"] = "upper: timestamp precedes durable commit; includes age query"
@@ -487,21 +495,19 @@ async def live_produce(dsn, config, definitions, n):
     clients = config.get("clients", 8)
     if config.get("producers", 1) > 1:
         return await producer_processes(dsn, config, n)
-    await runtime.open_pool(Settings(dsn=dsn, pool_size=clients))
     work = iter(range(n))
     payload = payload_text(config)
 
-    async def produce():
+    async def produce(client):
         for i in work:
-            await definitions[i % len(definitions)].enqueue(
+            await client.enqueue(
+                definitions[i % len(definitions)],
                 Input(n=i, payload=payload),
                 concurrency_key=f"k{i % config['keys']}" if config.get("keys") else None,
             )
 
-    try:
-        await asyncio.gather(*(produce() for _ in range(clients)))
-    finally:
-        await runtime.close_pool()
+    async with Client(settings=Settings(dsn=dsn, pool_size=clients)) as client:
+        await asyncio.gather(*(produce(client) for _ in range(clients)))
 
 
 async def producer_processes(dsn, config, n):
@@ -541,13 +547,15 @@ async def producer_processes(dsn, config, n):
 
 
 async def enqueue(conn, dsn, config, _directory):
+    """An application that owns its connections and transactions."""
     definition_ = definition(config)
-    await store.publish_task_type(conn, definition_.spec)
+    client = Client(dsn)
+    await client.store.publish_types(conn, [definition_.spec])
     clients, batch, n = config.get("clients", 8), config.get("batch", 1), config.get("jobs", 2000)
     timings = []
-    pool = await runtime.open_pool(Settings(dsn=dsn, pool_size=clients))
-    try:
-        await pool.resize(clients, clients)
+    async with AsyncConnectionPool(
+        dsn, min_size=clients, max_size=clients, open=False, kwargs={"autocommit": True}
+    ) as pool:
         await pool.wait()
         work = iter(range(0, n, batch))
 
@@ -560,7 +568,7 @@ async def enqueue(conn, dsn, config, _directory):
                     try:
                         async with c.transaction():
                             for i in range(offset, min(n, offset + batch)):
-                                await definition_.enqueue(Input(n=i), conn=c)
+                                await client.bind(c).enqueue(definition_, Input(n=i))
                     finally:
                         if config.get("non_autocommit"):
                             await c.set_autocommit(True)
@@ -581,12 +589,11 @@ async def enqueue(conn, dsn, config, _directory):
             "correctness": {"queued": count},
             "statements": await profile(conn),
         }
-    finally:
-        await runtime.close_pool()
 
 
-async def claims(conn, _dsn, config, _directory):
-    await store.publish_task_type(conn, definition(config).spec)
+async def claims(conn, dsn, config, _directory):
+    store = Client(dsn).store
+    await store.publish_types(conn, [definition(config).spec])
     shape, backlog = config.get("shape", "due"), config.get("backlog", 100000)
     if shape == "due":
         await seed(conn, {}, backlog)
@@ -619,7 +626,7 @@ async def claims(conn, _dsn, config, _directory):
     async with conn.transaction():
         plan = await scalar(
             conn,
-            sql.SQL("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ") + store._CANDIDATE,
+            sql.SQL("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ") + postgres._CANDIDATE,
             candidate_params,
         )
         raise psycopg.Rollback
@@ -628,9 +635,7 @@ async def claims(conn, _dsn, config, _directory):
     start = time.monotonic()
     for _ in range(config.get("samples", 50)):
         begin = time.monotonic()
-        row = await store.claim(
-            conn, types=types, worker="probe", lease_s=30, deadline_s=5, count=1
-        )
+        row = await store.claim(conn, types, "probe", lease_s=30, count=1)
         timings.append(time.monotonic() - begin)
         assert len(row) == 1
         assert row[0].type == "stress"
@@ -646,8 +651,9 @@ async def claims(conn, _dsn, config, _directory):
     }
 
 
-async def listing(conn, _dsn, config, _directory):
+async def listing(conn, dsn, config, _directory):
     """Rare terminal-type history detects the read cost of removing full state/type indexes."""
+    store = Client(dsn).store
     await seed(conn, {}, 100, state="succeeded")
     await seed(conn, {}, config.get("backlog", 1000000), state="succeeded", task_type="other")
     await conn.execute("VACUUM ANALYZE fronta.tasks")
@@ -656,7 +662,7 @@ async def listing(conn, _dsn, config, _directory):
     start = time.monotonic()
     for _ in range(config.get("samples", 30)):
         begin = time.monotonic()
-        found = await store.list_tasks(conn, TaskFilter(type="stress", state=State.SUCCEEDED))
+        found = await store.list_tasks(conn, TaskFilter("stress", State.SUCCEEDED))
         timings.append(time.monotonic() - begin)
         assert len(found) == 50
         assert all(r.type == "stress" for r in found)
@@ -758,7 +764,7 @@ async def main(args):
         await admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
         try:
             async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as conn:
-                await store.init_schema(conn)
+                await Client(dsn).init()
                 # Optional profiling; absence must not block the benchmark.
                 try:
                     await conn.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")

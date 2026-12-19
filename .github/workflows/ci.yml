@@ -111,7 +111,7 @@ jobs:
           uv venv --python ${{ matrix.python }} /tmp/base && uv pip install --python /tmp/base/bin/python dist/*.whl
           /tmp/base/bin/fronta --version && /tmp/base/bin/python -c "import fronta, sys; assert not any(m.startswith(('fastapi', 'mcp', 'uvicorn')) for m in sys.modules)"
           uv venv --python ${{ matrix.python }} /tmp/server && uv pip install --python /tmp/server/bin/python "$(ls dist/*.whl)[server]"
-          /tmp/server/bin/fronta server --help && /tmp/server/bin/python -c "from fronta import Settings; from fronta.server import create_app; create_app(Settings(dsn='postgresql://x', server_token='x'))"
+          /tmp/server/bin/fronta server --help && /tmp/server/bin/python -c "from fronta import Client, Settings; from fronta.server import create_app; create_app(Client(settings=Settings(dsn='postgresql://x', server_token='x')))"
           uv venv --python ${{ matrix.python }} /tmp/sdist && uv pip install --python /tmp/sdist/bin/python dist/*.tar.gz
           /tmp/sdist/bin/fronta --version
 
@@ -151,4 +151,4 @@ jobs:
           uv venv --python 3.13 /tmp/base && uv pip install --python /tmp/base/bin/python dist/*.whl
           /tmp/base/bin/fronta --version && /tmp/base/bin/python -c "import fronta, sys; assert sys.platform == 'darwin'; assert not any(m.startswith(('fastapi', 'mcp', 'uvicorn')) for m in sys.modules)"
           uv venv --python 3.13 /tmp/server && uv pip install --python /tmp/server/bin/python "$(ls dist/*.whl)[server]"
-          /tmp/server/bin/fronta server --help && /tmp/server/bin/python -c "from fronta import Settings; from fronta.server import create_app; create_app(Settings(dsn='postgresql://x', server_token='x'))"
+          /tmp/server/bin/fronta server --help && /tmp/server/bin/python -c "from fronta import Client, Settings; from fronta.server import create_app; create_app(Client(settings=Settings(dsn='postgresql://x', server_token='x')))"

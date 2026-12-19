@@ -10,18 +10,17 @@ from typing import Any
 
 import pytest
 from click.testing import CliRunner
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from fronta import (
     Backoff,
+    Client,
     ConfigurationError,
     Policy,
     Sandbox,
     Settings,
     Worker,
     process_task,
-    runtime,
-    store,
     task,
 )
 from fronta.cli import main
@@ -117,44 +116,43 @@ def test_input_schema_is_the_pydantic_validation_schema():
 
 
 def test_worker_rejects_empty_and_duplicate_definitions():
-    with pytest.raises(Exception, match="at least one"):
-        Worker([])
-    with pytest.raises(Exception, match="duplicate"):
-        Worker([sleep_task, sleep_task])
+    with pytest.raises(ConfigurationError, match="at least one"):
+        Worker(Client(), [])
+    with pytest.raises(ConfigurationError, match="duplicate"):
+        Worker(Client(), [sleep_task, sleep_task])
 
 
-def test_building_a_worker_needs_no_environment(monkeypatch):
-    monkeypatch.delenv("FRONTA_DSN", raising=False)
-    monkeypatch.setattr(runtime, "_settings", None)
-    worker = Worker([sleep_task])  # a task module imports anywhere, e.g. under pytest or mypy
-    assert worker.settings.dsn is None  # FRONTA_* is read when the worker starts ...
+def test_building_a_client_and_a_worker_needs_no_environment(monkeypatch):
+    monkeypatch.setenv("FRONTA_CONCURRENCY", "none of your business")
+    worker = Worker(Client(), [sleep_task])  # a task module imports anywhere, e.g. under mypy
+    monkeypatch.setenv("FRONTA_CONCURRENCY", "3")
+    assert worker.settings.concurrency == 3  # FRONTA_* is read when the worker starts ...
 
 
 async def test_a_worker_without_a_dsn_fails_at_start_with_a_clear_error(monkeypatch):
     monkeypatch.delenv("FRONTA_DSN", raising=False)
     with pytest.raises(ConfigurationError, match="FRONTA_DSN"):
-        await Worker([sleep_task], settings=Settings()).run()  # ... and only a DSN is missing
+        await Worker(Client(), [sleep_task]).run()  # ... and only a DSN is missing
 
 
-async def test_definitions_are_published_atomically(conn, settings, monkeypatch):
+async def test_definitions_are_published_atomically(client, conn):
     """A failed publish leaves no partial definition set behind."""
-    original = store.publish_task_type
 
-    async def flaky(conn_, spec):
-        if spec.name == "limited":
-            msg = "simulated publish failure"
-            raise RuntimeError(msg)
-        return await original(conn_, spec)
+    class Refused(BaseModel):
+        n: int = Field(0, description="\x00")  # `jsonb` does not take the schema
 
-    monkeypatch.setattr(store, "publish_task_type", flaky)
-    with pytest.raises(RuntimeError, match="simulated publish failure"):
-        await Worker([sleep_task, limited_task], settings=settings).run()
-    assert await store.get_task_types(conn) == []
+    @task("refused", input=Refused)
+    async def refused(ctx, inp):
+        del ctx, inp
+
+    with pytest.raises(client.store.ERRORS, match="Unicode"):
+        await Worker(client, [sleep_task, refused]).run()
+    assert await client.store.get_task_types(conn) == []
 
 
-async def test_worker_start_publishes_schemas_policy_and_limits(conn, settings, run_worker):
-    async with run_worker(Worker([sleep_task, limited_task], settings=settings)):
-        rows = {row.name: row for row in await store.get_task_types(conn)}
+async def test_worker_start_publishes_schemas_policy_and_limits(client, conn, run_worker):
+    async with run_worker(Worker(client, [sleep_task, limited_task])):
+        rows = {row.name: row for row in await client.store.get_task_types(conn)}
     assert set(rows) == {"sleep", "limited"}
     assert rows["sleep"].executor is Executor.ASYNCIO
     assert rows["sleep"].input_schema == sleep_task.spec.input_schema
@@ -165,7 +163,7 @@ async def test_worker_start_publishes_schemas_policy_and_limits(conn, settings, 
 
 
 async def test_same_name_different_fingerprint_last_writer_wins_with_a_warning(
-    conn, settings, run_worker, caplog
+    client, conn, run_worker, caplog
 ):
     class Other(BaseModel):
         x: str
@@ -174,23 +172,23 @@ async def test_same_name_different_fingerprint_last_writer_wins_with_a_warning(
     async def other(ctx: Any, inp: Other) -> None:
         del ctx, inp
 
-    async with run_worker(Worker([sleep_task], settings=settings)):
+    async with run_worker(Worker(client, [sleep_task])):
         pass
     with caplog.at_level(logging.WARNING, logger="fronta.worker"):
-        async with run_worker(Worker([other], settings=settings)):
+        async with run_worker(Worker(client, [other])):
             pass
-    row = await store.get_task_type(conn, "sleep")
+    row = await client.store.get_task_type(conn, "sleep")
     assert row is not None
     assert row.fingerprint == other.spec.fingerprint
     assert row.policy.max_attempts == 9
     assert any("last writer wins" in record.message for record in caplog.records)
 
 
-async def test_republishing_the_same_definition_is_silent(settings, run_worker, caplog):
-    async with run_worker(Worker([sleep_task], settings=settings)):
+async def test_republishing_the_same_definition_is_silent(client, run_worker, caplog):
+    async with run_worker(Worker(client, [sleep_task])):
         pass
     with caplog.at_level(logging.WARNING, logger="fronta.worker"):
-        async with run_worker(Worker([sleep_task], settings=settings)):
+        async with run_worker(Worker(client, [sleep_task])):
             pass
     assert not [r for r in caplog.records if "last writer wins" in r.message]
 

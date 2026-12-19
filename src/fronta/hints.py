@@ -1,4 +1,4 @@
-"""Coalesced wake, cancellation and feed hints, sent outside durable task commits."""
+"""Coalesced NOTIFY hints, sent on their own connection outside durable task commits."""
 
 from __future__ import annotations
 
@@ -11,35 +11,29 @@ import psycopg
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    from fronta.model import Hint
+
 log = logging.getLogger(__name__)
+
+CHANNELS = {"task": "fronta_wake", "cancel": "fronta_cancel", "feed": "fronta_feed"}
 
 
 class Hints:
     def __init__(self, dsn: str, kwargs: dict[str, Any]) -> None:
         self.dsn, self.kwargs = dsn, kwargs
-        self._wake: set[str] = set()
-        self._cancel: set[int] = set()
-        self._feed: set[str] = set()
+        self._pending: set[Hint] = set()
         self._task: asyncio.Task[None] | None = None
         self._ready = asyncio.Event()
-        self._closing = False
+        self._closing = self._closed = False
 
-    def wake(self, types: Iterable[str]) -> None:
-        self._wake.update(types)
-        self._schedule()
-
-    def cancel(self, ids: Iterable[int]) -> None:
-        self._cancel.update(ids)
-        self._schedule()
-
-    def feed(self, states: Iterable[str]) -> None:
-        self._feed.update(states)
-        self._schedule()
-
-    def _schedule(self) -> None:
-        self._ready.set()
-        if self._task is None or self._task.done():
-            self._task = asyncio.create_task(self._run(), name="fronta-hints")
+    def add(self, hints: Iterable[Hint]) -> None:
+        if self._closed:
+            return
+        self._pending.update(hints)
+        if self._pending:
+            self._ready.set()
+            if self._task is None or self._task.done():
+                self._task = asyncio.create_task(self._run(), name="fronta-hints")
 
     async def _send(
         self, conn: psycopg.AsyncConnection[Any], notices: list[tuple[str, str]]
@@ -61,14 +55,12 @@ class Hints:
             while True:
                 await self._ready.wait()
                 self._ready.clear()
-                if self._closing and not (self._wake or self._cancel or self._feed):
+                if self._closing and not self._pending:
                     return
-                wakes, cancels, feed = self._wake, self._cancel, self._feed
-                self._wake, self._cancel, self._feed = set(), set(), set()
-                notices = [("fronta_wake", t) for t in wakes]
-                notices.extend(("fronta_cancel", str(i)) for i in cancels)
-                if feed:
-                    notices.append(("fronta_feed", ",".join(sorted(feed))))
+                batch, self._pending = self._pending, set()
+                notices = [(CHANNELS[h.kind], h.value) for h in batch if h.kind != "feed"]
+                if states := sorted(h.value for h in batch if h.kind == "feed"):
+                    notices.append((CHANNELS["feed"], ",".join(states)))
                 try:
                     if conn is None:
                         conn = await psycopg.AsyncConnection.connect(self.dsn, **self.kwargs)
@@ -77,9 +69,7 @@ class Hints:
                     if self._closing:
                         self._ready.set()
                 except (psycopg.Error, OSError):
-                    self._wake.update(wakes)
-                    self._cancel.update(cancels)
-                    self._feed |= feed
+                    self._pending |= batch
                     self._ready.set()
                     log.warning("hint delivery failed; retrying", exc_info=True)
                     if conn is not None:
@@ -94,14 +84,13 @@ class Hints:
     async def close(self, *, immediate: bool = False) -> None:
         self._closing = True
         self._ready.set()
+        if self._task is not None and not immediate:
+            try:
+                await asyncio.wait_for(asyncio.shield(self._task), 5)
+            except TimeoutError:
+                log.warning("hint flush timed out; polling will recover")
+        self._closed = True
         if self._task is not None:
-            if not immediate:
-                try:
-                    await asyncio.wait_for(asyncio.shield(self._task), 5)
-                except TimeoutError:
-                    log.warning("hint flush timed out; polling will recover")
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
-        self._wake.clear()
-        self._cancel.clear()
-        self._feed.clear()
+        self._pending.clear()

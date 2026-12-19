@@ -3,15 +3,23 @@
 import asyncio
 
 import psycopg
-import pytest
+import pytest_asyncio
 
-from fronta import Worker, runtime, subscribe, task
+from fronta import Client, State, Worker, task
 from fronta.hints import Hints
+from fronta.model import Hint
 from tests.conftest import wait_until
-from tests.workers import In
+from tests.workers import In, sleep_task
 
 
-async def test_thousand_identical_wakes_coalesce_and_connection_is_reused(settings, monkeypatch):
+@pytest_asyncio.fixture
+async def hints(dsn):
+    sender = Hints(dsn, {"autocommit": True})
+    yield sender
+    await sender.close(immediate=True)
+
+
+async def test_thousand_identical_wakes_coalesce_and_connection_is_reused(hints, monkeypatch):
     sent, connections = [], []
 
     async def send(_hints, conn, notices):
@@ -19,28 +27,26 @@ async def test_thousand_identical_wakes_coalesce_and_connection_is_reused(settin
         connections.append(conn)
 
     monkeypatch.setattr(Hints, "_send", send)
-    hints = runtime.hints(settings)
     for _ in range(1000):
-        hints.wake(["sleep"])
+        hints.add([Hint("task", "sleep")])
 
     async def sent_once():
         return len(sent) == 1
 
     await wait_until(sent_once)
     assert sent == [[("fronta_wake", "sleep")]]
-    hints.cancel([42, 42])
-    hints.feed(["succeeded"])
+    hints.add([Hint("cancel", "42"), Hint("cancel", "42"), Hint("feed", "succeeded")])
+    hints.add([Hint("feed", "failed")])
 
     async def sent_twice():
         return len(sent) == 2
 
     await wait_until(sent_twice)
-    assert sorted(sent[1]) == [("fronta_cancel", "42"), ("fronta_feed", "succeeded")]
+    assert sorted(sent[1]) == [("fronta_cancel", "42"), ("fronta_feed", "failed,succeeded")]
     assert connections[0] is connections[1]
-    await runtime.close_hints()
 
 
-async def test_failed_flush_keeps_all_hints_for_retry(settings, monkeypatch):
+async def test_failed_flush_keeps_all_hints_for_retry(hints, monkeypatch):
     sent = []
 
     async def send(_hints, _conn, notices):
@@ -49,20 +55,17 @@ async def test_failed_flush_keeps_all_hints_for_retry(settings, monkeypatch):
             raise psycopg.OperationalError("outage")
 
     monkeypatch.setattr(Hints, "_send", send)
-    hints = runtime.hints(settings)
-    hints.wake(["sleep"])
-    hints.cancel([42])
-    hints.feed(["succeeded"])
+    hints.add([Hint("task", "sleep"), Hint("cancel", "42"), Hint("feed", "succeeded")])
 
     async def retried():
         return len(sent) == 2
 
     await wait_until(retried)
+    assert len(sent[0]) == 3
     assert sorted(sent[0]) == sorted(sent[1])
-    await runtime.close_hints()
 
 
-async def test_immediate_shutdown_cancels_a_stuck_flush(settings, monkeypatch):
+async def test_immediate_shutdown_cancels_a_stuck_flush(hints, monkeypatch):
     started = asyncio.Event()
 
     async def send(*_args):
@@ -70,37 +73,34 @@ async def test_immediate_shutdown_cancels_a_stuck_flush(settings, monkeypatch):
         await asyncio.Event().wait()
 
     monkeypatch.setattr(Hints, "_send", send)
-    hints = runtime.hints(settings)
-    hints.wake(["sleep"])
+    hints.add([Hint("task", "sleep")])
     await started.wait()
-    hints.cancel([123])
-    await asyncio.wait_for(runtime.close_hints(immediate=True), 1)
-    assert not hints._cancel
-    assert not hints._wake
+    hints.add([Hint("cancel", "123")])
+    await asyncio.wait_for(hints.close(immediate=True), 1)
+    assert not hints._pending
     assert hints._task.done()
+    hints.add([Hint("task", "sleep")])  # a late commit finds the sender closed
+    assert not hints._pending
 
 
-async def test_feed_hints_only_wake_subscribers_to_the_changed_states(settings):
+async def test_feed_hints_only_wake_subscribers_to_the_changed_states(client, dsn):
     async with (
-        subscribe("terminal", settings=settings),
-        await psycopg.AsyncConnection.connect(settings.dsn, autocommit=True) as listener,
+        client.subscribe("terminal"),
+        await psycopg.AsyncConnection.connect(dsn, autocommit=True) as listener,
     ):
         await listener.execute("LISTEN fronta_feed")
         await listener.execute("LISTEN fronta_wake")
-        hints = runtime.hints(settings)
-        hints.feed(["queued", "running"])
-        hints.wake(["sleep"])
-        await runtime.close_hints()
-        notices = [n.channel async for n in listener.notifies(timeout=0.1)]
+        client.store.wake(
+            [Hint("feed", State.QUEUED), Hint("feed", State.RUNNING), Hint("task", "sleep")]
+        )
+        notices = [n.channel async for n in listener.notifies(timeout=0.5)]
         assert notices == ["fronta_wake"]
-        runtime.hints(settings).feed(["succeeded"])
-        await runtime.close_hints()
-        notices = [n.channel async for n in listener.notifies(timeout=0.1)]
+        client.store.wake([Hint("feed", State.SUCCEEDED)])
+        notices = [n.channel async for n in listener.notifies(timeout=2, stop_after=1)]
         assert notices == ["fronta_feed"]
 
 
-@pytest.mark.usefixtures("sdk")
-async def test_local_child_wake_works_with_hints_broken(conn, settings, run_worker, monkeypatch):
+async def test_local_child_wake_works_with_hints_broken(client, conn, run_worker, monkeypatch):
     async def send(*_args):
         raise psycopg.OperationalError("hints unavailable")
 
@@ -111,13 +111,14 @@ async def test_local_child_wake_works_with_hints_broken(conn, settings, run_work
     async def chain(ctx, inp):
         if inp.n == 0:
             await enqueue_child.wait()
-            await ctx.enqueue(chain, In(n=1))
+            await ctx.client.enqueue(chain, In(n=1))
             await finish_parent.wait()  # parent completion must not be the source of the wake
         else:
             child_started.set()
 
-    await chain.enqueue(In(n=0))
-    worker = Worker([chain], settings=settings.model_copy(update={"poll_interval_s": 5}))
+    await client.enqueue(chain, In(n=0))
+    patient = Client(settings=client.settings.model_copy(update={"poll_interval_s": 5}))
+    worker = Worker(patient, [chain])
     original_wait = worker._wake.wait
     waits = 0
 
@@ -142,13 +143,9 @@ async def test_local_child_wake_works_with_hints_broken(conn, settings, run_work
     assert rows[0] == 2
 
 
-async def test_supplied_autocommit_connection_hints_use_its_password_and_share_the_emitter(
-    conn, settings
-):
-    hints = runtime.hints(settings, conn=conn)
-    assert hints is runtime.hints(settings)
-    async with await psycopg.AsyncConnection.connect(settings.dsn, autocommit=True) as listener:
+async def test_bind_to_an_autocommit_connection_wakes_at_once(client, conn, dsn):
+    async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as listener:
         await listener.execute("LISTEN fronta_wake")
-        hints.wake(["caller-auth"])
-        notices = [n.payload async for n in listener.notifies(timeout=1, stop_after=1)]
-    assert notices == ["caller-auth"]
+        await client.bind(conn).enqueue(sleep_task, In())
+        notices = [n.payload async for n in listener.notifies(timeout=2, stop_after=1)]
+    assert notices == ["sleep"]

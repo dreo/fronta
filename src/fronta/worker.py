@@ -5,10 +5,10 @@ controller races it against the attempt timeout and stop requests, so no handler
 trap the controller. The stop cause is recorded before stopping and is the single source of the
 outcome. Heartbeats run until the attempt's final transition has committed.
 
-Lease renewals have their own connection and an end-to-end budget, so the ordinary pool (claims,
-progress, transitions, reaping, purging) can be saturated without a healthy attempt losing its
-lease. Every attempt belongs to the worker until it is settled: a cancelled `run()` still stops
-and settles (or explicitly abandons) each attempt before the pools close.
+Lease renewals have their own connection and an end-to-end budget, so the ordinary connections
+(claims, progress, transitions, reaping, purging) can be saturated without a healthy attempt losing
+its lease. Every attempt belongs to the worker until it is settled: a cancelled `run()` still stops
+and settles (or explicitly abandons) each attempt before the worker gives up the client.
 """
 
 from __future__ import annotations
@@ -27,11 +27,8 @@ from contextlib import AbstractAsyncContextManager
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, cast
 
-import psycopg
-from pydantic import BaseModel
-
-from fronta import codec, runtime, sandbox, store
-from fronta.definitions import ProcessTaskDefinition, TaskDefinition
+from fronta import codec, sandbox
+from fronta.definitions import ProcessTaskDefinition
 from fronta.errors import (
     ConfigurationError,
     InputValidationError,
@@ -40,17 +37,16 @@ from fronta.errors import (
     ResultSerializationError,
 )
 from fronta.executors import AsyncioExecution, Execution, ProcessExecution, ProcessFailed
-from fronta.model import Completion, CompletionKind, State
+from fronta.model import Applied, Completion, Hint, State
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
-    from datetime import datetime
     from uuid import UUID
 
-    from psycopg_pool import AsyncConnectionPool
-
+    from fronta.client import Client
     from fronta.config import Settings
-    from fronta.model import JSON, TaskRow
+    from fronta.definitions import TaskDefinition
+    from fronta.model import JSON, CompletionKind, TaskRow
 
 log = logging.getLogger("fronta.worker")
 
@@ -95,6 +91,7 @@ class TaskContext[StateT]:
         self.task_id = attempt.row.id
         self.attempt = attempt.row.attempt
         self.metadata = attempt.row.metadata
+        self.client = attempt.worker.client
         self.state = state
         self.cancelled = asyncio.Event()
         self.log: logging.LoggerAdapter[logging.Logger] = TaskLogAdapter(
@@ -108,40 +105,11 @@ class TaskContext[StateT]:
             encoded = codec.encode_capped(value, worker.settings.progress_cap, "progress")
         except codec.OverCap as exc:
             raise ProgressTooLarge(str(exc)) from exc
-        async with worker.pool.connection() as conn:
-            stored = await store.set_progress(conn, self.task_id, self._attempt.token, encoded)
+        store = worker.client.store
+        async with store.short() as tx:
+            stored = await store.set_progress(tx, self.task_id, self._attempt.token, encoded)
         if not stored:
             self._attempt.stop(Cause.LOST)
-
-    async def enqueue[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
-        self,
-        task: TaskDefinition[I, Any],
-        input: I,
-        *,
-        priority: int = 0,
-        run_at: datetime | None = None,
-        key: str | None = None,
-        concurrency_key: str | None = None,
-        metadata: JSON = None,
-    ) -> int:
-        worker = self._attempt.worker
-        async with worker.pool.connection() as conn:
-            # The worker's own caps and deadline, never the process-global SDK configuration.
-            # enqueue_with owns the commit/notification boundary on this autocommit connection.
-            task_id = await task.enqueue_with(
-                worker.settings,
-                input,
-                conn=conn,
-                priority=priority,
-                run_at=run_at,
-                key=key,
-                concurrency_key=concurrency_key,
-                metadata=metadata,
-            )
-
-        if task.name in worker.definitions:
-            worker._wake.set()
-        return task_id
 
 
 class Attempt:
@@ -423,10 +391,10 @@ class Worker[StateT]:
 
     def __init__(
         self,
+        client: Client,
         tasks: Sequence[TaskDefinition[Any, Any]],
         *,
         lifespan: Callable[[Worker[StateT]], AbstractAsyncContextManager[StateT]] | None = None,
-        settings: Settings | None = None,
     ) -> None:
         if not tasks:
             msg = "a worker needs at least one task definition"
@@ -437,16 +405,14 @@ class Worker[StateT]:
                 msg = f"duplicate task type {definition.name!r}"
                 raise ConfigurationError(msg)
             self.definitions[definition.name] = definition
+        self.client = client
         self.lifespan = lifespan
-        self._settings = settings
         self.state: StateT = cast("StateT", None)
         self.worker_id = sandbox.worker_id()
         # Keyed by execution token, not task id: after a lost lease this worker can claim the same
         # task again while the earlier attempt is still winding down.
         self.attempts: dict[UUID, Attempt] = {}
         self._completions = _Completions(self._write_completions)
-        self._pool: AsyncConnectionPool[Any] | None = None
-        self._renewal_pool: AsyncConnectionPool[Any] | None = None
         self._wake = asyncio.Event()
         self._renew_now = asyncio.Event()
         self._stopping = asyncio.Event()
@@ -459,25 +425,7 @@ class Worker[StateT]:
 
     @property
     def settings(self) -> Settings:
-        """Resolved on first use: importing a module that builds a Worker needs no environment."""
-        if self._settings is None:
-            self._settings = runtime.get_settings()
-        return self._settings
-
-    @property
-    def pool(self) -> AsyncConnectionPool[Any]:
-        if self._pool is None:
-            msg = "worker is not running"
-            raise RuntimeError(msg)
-        return self._pool
-
-    @property
-    def renewal_pool(self) -> AsyncConnectionPool[Any]:
-        """The connection reserved for lease renewals (never shared with claims or writes)."""
-        if self._renewal_pool is None:
-            msg = "worker is not running"
-            raise RuntimeError(msg)
-        return self._renewal_pool
+        return self.client.settings
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -501,19 +449,10 @@ class Worker[StateT]:
                 loop.remove_signal_handler(sig)
 
     async def _run(self) -> int:
-        settings = self.settings
-        runtime.configure(settings)
         log.info("worker %s starting: types=%s", self.worker_id, sorted(self.definitions))
-        self._pool = runtime.make_pool(settings, application_name="fronta-worker")
-        self._renewal_pool = runtime.make_pool(
-            settings,
-            max_size=1,
-            application_name="fronta-renewal",
-            statement_timeout_s=settings.renew_timeout_s,
-        )
+        await self.client.open()
+        self.client._listeners.add(self._on_hint)
         try:
-            await runtime.open_ready(self._pool, settings.connect_timeout_s)
-            await runtime.open_ready(self._renewal_pool, settings.connect_timeout_s)
             await self._start_checks()
             async with self._lifespan_cm() as state:
                 self.state = state
@@ -525,11 +464,8 @@ class Worker[StateT]:
     async def _close(self) -> None:
         """Finish owned cleanup even if the caller cancels run() repeatedly."""
         await self._completions.close()
-        await runtime.close_hints(immediate=self._immediate.is_set())
-        await self.renewal_pool.close()
-        await self.pool.close()
-        self._pool = None
-        self._renewal_pool = None
+        self.client._listeners.discard(self._on_hint)
+        await self.client.close(immediate=self._immediate.is_set())
         log.info("worker %s stopped (exit %s)", self.worker_id, self._exit_code)
         if self._exit_code == EXIT_FATAL:
             # An uncooperative coroutine also blocks event-loop teardown.
@@ -537,21 +473,11 @@ class Worker[StateT]:
             os._exit(EXIT_FATAL)
 
     async def _write_completions(self, completions: list[Completion]) -> dict[int, State]:
-        applied: dict[int, State] = {}
-
-        async def write(conn: store.Conn) -> dict[int, State]:
-            await _complete(conn, completions, applied)
-            return applied
-
-        await fenced_write(self.pool, log, "completion batch", write)
-        if applied:
-            runtime.hints(self.settings).feed(applied.values())
-            runtime.hints(self.settings).wake(
-                self.attempts[c.token].row.type
-                for c in completions
-                if applied.get(c.id) is State.QUEUED and c.token in self.attempts
-            )
-        return applied
+        store = self.client.store
+        applied = await self._fenced_write(
+            "completion batch", lambda tx: store.complete(tx, completions)
+        )
+        return {task.id: task.state for task in applied or ()}
 
     def _lifespan_cm(self) -> AbstractAsyncContextManager[Any]:
         if self.lifespan is None:
@@ -559,20 +485,23 @@ class Worker[StateT]:
         return self.lifespan(self)
 
     async def _start_checks(self) -> None:
-        async with asyncio.timeout(self.settings.connect_timeout_s), self.pool.connection() as conn:
-            await store.check_schema(conn)
-        # One transaction: either every definition is published or none is.
-        async with self.pool.connection() as conn, conn.transaction():
-            for definition in self.definitions.values():
-                spec = definition.spec
-                previous = await store.publish_task_type(conn, spec)
-                if previous is not None and previous != spec.fingerprint:
-                    log.warning(
-                        "definition of %r changed (fingerprint %s -> %s): last writer wins",
-                        definition.name,
-                        previous[:12],
-                        spec.fingerprint[:12],
-                    )
+        store = self.client.store
+        async with asyncio.timeout(self.settings.connect_timeout_s), store.short() as tx:
+            await store.check_schema(tx)
+        async with store.reserved():  # fail now, not at the first renewal
+            pass
+        specs = [definition.spec for definition in self.definitions.values()]
+        async with store.short() as tx:
+            replaced = await store.publish_types(tx, specs)
+        for spec in specs:
+            previous = replaced.get(spec.name, spec.fingerprint)
+            if previous != spec.fingerprint:
+                log.warning(
+                    "definition of %r changed (fingerprint %s -> %s): last writer wins",
+                    spec.name,
+                    previous[:12],
+                    spec.fingerprint[:12],
+                )
         probed: set[tuple[Any, ...]] = set()
         for definition in self.definitions.values():
             if isinstance(definition, ProcessTaskDefinition):
@@ -598,6 +527,7 @@ class Worker[StateT]:
             log.warning("scavenged %d orphaned sandbox processes", killed)
 
     async def _serve(self) -> None:
+        store = self.client.store
         # A Worker may be constructed long before it starts. The watchdog measures event-loop
         # progress while serving, so its baseline must begin here rather than in __init__.
         self._last_tick = time.monotonic()
@@ -605,7 +535,7 @@ class Worker[StateT]:
         watchdog.start()
         loops = [
             asyncio.create_task(self._tick(), name="tick"),
-            asyncio.create_task(self._listen(), name="listener"),
+            asyncio.create_task(store.listen(self._on_hint), name="listener"),
             asyncio.create_task(self._renewals(), name="renewals"),
             asyncio.create_task(self._reaper(), name="reaper"),
             asyncio.create_task(self._purger(), name="purger"),
@@ -738,21 +668,14 @@ class Worker[StateT]:
 
     async def _claim_batch_and_dispatch(self, types: list[str], count: int) -> bool:
         claimed_at = time.monotonic()
-        settings = self.settings
+        store = self.client.store
         try:
-            async with self.pool.connection() as conn:
-                rows = await store.claim(
-                    conn,
-                    types=types,
-                    worker=self.worker_id,
-                    lease_s=settings.lease_s,
-                    deadline_s=settings.poll_interval_s,
-                    count=count,
-                )
-        except (psycopg.OperationalError, psycopg.InterfaceError):
+            async with store.short() as tx:
+                rows = await store.claim(tx, types, self.worker_id, self.settings.lease_s, count)
+        except store.TEMPORARY_ERRORS:
             await self._release_orphans()
             return False
-        except psycopg.Error as exc:
+        except store.ERRORS as exc:
             log.warning("batch claim failed: %s", exc)
             await asyncio.sleep(_TRANSITION_RETRY_S)
             return False
@@ -760,40 +683,65 @@ class Worker[StateT]:
             await self._release_unstarted(rows)
             return False
         if rows:
-            runtime.hints(settings).feed(["running"])
+            self.client._wake([Hint("feed", State.RUNNING)])
         for row in rows:
             self._start_attempt(row, claimed_at)
         return bool(rows)
 
     async def _release_orphans(self) -> None:
-        async def release(conn: store.Conn) -> object:
-            while True:
-                rows = await store.release_orphans(conn, self.worker_id, list(self.attempts))
-                if rows:
-                    runtime.hints(self.settings).feed(s for _, _, s in rows)
-                    runtime.hints(self.settings).wake(t for _, t, s in rows if s is State.QUEUED)
-                if len(rows) < 256:  # noqa: PLR2004  # same bound as claims
-                    return True
-
-        await fenced_write(
-            self.pool, log, "release orphaned claims", release, abort=self._immediate
-        )
+        """The answer of a claim got lost: its tasks run nowhere, but have a lease."""
+        store = self.client.store
+        while await self._fenced_write(
+            "release orphaned claims",
+            lambda tx: store.release_orphans(tx, self.worker_id, list(self.attempts)),
+            abort=self._immediate,
+        ):
+            pass
 
     async def _release_unstarted(self, rows: list[TaskRow]) -> None:
         """Rows claimed while the shutdown signal landed go straight back to the queue."""
+        store = self.client.store
         completions = [Completion(r.id, r.token, "release") for r in rows if r.token is not None]
-        applied = await fenced_write(
-            self.pool,
-            log,
+        await self._fenced_write(
             "release unstarted claims",
-            lambda conn: store.complete(conn, completions),
+            lambda tx: store.complete(tx, completions),
             abort=self._immediate,
         )
-        if applied:
-            runtime.hints(self.settings).feed(applied.values())
-            runtime.hints(self.settings).wake(
-                r.type for r in rows if applied.get(r.id) is State.QUEUED
-            )
+
+    async def _fenced_write(
+        self,
+        what: str,
+        op: Callable[[Any], Awaitable[list[Applied]]],
+        *,
+        abort: asyncio.Event | None = None,
+    ) -> list[Applied] | None:
+        """Repeat a write until the database gives a definitive answer, then announce it.
+
+        A task that is missing in the answer has another owner now: the reaper acted while the
+        database was unreachable. Any other error is a bug and is logged, not retried. `abort`
+        (an immediate shutdown) ends the retries at the next check and cuts a retry sleep short;
+        cancellation ends them at once.
+        """
+        store = self.client.store
+        delay = _TRANSITION_RETRY_S
+        while True:
+            if abort is not None and abort.is_set():
+                log.error("%s abandoned by an immediate shutdown", what)
+                return None
+            try:
+                async with store.short() as tx:
+                    applied = await op(tx)
+            except store.TEMPORARY_ERRORS as exc:
+                log.warning("%s failed (%s); retrying in %.0fs", what, exc, delay)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for((abort or asyncio.Event()).wait(), delay)
+                delay = min(delay * 2, _TRANSITION_RETRY_MAX_S)
+            except store.ERRORS:
+                log.exception("%s failed permanently; the reaper will requeue", what)
+                return None
+            else:
+                self.client._announce(applied)
+                return applied
 
     def _start_attempt(self, row: TaskRow, claimed_at: float | None = None) -> None:
         attempt = Attempt(self, row, claimed_at=claimed_at)
@@ -830,38 +778,16 @@ class Worker[StateT]:
         if not self._stopping.is_set():
             self.request_shutdown()
 
-    async def _listen(self) -> None:
-        settings = self.settings
-        while True:
-            try:
-                async with await psycopg.AsyncConnection.connect(
-                    runtime.dsn_of(settings),
-                    **runtime.connection_kwargs(settings, "fronta-listener"),
-                ) as conn:
-                    await conn.execute(
-                        f"LISTEN {store.WAKE_CHANNEL}; LISTEN {store.CANCEL_CHANNEL}"
-                    )
-                    log.info("listening for notifications")
-                    while True:
-                        async for notice in conn.notifies(timeout=settings.poll_interval_s):
-                            self._on_notify(notice.channel, notice.payload)
-            except (psycopg.Error, OSError) as exc:
-                log.warning("listener lost the connection (%s); reconnecting", exc)
-                await asyncio.sleep(_TRANSITION_RETRY_S)
-
-    def _on_notify(self, channel: str, payload: str) -> None:
-        if channel == store.WAKE_CHANNEL:
-            if not payload or payload in self.definitions:
-                self._wake.set()
-        elif channel == store.CANCEL_CHANNEL:
-            with contextlib.suppress(ValueError):
-                task_id = int(payload)
-                for attempt in self.attempts.values():
-                    if attempt.row.id == task_id:
-                        # Hints can arrive after requeue: only the current token's durable flag
-                        # authorizes cancellation. Wake the reserved renewal connection to check.
-                        attempt._renew_requested = True
-                        self._renew_now.set()
+    def _on_hint(self, hint: Hint) -> None:
+        if hint.kind == "task" and hint.value in self.definitions:
+            self._wake.set()
+        elif hint.kind == "cancel":
+            for attempt in self.attempts.values():
+                if str(attempt.row.id) == hint.value:
+                    # Hints can arrive after requeue: only the current token's durable flag
+                    # authorizes cancellation. Wake the reserved renewal connection to check.
+                    attempt._renew_requested = True
+                    self._renew_now.set()
 
     async def _renew_attempts(self, attempts: list[Attempt]) -> bool:
         settings = self.settings
@@ -878,21 +804,23 @@ class Worker[StateT]:
             return False
         remaining = min(a._renewed_at + settings.lease_s - started for a in attempts)
         budget = min(settings.renew_timeout_s, max(0.001, remaining))
+        store = self.client.store
+        unconfirmed: tuple[type[Exception], ...] = (TimeoutError, *store.TEMPORARY_ERRORS)
         try:
-            async with asyncio.timeout(budget), self.renewal_pool.connection() as conn:
-                beats = await store.heartbeat(
-                    conn, [(a.row.id, a.token) for a in attempts], settings.lease_s
+            async with asyncio.timeout(budget), store.reserved() as tx:
+                renewed = await store.renew(
+                    tx, [(a.row.id, a.token) for a in attempts], settings.lease_s
                 )
-        except (TimeoutError, psycopg.OperationalError, psycopg.InterfaceError) as exc:
+        except unconfirmed as exc:
             log.warning("lease renewal unconfirmed: %s", exc)
             return False
         for attempt in attempts:
-            if attempt.token not in beats:
+            if attempt.token not in renewed:
                 attempt.ctx.log.warning("heartbeat rejected: lease lost")
                 attempt.stop(Cause.LOST)
             else:
                 attempt._renewed_at = started
-                if beats[attempt.token] is not None:
+                if renewed[attempt.token]:
                     attempt.stop(Cause.CANCEL)
         return True
 
@@ -922,53 +850,53 @@ class Worker[StateT]:
                 )
 
     async def _reaper(self) -> None:
-        settings = self.settings
+        settings, store = self.settings, self.client.store
+        failures: tuple[type[Exception], ...] = (OSError, *store.ERRORS)
         has_processes = any(isinstance(d, ProcessTaskDefinition) for d in self.definitions.values())
         while True:
             await asyncio.sleep(settings.reaper_interval_s * random.uniform(0.8, 1.2))  # noqa: S311
             try:
-                async with self.pool.connection() as conn:
-                    reaped = await store.reap(conn)
-                if reaped:
-                    runtime.hints(settings).feed(s for _, _, s in reaped)
-                    runtime.hints(settings).wake(t for _, t, s in reaped if s is State.QUEUED)
+                async with store.short() as tx:
+                    reaped = await store.reap(tx)
+                self.client._announce(reaped)
                 for task_id, task_type, state in reaped:
                     log.warning(
                         "reaped task %s (%s): lease expired -> %s", task_id, task_type, state
                     )
                 if has_processes:
                     await self._scavenge()
-            except (psycopg.Error, OSError) as exc:
+            except failures as exc:
                 log.warning("reaper failed: %s", exc)
 
     async def _purger(self) -> None:
-        settings = self.settings
+        settings, store = self.settings, self.client.store
+        failures: tuple[type[Exception], ...] = (OSError, *store.ERRORS)
         while True:
             await asyncio.sleep(settings.purge_interval_s * random.uniform(0.8, 1.2))  # noqa: S311
             try:
                 deleted = 0
                 while True:
-                    async with self.pool.connection() as conn:
+                    async with store.short() as tx:
                         batch = await store.purge_tasks(
-                            conn, settings.retention_s, settings.purge_batch
+                            tx, settings.retention_s, settings.purge_batch
                         )
                     deleted += batch
                     if batch < settings.purge_batch:
                         break
                 while True:
-                    async with self.pool.connection() as conn:
+                    async with store.short() as tx:
                         expired = await store.purge_events(
-                            conn, settings.retention_s, settings.purge_batch
+                            tx, settings.retention_s, settings.purge_batch
                         )
-                    for name, count in expired:
+                    for name, count in expired.items():
                         log.warning(
                             "purged %d unacknowledged events for subscription %r", count, name
                         )
-                    if sum(count for _, count in expired) < settings.purge_batch:
+                    if sum(expired.values()) < settings.purge_batch:
                         break
                 if deleted:
                     log.info("purged %d terminal task(s)", deleted)
-            except (psycopg.Error, OSError) as exc:
+            except failures as exc:
                 log.warning("purge failed: %s", exc)
 
     async def _tick(self) -> None:
@@ -1007,76 +935,3 @@ async def _finish_cleanup(operation: Awaitable[None]) -> None:
     cleanup.result()
     if cancelled:
         raise asyncio.CancelledError
-
-
-async def _complete(
-    conn: store.Conn, completions: list[Completion], applied: dict[int, State]
-) -> None:
-    """Write a batch; a value PostgreSQL refuses costs only its own task, never its neighbours.
-
-    The codec rejects what `jsonb` is known to refuse. This is the backstop for the rest: the rows
-    are written one by one, and the refused value is replaced by an error that can be stored.
-    `applied` collects the committed rows, so a retry after a lost connection skips them.
-    """
-    completions = [c for c in completions if c.id not in applied]
-    try:
-        applied |= await store.complete(conn, completions)
-    except psycopg.DataError as exc:
-        if len(completions) > 1:
-            log.warning("completion batch refused (%s); writing its rows one by one", exc)
-            for completion in completions:
-                await _complete(conn, [completion], applied)
-            return
-        [refused] = completions
-        log.error("task %s: the database refused its %s value: %s", refused.id, refused.kind, exc)
-        error = codec.encode(
-            {
-                "type": ResultSerializationError.__name__,
-                "message": f"the database refused the value (SQLSTATE {exc.sqlstate})",
-            }
-        )
-        # The same result would be refused again; a failure keeps its retry policy.
-        kind: CompletionKind = "fail_final" if refused.kind == "succeed" else refused.kind
-        applied |= await store.complete(conn, [Completion(refused.id, refused.token, kind, error)])
-
-
-async def fenced_write[T](
-    pool: AsyncConnectionPool[Any],
-    log_: logging.Logger | logging.LoggerAdapter[logging.Logger],
-    what: str,
-    op: Callable[[store.Conn], Awaitable[T]],
-    *,
-    abort: asyncio.Event | None = None,
-) -> T | None:
-    """Run a fenced write, retrying connection errors until the database gives a definitive answer.
-
-    A definitive answer is 1 row (applied) or 0 rows (the token is gone: the reaper acted while
-    the database was unreachable). Anything else is a bug and is logged, not retried. `abort`
-    (an immediate shutdown) ends the retries at the next check and cuts a retry sleep short;
-    cancellation ends them at once.
-    """
-    delay = _TRANSITION_RETRY_S
-    while True:
-        if abort is not None and abort.is_set():
-            log_.error("%s abandoned by an immediate shutdown", what)
-            return None
-        try:
-            async with pool.connection() as conn:
-                outcome = await op(conn)
-        except (psycopg.OperationalError, psycopg.InterfaceError) as exc:
-            log_.warning("%s failed (%s); retrying in %.0fs", what, exc, delay)
-            if abort is None:
-                await asyncio.sleep(delay)
-            else:
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(abort.wait(), delay)
-            delay = min(delay * 2, _TRANSITION_RETRY_MAX_S)
-            continue
-        except psycopg.Error:
-            log_.exception("%s failed permanently; the reaper will requeue", what)
-            return None
-        if outcome is None or outcome is False:
-            log_.warning("%s rejected: token no longer valid", what)
-        else:
-            log_.info("%s -> %s", what, outcome)
-        return outcome

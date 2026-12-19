@@ -8,7 +8,6 @@ import json
 from importlib import resources
 from typing import TYPE_CHECKING
 
-import psycopg
 import uvicorn
 from fastapi import FastAPI, Request, Response
 from fastapi.encoders import jsonable_encoder
@@ -17,7 +16,6 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from mcp.server.transport_security import TransportSecuritySettings
 
-from fronta import runtime, store
 from fronta.errors import (
     ConfigurationError,
     InvalidInput,
@@ -36,6 +34,7 @@ if TYPE_CHECKING:
 
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+    from fronta.client import Client
     from fronta.config import Settings
 
 BODY_LIMIT_MARGIN = 64 * 1024
@@ -161,13 +160,15 @@ async def _reply(
     await send({"type": "http.response.body", "body": body.body})
 
 
-def create_app(settings: Settings) -> FastAPI:
+def create_app(client: Client) -> FastAPI:
+    """The ASGI application. It opens and closes the client with its own lifespan."""
+    settings = client.settings
     if settings.server_token is None:
         # Never open, not even on loopback: a page in a browser on the same host could enqueue
         # or cancel tasks with a cross-origin request; a bearer header cannot be forged that way.
         msg = "FRONTA_SERVER_TOKEN is required: the server does not run without authentication"
         raise ConfigurationError(msg)
-    service = Service(settings)
+    service = Service(client)
     mcp = make_mcp(service)
 
     @contextlib.asynccontextmanager
@@ -233,19 +234,14 @@ async def _request_validation(_: Request, exc: Exception) -> Response:
     return _json({"detail": jsonable_encoder(errors)}, 422)
 
 
-def serve(settings: Settings) -> None:
+def serve(client: Client) -> None:
     """Run the server with uvicorn until SIGTERM/SIGINT."""
-    app = create_app(settings)
+    settings = client.settings
+    app = create_app(client)
 
     async def preflight() -> None:
-        async with (
-            asyncio.timeout(settings.connect_timeout_s),
-            await psycopg.AsyncConnection.connect(
-                runtime.dsn_of(settings),
-                **runtime.connection_kwargs(settings, "fronta-server-preflight"),
-            ) as conn,
-        ):
-            await store.check_schema(conn)
+        await app.state.service.start()
+        await app.state.service.stop()
 
     asyncio.run(preflight())  # surface actionable CLI errors before uvicorn owns startup
     uvicorn.run(

@@ -2,17 +2,13 @@
 
 from importlib.metadata import version
 
+from fronta.client import Batch, Client, Feed, Transaction
 from fronta.config import Settings
 from fronta.definitions import (
     Context,
     ProcessTaskDefinition,
     TaskDefinition,
-    get_task,
-    pause,
     process_task,
-    requeue,
-    resume,
-    stats,
     task,
 )
 from fronta.errors import (
@@ -30,7 +26,6 @@ from fronta.errors import (
     TaskNotFound,
     UnknownTaskType,
 )
-from fronta.feed import subscribe, unsubscribe
 from fronta.model import (
     Backoff,
     Executor,
@@ -42,16 +37,18 @@ from fronta.model import (
     TaskSummary,
     TaskTypeRow,
 )
-from fronta.runtime import close_pool, configure, open_pool
 from fronta.worker import Worker
 
 __version__: str = version("fronta")
 
 __all__ = [
     "Backoff",
+    "Batch",
+    "Client",
     "ConfigurationError",
     "Context",
     "Executor",
+    "Feed",
     "FrontaError",
     "InputValidationError",
     "InvalidInput",
@@ -73,19 +70,10 @@ __all__ = [
     "TaskRow",
     "TaskSummary",
     "TaskTypeRow",
+    "Transaction",
     "UnknownTaskType",
     "Worker",
     "__version__",
-    "close_pool",
-    "configure",
-    "get_task",
-    "open_pool",
-    "pause",
     "process_task",
-    "requeue",
-    "resume",
-    "stats",
-    "subscribe",
     "task",
-    "unsubscribe",
 ]

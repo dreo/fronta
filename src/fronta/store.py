@@ -1,798 +1,176 @@
-"""Queue SQL and its SQL resources, as typed async functions over a psycopg connection.
+"""The store boundary: everything that Fronta needs from a database.
 
-Transactions: multi-statement operations open a block (a savepoint inside a caller transaction).
-Managed transitions are single statements; callers send hints after commit.
-`enqueue` is an exception: it only executes statements, so it joins the caller's transaction
-and never commits it.
-Every worker write is fenced by `state = 'running' AND token = $token`.
+A store owns its SQL, its connections and its commits. `tx` is its handle of one connection: a
+statement commits at once on a handle of `short()` or `reserved()`, and with the surrounding
+transaction on a handle of `long()` or `join()`. An operation with several statements is atomic in
+both cases. Application code runs its own SQL on the same handle: `await tx.execute(sql, params)`.
+
+Every write of a running attempt is fenced by its token: the first committed transition wins, and a
+write that comes too late changes nothing and is missing in the answer.
 """
 
 from __future__ import annotations
 
-import json
-import re
-import time
-from importlib import resources
-from typing import TYPE_CHECKING, Any, TypedDict
-
-import psycopg
-from psycopg import sql
-from psycopg.rows import dict_row, tuple_row
-
-from fronta.errors import (
-    ConfigurationError,
-    InvalidInput,
-    NotRequeueable,
-    TaskNotFound,
-    UnknownTaskType,
-)
-from fronta.model import (
-    MAX_KEY_BYTES,
-    MAX_NAME_BYTES,
-    Backoff,
-    Executor,
-    Policy,
-    State,
-    TaskRow,
-    TaskSummary,
-    TaskTypeRow,
-)
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 if TYPE_CHECKING:
-    from datetime import datetime, timedelta
+    from collections.abc import Callable, Iterable
+    from contextlib import AbstractAsyncContextManager
     from uuid import UUID
 
-    from fronta.model import Completion, NewTask, TaskFilter, TaskTypeSpec
-
-type Conn = psycopg.AsyncConnection[Any]
-"""Any connection. SQL that runs on a caller's connection must set its own row factory; Fronta's
-own connections return tuples."""
-
-SCHEMA_VERSION = 2
-"""Raise it with every change of `schema.sql` or the claim function. Clients require exactly it."""
-
-WAKE_CHANNEL = "fronta_wake"
-CANCEL_CHANNEL = "fronta_cancel"
-
-
-class Backfill(TypedDict):
-    since: str | None
-    pending: dict[str, int]
-
-
-class Subscription(TypedDict):
-    generation: UUID
-    backfill: Backfill | None
-
-
-_TASK_COLUMNS = (
-    "id", "type", "state", "priority", "key", "concurrency_key", "input", "result", "error",
-    "progress", "attempt", "failures", "max_attempts", "attempt_timeout_s", "backoff_base_s",
-    "backoff_factor", "backoff_cap_s", "token", "lease_until", "worker", "cancel_requested_at",
-    "created_at", "run_at", "started_at", "finished_at", "metadata",
-)  # fmt: skip
-
-_SUMMARY_COLUMNS = (
-    "id", "type", "state", "priority", "key", "concurrency_key", "attempt", "failures",
-    "max_attempts", "worker", "cancel_requested_at", "created_at", "run_at", "started_at",
-    "finished_at",
-)  # fmt: skip
-
-_TASK_TYPE_COLUMNS = (
-    "name", "executor", "input_schema", "output_schema", "policy", "fingerprint", "updated_at",
-    "paused",
-)  # fmt: skip
-
-
-def _columns(names: tuple[str, ...], prefix: str = "") -> sql.Composed:
-    return sql.SQL(", ").join(sql.SQL(prefix) + sql.Identifier(n) for n in names)
-
-
-_BACKOFF = (
-    "now() + make_interval(secs => least({t}backoff_cap_s, {t}backoff_base_s"
-    " * power({t}backoff_factor, least({t}failures, 64))) * (0.5 + 0.5 * random()))"
-)
-
-_PUBLISHED = """
-INSERT INTO fronta.events (subscription, task_id, type, state, attempt)
-SELECT s.name, a.id, a.type, a.state, a.attempt
-FROM applied a CROSS JOIN LATERAL (
-    SELECT s.name FROM fronta.subscriptions s
-    WHERE a.state = ANY(s.states) AND (s.types IS NULL OR a.type = ANY(s.types))
-    FOR KEY SHARE OF s
-) s
-"""
-
-
-def _with_events(query: sql.SQL | sql.Composed, columns: str, *, where: str = "") -> sql.Composed:
-    return sql.SQL(
-        "WITH applied AS ({query}), published AS ({published}{where}) SELECT {columns} FROM applied"
-    ).format(
-        query=query,
-        published=sql.SQL(_PUBLISHED),
-        where=sql.SQL(where),
-        columns=sql.SQL(columns),
+    from fronta.model import (
+        Applied,
+        Completion,
+        Hint,
+        NewTask,
+        State,
+        TaskEvent,
+        TaskFilter,
+        TaskRow,
+        TaskSummary,
+        TaskTypeRow,
+        TaskTypeSpec,
     )
 
 
-_ENQUEUE: sql.SQL | sql.Composed = sql.SQL("""
-INSERT INTO fronta.tasks (type, state, priority, key, concurrency_key, input, max_attempts,
-    attempt_timeout_s, backoff_base_s, backoff_factor, backoff_cap_s, run_at, metadata)
-VALUES (%(type)s, 'queued', %(priority)s, %(key)s, %(concurrency_key)s, %(input)s::jsonb,
-    %(max_attempts)s, %(attempt_timeout_s)s, %(backoff_base_s)s, %(backoff_factor)s,
-    %(backoff_cap_s)s, coalesce(%(run_at)s, now()), %(metadata)s::jsonb)
-ON CONFLICT (type, key) WHERE key IS NOT NULL AND state IN ('queued', 'running') DO NOTHING
-RETURNING id, type, state, attempt
-""")
-_ENQUEUE = _with_events(_ENQUEUE, "id")
-
-_FIND_ACTIVE_BY_KEY = sql.SQL("""
-SELECT id FROM fronta.tasks
-WHERE type = %(type)s AND key = %(key)s AND state IN ('queued', 'running')
-""")
-
-# Shared by the server-side claim function and the benchmark EXPLAINs.
-_CANDIDATE = sql.SQL(resources.files("fronta").joinpath("claim_candidate.sql").read_text())
-_CLAIM = sql.SQL("""
-SELECT {cols} FROM fronta.claim(
-    %(types)s::text[], %(worker)s::text, %(lease_s)s::float8, %(deadline_s)s::float8,
-    %(count)s::integer)
-""").format(cols=_columns(_TASK_COLUMNS))
-
-
-def _completion_statement(outcomes: str) -> sql.Composed:
-    return sql.SQL(resources.files("fronta").joinpath("complete.sql").read_text()).format(
-        outcomes=sql.SQL(outcomes),
-        backoff=sql.SQL(_BACKOFF.format(t="t.")),
-        published=sql.SQL(_PUBLISHED),
-    )
-
-
-_COMPLETE = _completion_statement("""
-    SELECT * FROM unnest(%(ids)s::bigint[], %(tokens)s::uuid[], %(kinds)s::text[], %(data)s::text[])
-        AS c(id, token, kind, data)
-""")
-_ORPHANS = _completion_statement("""
-    SELECT id, token, 'release'::text AS kind, NULL::text AS data FROM fronta.tasks
-    WHERE worker = %(worker)s AND state = 'running' AND token <> ALL(%(live)s::uuid[])
-    ORDER BY id LIMIT 256
-""")
-
-
-# The row is locked first: an UPDATE evaluates its new values before it waits for a row lock, so
-# a heartbeat blocked behind another writer would otherwise carry a stamp from before the wait.
-_HEARTBEAT = sql.SQL("""
-WITH renewals AS (
-    SELECT * FROM unnest(%(ids)s::bigint[], %(tokens)s::uuid[]) AS r(id, token)
-), locked AS (
-    SELECT t.id, t.token FROM fronta.tasks t JOIN renewals r ON t.id = r.id
-    WHERE t.state = 'running' AND t.token = r.token ORDER BY t.id FOR UPDATE OF t
-)
-UPDATE fronta.tasks t
-SET lease_until = clock_timestamp() + make_interval(secs => %(lease_s)s)
-FROM locked WHERE t.id = locked.id AND t.state = 'running' AND t.token = locked.token
-RETURNING t.token, t.cancel_requested_at
-""")
-
-_PROGRESS = sql.SQL("""
-UPDATE fronta.tasks SET progress = %(progress)s::jsonb
-WHERE id = %(id)s AND state = 'running' AND token = %(token)s
-RETURNING id
-""")
-
-_REQUEST_CANCEL: sql.SQL | sql.Composed = sql.SQL("""
-UPDATE fronta.tasks
-SET cancel_requested_at = coalesce(cancel_requested_at, now()),
-    state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END,
-    finished_at = CASE WHEN state = 'queued' THEN now() ELSE finished_at END
-WHERE id = %(id)s AND state IN ('queued', 'running')
-RETURNING id, type, state, attempt
-""")
-_REQUEST_CANCEL = _with_events(_REQUEST_CANCEL, "type, state", where=" WHERE a.state = 'cancelled'")
-
-_REAP = sql.SQL("""
-WITH expired AS (
-    SELECT id FROM fronta.tasks WHERE state = 'running' AND lease_until < now()
-    ORDER BY lease_until LIMIT %(limit)s FOR UPDATE SKIP LOCKED)
-UPDATE fronta.tasks t
-SET token = NULL, lease_until = NULL,
-    failures = CASE WHEN t.cancel_requested_at IS NULL THEN t.failures + 1 ELSE t.failures END,
-    error = CASE WHEN t.cancel_requested_at IS NULL THEN jsonb_build_object(
-                'type', 'LeaseExpired',
-                'message', 'lease expired: worker ' || coalesce(t.worker, '?')
-                           || ' stopped heartbeating',
-                'worker', t.worker, 'attempt', t.attempt) ELSE t.error END,
-    state = CASE WHEN t.cancel_requested_at IS NOT NULL THEN 'cancelled'
-                 WHEN t.failures + 1 < t.max_attempts THEN 'queued' ELSE 'failed' END,
-    run_at = CASE WHEN t.cancel_requested_at IS NULL AND t.failures + 1 < t.max_attempts
-                  THEN {backoff} ELSE t.run_at END,
-    finished_at = CASE WHEN t.cancel_requested_at IS NOT NULL OR t.failures + 1 >= t.max_attempts
-                       THEN now() END
-FROM expired WHERE t.id = expired.id
-RETURNING t.id, t.type, t.state, t.attempt
-""").format(backoff=sql.SQL(_BACKOFF.format(t="t.")))
-_REAP = _with_events(_REAP, "id, type, state")
-
-_REQUEUE = _with_events(
-    sql.SQL("""
-UPDATE fronta.tasks SET state = 'queued', run_at = now(), failures = 0,
-    cancel_requested_at = NULL, finished_at = NULL, token = NULL, lease_until = NULL
-WHERE id = %(id)s AND state IN ('failed', 'cancelled')
-RETURNING id, type, state, attempt
-"""),
-    "type",
-)
-
-_STATS = sql.SQL("""
-SELECT jsonb_build_object(
-    'types', coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY x.type) FROM (
-        SELECT ty.name AS type,
-            count(t.id) FILTER (WHERE t.state='queued' AND t.run_at <= now()) AS queued_due,
-            count(t.id) FILTER (WHERE t.state='queued' AND t.run_at > now()) AS queued_scheduled,
-            count(t.id) FILTER (WHERE t.state='running') AS running,
-            extract(epoch FROM now() - min(t.run_at) FILTER (
-                WHERE t.state='queued' AND t.run_at <= now())) AS oldest_due_age_s
-        FROM fronta.task_types ty LEFT JOIN fronta.tasks t
-            ON t.type=ty.name AND t.state IN ('queued','running') GROUP BY ty.name
-    ) x), '[]'::jsonb),
-    'subscriptions', coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY x.name) FROM (
-        SELECT s.name, count(e.seq) AS backlog,
-            s.backfill IS NOT NULL AS backfill_pending,
-            extract(epoch FROM now()-min(e.created_at)) AS oldest_event_age_s
-        FROM fronta.subscriptions s LEFT JOIN fronta.events e ON e.subscription=s.name
-        GROUP BY s.name
-    ) x), '[]'::jsonb))
-""")
-
-_BACKFILL = sql.SQL("""
-WITH ins AS (
-    INSERT INTO fronta.events (subscription, task_id, type, state, attempt)
-    SELECT %(name)s, t.id, t.type, t.state, t.attempt FROM fronta.tasks t
-    WHERE t.state = %(state)s AND t.id > %(after)s
-      AND (%(types)s::text[] IS NULL OR t.type = ANY(%(types)s::text[]))
-      AND (%(since)s::timestamptz IS NULL OR t.finished_at >= %(since)s)
-    ORDER BY t.id LIMIT %(limit)s RETURNING task_id)
-SELECT count(*), max(task_id) FROM ins
-""")
-
-_PURGE_TASKS = sql.SQL("""
-DELETE FROM fronta.tasks WHERE id IN (
-    SELECT id FROM fronta.tasks
-    WHERE state IN ('succeeded', 'failed', 'cancelled')
-      AND finished_at < now() - make_interval(secs => %(retention_s)s)
-    ORDER BY finished_at LIMIT %(batch)s FOR UPDATE SKIP LOCKED)
-""")
-
-_PUBLISH = sql.SQL("""
-INSERT INTO fronta.task_types (name, executor, input_schema, output_schema, policy,
-    max_concurrency, max_concurrency_per_key, fingerprint, updated_at)
-SELECT %(name)s, %(executor)s, %(input_schema)s::jsonb, %(output_schema)s::jsonb,
-    %(policy)s::jsonb, %(max_concurrency)s, %(max_concurrency_per_key)s, %(fingerprint)s,
-    now()
-ON CONFLICT (name) DO UPDATE SET
-    executor = EXCLUDED.executor, input_schema = EXCLUDED.input_schema,
-    output_schema = EXCLUDED.output_schema, policy = EXCLUDED.policy,
-    max_concurrency = EXCLUDED.max_concurrency,
-    max_concurrency_per_key = EXCLUDED.max_concurrency_per_key,
-    fingerprint = EXCLUDED.fingerprint, updated_at = now()
-RETURNING (SELECT t.fingerprint FROM fronta.task_types t WHERE t.name = fronta.task_types.name)
-    AS previous_fingerprint
-""")
-
-_GET_TASK_TYPES = sql.SQL("SELECT {cols} FROM fronta.task_types ORDER BY name").format(
-    cols=_columns(_TASK_TYPE_COLUMNS)
-)
-_GET_TASK_TYPE = sql.SQL("SELECT {cols} FROM fronta.task_types WHERE name = %(name)s").format(
-    cols=_columns(_TASK_TYPE_COLUMNS)
-)
-_GET_TASK = sql.SQL("SELECT {cols} FROM fronta.tasks WHERE id = %(id)s").format(
-    cols=_columns(_TASK_COLUMNS)
-)
-_LIST_TASKS = sql.SQL(
-    "SELECT {cols} FROM fronta.tasks WHERE {conditions} ORDER BY id DESC LIMIT %(limit)s"
-)
-
-
-MIN_PRIORITY = -(2**31)
-MAX_PRIORITY = 2**31 - 1
-"""`priority` is a PostgreSQL integer."""
-
-
-def _check_text(value: str, what: str, max_bytes: int) -> None:
-    """Text the database will store: 1..max UTF-8 bytes, no NUL, no lone surrogates."""
-    if "\x00" in value:
-        msg = f"{what} must not contain NUL characters"
-        raise InvalidInput(msg)
-    try:
-        size = len(value.encode("utf-8"))
-    except UnicodeEncodeError as exc:
-        msg = f"{what} must be valid Unicode text (lone surrogates cannot be stored)"
-        raise InvalidInput(msg) from exc
-    if not 1 <= size <= max_bytes:
-        msg = f"{what} must be 1..{max_bytes} UTF-8 bytes"
-        raise InvalidInput(msg)
-
-
-def check_name(name: str) -> None:
-    _check_text(name, "task type name", MAX_NAME_BYTES)
-
-
-def check_key(value: str | None, what: str) -> None:
-    if value is not None:
-        _check_text(value, what, MAX_KEY_BYTES)
-
-
-def check_priority(value: int) -> None:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int)
-        or not (MIN_PRIORITY <= value <= MAX_PRIORITY)
-    ):
-        msg = f"priority must be an integer in [{MIN_PRIORITY}, {MAX_PRIORITY}], got {value!r}"
-        raise InvalidInput(msg)
-
-
-def _task(rec: dict[str, Any]) -> TaskRow:
-    fields = {k: rec[k] for k in _TASK_COLUMNS if not k.startswith("backoff_")}
-    fields["state"] = State(rec["state"])
-    return TaskRow(
-        backoff=Backoff(rec["backoff_base_s"], rec["backoff_factor"], rec["backoff_cap_s"]),
-        **fields,
-    )
-
-
-def _summary(rec: dict[str, Any]) -> TaskSummary:
-    return TaskSummary(**{**rec, "state": State(rec["state"])})
-
-
-def _task_type(rec: dict[str, Any]) -> TaskTypeRow:
-    return TaskTypeRow(
-        name=rec["name"],
-        executor=Executor(rec["executor"]),
-        input_schema=rec["input_schema"],
-        output_schema=rec["output_schema"],
-        policy=Policy.from_json(rec["policy"]),
-        fingerprint=rec["fingerprint"],
-        updated_at=rec["updated_at"],
-        paused=rec["paused"],
-    )
-
-
-# ---------------------------------------------------------------------------------------------
-# Schema and task types
-
-
-def candidate_sql() -> str:
-    names = {
-        "types": "p_types",
-        "skip": "v_skip",
-        "skip_keys": "v_skip_keys",
-        "skip_types": "v_skip_types",
-        "skip_key_types": "v_skip_key_types",
-        "count": "(v_cap - cardinality(v_ids))",
-    }
-    return re.sub(r"%\((\w+)\)s", lambda match: names[match[1]], _CANDIDATE.as_string())
-
-
-def schema_sql() -> str:
-    ddl = resources.files("fronta").joinpath("schema.sql").read_text()
-    function = resources.files("fronta").joinpath("claim.sql").read_text()
-    function = function.replace("{candidate}", candidate_sql()).replace("{published}", _PUBLISHED)
-    return (
-        ddl.replace("{version}", str(SCHEMA_VERSION)) + "\n" + function + "\n"
-        "INSERT INTO fronta.meta (key, value) "
-        f"VALUES ('schema_version', '{SCHEMA_VERSION}') "
-        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;\n"
-    )
-
-
-async def init_schema(conn: Conn) -> None:
-    try:
-        async with conn.transaction():
-            await conn.execute(sql.SQL(schema_sql()))
-    except psycopg.errors.ObjectNotInPrerequisiteState as exc:  # raised by schema.sql itself
-        raise ConfigurationError(exc.diag.message_primary or str(exc)) from exc
-
-
-async def check_schema(conn: Conn) -> None:
-    """Require exactly this release's schema: an older or a newer one fails in later statements."""
-    try:
-        row = await (
-            await conn.execute("SELECT value FROM fronta.meta WHERE key = 'schema_version'")
-        ).fetchone()
-        installed = 0 if row is None else int(row[0])
-    except (psycopg.errors.UndefinedTable, ValueError):
-        installed = 0
-    if installed == SCHEMA_VERSION:
-        return
-    if installed > SCHEMA_VERSION:
-        msg = (
-            f"Fronta schema version {installed} is newer than version {SCHEMA_VERSION} of this "
-            "release; install the Fronta release that matches the database"
-        )
-    else:
-        msg = (
-            f"Fronta schema version {installed} is behind required version {SCHEMA_VERSION}; "
-            "run `fronta db init` before starting workers, consumers or the server"
-        )
-    raise ConfigurationError(msg)
-
-
-async def publish_task_type(conn: Conn, spec: TaskTypeSpec) -> str | None:
-    """Upsert a definition atomically. Returns the fingerprint it replaced (None when new)."""
-    check_name(spec.name)
-    params = {
-        "name": spec.name,
-        "executor": spec.executor.value,
-        "input_schema": json.dumps(spec.input_schema),
-        "output_schema": None if spec.output_schema is None else json.dumps(spec.output_schema),
-        "policy": json.dumps(spec.policy.to_json()),
-        "max_concurrency": spec.policy.max_concurrency,
-        "max_concurrency_per_key": spec.policy.max_concurrency_per_key,
-        "fingerprint": spec.fingerprint,
-    }
-    cur = await conn.execute(_PUBLISH, params)
-    rec = await cur.fetchone()
-    return None if rec is None or rec[0] is None else str(rec[0])
-
-
-async def get_task_types(conn: Conn) -> list[TaskTypeRow]:
-    async with conn.cursor(row_factory=dict_row) as cur:
-        await cur.execute(_GET_TASK_TYPES)
-        return [_task_type(rec) for rec in await cur.fetchall()]
-
-
-async def get_task_type(conn: Conn, name: str) -> TaskTypeRow | None:
-    async with conn.cursor(row_factory=dict_row) as cur:
-        await cur.execute(_GET_TASK_TYPE, {"name": name})
-        rec = await cur.fetchone()
-        return None if rec is None else _task_type(rec)
-
-
-# ---------------------------------------------------------------------------------------------
-# Enqueue
-
-
-async def enqueue(conn: Conn, task: NewTask, deadline_s: float = 30.0) -> int:
-    """Insert a queued task (or return the active task with the same type + key).
-
-    Does not open an explicit transaction. The caller owns the data/notification boundary.
-    """
-    check_name(task.type)
-    check_key(task.key, "key")
-    check_key(task.concurrency_key, "concurrency_key")
-    check_priority(task.priority)
-    if task.run_at is not None and task.run_at.tzinfo is None:
-        msg = "run_at must be timezone-aware"
-        raise InvalidInput(msg)
-    params = {
-        "type": task.type,
-        "priority": task.priority,
-        "key": task.key,
-        "concurrency_key": task.concurrency_key,
-        "input": task.input_json,
-        "max_attempts": task.policy.max_attempts,
-        "attempt_timeout_s": task.policy.attempt_timeout_s,
-        "backoff_base_s": task.policy.backoff.base_s,
-        "backoff_factor": task.policy.backoff.factor,
-        "backoff_cap_s": task.policy.backoff.cap_s,
-        "run_at": task.run_at,
-        "metadata": task.metadata_json,
-    }
-    deadline = time.monotonic() + deadline_s
-    cur = conn.cursor(row_factory=tuple_row)  # the caller's connection may return dicts
-    while True:
-        await cur.execute(_ENQUEUE, params)
-        rec = await cur.fetchone()
-        if rec is not None:
-            task_id = int(rec[0])
-            if (
-                not conn.autocommit
-                or conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
-            ):
-                await conn.execute(
-                    "SELECT pg_notify('fronta_wake', %s), pg_notify('fronta_feed', 'queued')",
-                    (task.type,),
-                )
-            return task_id
-        # Conflict with an active task of the same key: return its id, untouched.
-        await cur.execute(_FIND_ACTIVE_BY_KEY, {"type": task.type, "key": task.key})
-        existing = await cur.fetchone()
-        if existing is not None:
-            return int(existing[0])
-        # The conflicting row turned terminal between the two statements: insert again.
-        if time.monotonic() > deadline:
-            msg = f"enqueue of {task.type!r} with key {task.key!r} kept losing the dedupe race"
-            raise TimeoutError(msg)
-
-
-# ---------------------------------------------------------------------------------------------
-# Claim and the fenced writes of a running attempt
-
-
-async def claim(  # noqa: PLR0913  # distinct claim inputs
-    conn: Conn,
-    *,
-    types: list[str],
-    worker: str,
-    lease_s: float,
-    deadline_s: float,
-    count: int,
-) -> list[TaskRow]:
-    """Claim bounded, globally ordered candidates across accepted types, skipping busy rows."""
-    async with conn.cursor(row_factory=dict_row) as cur:
-        await cur.execute(
-            _CLAIM,
-            {
-                "types": types,
-                "worker": worker,
-                "lease_s": lease_s,
-                "deadline_s": deadline_s,
-                "count": count,
-            },
-            binary=True,
-        )
-        return [_task(rec) for rec in await cur.fetchall()]
-
-
-async def heartbeat(
-    conn: Conn,
-    renewals: list[tuple[int, UUID]],
-    lease_s: float,
-) -> dict[UUID, datetime | None]:
-    """Renew the leases that still hold their token: token -> pending cancel request, if any."""
-    if len(renewals) > 1000:  # noqa: PLR2004  # bounded renewal statement
-        msg = "heartbeat batches accept at most 1000 ids"
-        raise InvalidInput(msg)
-    if not renewals:
-        return {}
-    params = {
-        "ids": [i for i, _ in renewals],
-        "tokens": [t for _, t in renewals],
-        "lease_s": lease_s,
-    }
-    rows = await (await conn.execute(_HEARTBEAT, params)).fetchall()
-    return dict(rows)
-
-
-async def set_progress(conn: Conn, task_id: int, token: UUID, progress_json: str) -> bool:
-    cur = await conn.execute(_PROGRESS, {"id": task_id, "token": token, "progress": progress_json})
-    return cur.rowcount == 1
-
-
-async def complete(conn: Conn, completions: list[Completion]) -> dict[int, State]:
-    """Commit a bounded batch; return only ids whose token and transition preconditions applied."""
-    if not completions:
-        return {}
-    if len(completions) > 256 or len({c.id for c in completions}) != len(completions):  # noqa: PLR2004
-        msg = "completion batches require at most 256 distinct task ids"
-        raise InvalidInput(msg)
-    params = {
-        "ids": [c.id for c in completions],
-        "tokens": [c.token for c in completions],
-        "kinds": [c.kind for c in completions],
-        "data": [c.data for c in completions],
-    }
-    records = await (await conn.execute(_COMPLETE, params)).fetchall()
-    return {task_id: State(state) for task_id, _typ, state in records}
-
-
-# ---------------------------------------------------------------------------------------------
-# Control plane
-
-
-async def release_orphans(
-    conn: Conn, worker: str, live: list[UUID]
-) -> list[tuple[int, str, State]]:
-    rows = await (await conn.execute(_ORPHANS, {"worker": worker, "live": live})).fetchall()
-    return [(int(i), str(t), State(s)) for i, t, s in rows]
-
-
-async def request_cancel(conn: Conn, task_id: int) -> State | None:
-    """Cancel a queued task at once or flag a running one. None when unknown or terminal."""
-    rec = await (await conn.execute(_REQUEST_CANCEL, {"id": task_id})).fetchone()
-    return None if rec is None else State(rec[1])
-
-
-async def reap(conn: Conn, limit: int = 100) -> list[tuple[int, str, State]]:
-    records = await (await conn.execute(_REAP, {"limit": limit})).fetchall()
-    return [(int(i), str(t), State(s)) for i, t, s in records]
-
-
-async def set_paused(conn: Conn, task_type: str, paused: bool) -> None:
-    check_name(task_type)
-    cur = await conn.execute(
-        "UPDATE fronta.task_types SET paused = %s WHERE name = %s", (paused, task_type)
-    )
-    if cur.rowcount == 0:
-        raise UnknownTaskType(f"unknown task type {task_type!r}")
-
-
-async def requeue(conn: Conn, task_id: int) -> str:
-    try:
-        row = await (await conn.execute(_REQUEUE, {"id": task_id})).fetchone()
-    except psycopg.errors.UniqueViolation as exc:
-        raise NotRequeueable(f"task {task_id} has an active duplicate") from exc
-    if row is not None:
-        return str(row[0])
-    task = await get_task(conn, task_id)
-    if task is None:
-        raise TaskNotFound(f"no task {task_id}")
-    raise NotRequeueable(
-        f"task {task_id} is {task.state.value}; only failed or cancelled tasks can be requeued"
-    )
-
-
-async def stats(conn: Conn) -> dict[str, Any]:
-    row = await (await conn.execute(_STATS)).fetchone()
-    assert row is not None  # noqa: S101  # SELECT always returns one JSON object
-    return dict(row[0])
-
-
-async def register_subscription(
-    conn: Conn,
-    name: str,
-    states: list[str],
-    types: list[str] | None,
-    backfill: bool | float = False,
-) -> Subscription:
-    # Only INSERT installs a generation and marker. The generation outlives backfill and
-    # filter updates, so a consumer can never attach to a replacement with the same name.
-    window_s = None if isinstance(backfill, bool) else backfill
-    row = await (
-        await conn.execute(
-            "INSERT INTO fronta.subscriptions (name, states, types, backfill) "
-            "VALUES (%s, %s, %s, CASE WHEN %s THEN "
-            "jsonb_build_object('since', "
-            "CASE WHEN %s::float8 IS NOT NULL THEN "
-            "clock_timestamp() - make_interval(secs => %s) END, 'pending', %s::jsonb) END) "
-            "ON CONFLICT (name) DO UPDATE SET states = EXCLUDED.states, types = EXCLUDED.types "
-            "RETURNING generation, backfill",
-            (
-                name,
-                states,
-                types,
-                backfill is not False,
-                window_s,
-                window_s,
-                json.dumps(dict.fromkeys(states, 0)),
-            ),
-        )
-    ).fetchone()
-    assert row is not None  # noqa: S101  # upsert returns the marker
-    return Subscription(
-        generation=row[0],
-        backfill=None
-        if row[1] is None
-        else Backfill(since=row[1]["since"], pending=row[1]["pending"]),
-    )
-
-
-async def backfill_blockers(
-    conn: Conn, transactions: list[str] | None = None
-) -> list[tuple[str, int, str | None, str | None, timedelta | None]]:
-    """Capture owned virtual IDs, or inspect the remaining locks of a fixed captured set."""
-    # Virtual IDs exist before snapshots/real XIDs and survive idle-in-transaction. Unlike
-    # activity timestamps they need neither monitoring privileges nor track_activities.
-    # pg_locks.database is NULL for virtual IDs: activity's public pid/datname scope the DB.
-    # The other activity columns are diagnostics only and may be hidden or disabled.
-    return await (
-        await conn.execute(
-            "SELECT l.virtualxid, l.pid, a.usename, a.application_name, "
-            "clock_timestamp() - a.xact_start FROM pg_locks l "
-            "JOIN pg_stat_activity a ON a.pid = l.pid "
-            "WHERE l.locktype = 'virtualxid' AND l.mode = 'ExclusiveLock' AND l.granted "
-            "AND l.pid <> pg_backend_pid() AND a.datname = current_database() "
-            "AND (%s::text[] IS NULL OR l.virtualxid = ANY(%s::text[]))",
-            (transactions, transactions),
-        )
-    ).fetchall()
-
-
-async def backfill_chunk(
-    conn: Conn, name: str, generation: UUID, limit: int
-) -> tuple[int, bool] | None:
-    """Commit events and progress together; None means the registration was removed/replaced."""
-    async with conn.transaction():
-        row = await (
-            await conn.execute(
-                "SELECT generation, types, backfill FROM fronta.subscriptions "
-                "WHERE name = %s FOR NO KEY UPDATE",
-                (name,),
-            )
-        ).fetchone()
-        # Validate identity even when the replacement's backfill has already finished.
-        if row is None or row[0] != generation:
-            return None
-        if row[2] is None:
-            return 0, False
-        _, types, marker = row
-        pending = marker["pending"]
-        count = 0
-        if pending:
-            state = min(pending)
-            after = pending[state]
-            inserted = await (
-                await conn.execute(
-                    _BACKFILL,
-                    {
-                        "name": name,
-                        "state": state,
-                        "after": after,
-                        "types": types,
-                        "since": None
-                        if state in (State.QUEUED, State.RUNNING)
-                        else marker["since"],
-                        "limit": limit,
-                    },
-                )
-            ).fetchone()
-            assert inserted is not None  # noqa: S101  # aggregate always returns a row
-            count, last_id = inserted
-            if count < limit:
-                del pending[state]
-            else:
-                pending[state] = last_id
-        await conn.execute(
-            "UPDATE fronta.subscriptions SET backfill = %s::jsonb WHERE name = %s",
-            (json.dumps(marker) if pending else None, name),
-        )
-        return count, bool(pending)
-
-
-async def purge_tasks(conn: Conn, retention_s: float, batch: int) -> int:
-    cur = await conn.execute(_PURGE_TASKS, {"retention_s": retention_s, "batch": batch})
-    return cur.rowcount
-
-
-async def purge_events(conn: Conn, retention_s: float, batch: int) -> list[tuple[str, int]]:
-    rows = await (
-        await conn.execute(
-            """
-        WITH deleted AS (
-            DELETE FROM fronta.events WHERE (subscription, seq) IN (
-                SELECT subscription, seq FROM fronta.events
-                WHERE created_at < now() - make_interval(secs => %s)
-                LIMIT %s FOR UPDATE SKIP LOCKED)
-            RETURNING subscription)
-        SELECT subscription, count(*) FROM deleted GROUP BY subscription
-    """,
-            (retention_s, batch),
-        )
-    ).fetchall()
-    return [(str(name), int(count)) for name, count in rows]
-
-
-# ---------------------------------------------------------------------------------------------
-# Reads
-
-
-async def get_task(conn: Conn, task_id: int) -> TaskRow | None:
-    async with conn.cursor(row_factory=dict_row) as cur:
-        await cur.execute(_GET_TASK, {"id": task_id})
-        rec = await cur.fetchone()
-        return None if rec is None else _task(rec)
-
-
-async def list_tasks(conn: Conn, flt: TaskFilter) -> list[TaskSummary]:
-    """Newest first, keyset by id: pass the last id seen as `before` for the next page."""
-    conditions = [sql.SQL("TRUE")]
-    params: dict[str, Any] = {"limit": flt.limit}
-    if flt.type is not None:
-        conditions.append(sql.SQL("type = %(type)s"))
-        params["type"] = flt.type
-    if flt.state is not None:
-        conditions.append(sql.SQL("state = %(state)s"))
-        params["state"] = flt.state.value
-    if flt.key is not None:
-        conditions.append(sql.SQL("key = %(key)s"))
-        params["key"] = flt.key
-    if flt.before is not None:
-        conditions.append(sql.SQL("id < %(before)s"))
-        params["before"] = flt.before
-    query = _LIST_TASKS.format(
-        cols=_columns(_SUMMARY_COLUMNS), conditions=sql.SQL(" AND ").join(conditions)
-    )
-    async with conn.cursor(row_factory=dict_row) as cur:
-        await cur.execute(query, params)
-        return [_summary(rec) for rec in await cur.fetchall()]
+class Store[TxT](Protocol):
+    ERRORS: ClassVar[tuple[type[Exception], ...]]
+    """Every error of the database driver."""
+
+    TEMPORARY_ERRORS: ClassVar[tuple[type[Exception], ...]]
+    """The database did not answer: the same call can work later. The write may have committed."""
+
+    # ------------------------------------------------------------------ connections
+
+    async def open(self) -> None:
+        """Connect, or fail now. A closed store can open again, also on another event loop."""
+
+    async def close(self, *, immediate: bool = False) -> None:
+        """Send the waiting hints (`immediate` drops them) and close the connections."""
+
+    async def init(self) -> None:
+        """Create or complete the schema. Works on a store that is not open."""
+
+    async def check_schema(self, tx: TxT) -> None:
+        """Raise `ConfigurationError` unless the schema is exactly the one of this release."""
+
+    def short(self) -> AbstractAsyncContextManager[TxT]:
+        """One operation, one commit."""
+
+    def reserved(self) -> AbstractAsyncContextManager[TxT]:
+        """For lease renewals: never waits for `short()` or `long()` work."""
+
+    def long(self) -> AbstractAsyncContextManager[TxT]:
+        """A transaction that stays open over application code; it never takes a `short()` slot."""
+
+    def join(self, conn: Any) -> TxT:  # noqa: ANN401  # the driver connection of the application
+        """The handle of a connection of the application, which owns the commit."""
+
+    # ------------------------------------------------------------------ hints
+
+    def wake(self, hints: Iterable[Hint]) -> None:
+        """Tell the other processes after a commit. Never blocks and never fails."""
+
+    async def listen(self, on_hint: Callable[[Hint], None]) -> None:
+        """Pass on the task and cancel hints of all processes until cancelled; survive outages."""
+
+    # ------------------------------------------------------------------ tasks
+
+    async def enqueue(self, tx: TxT, task: NewTask, *, notify: bool) -> int:
+        """Insert a queued task, or return the active task with the same type and key.
+
+        `notify`: the application owns the commit, so the hints must be part of its transaction.
+        """
+
+    async def claim(
+        self, tx: TxT, types: list[str], worker: str, lease_s: float, count: int
+    ) -> list[TaskRow]:
+        """Start up to `count` due tasks with a fresh token and a full lease, in queue order."""
+
+    async def complete(self, tx: TxT, completions: list[Completion]) -> list[Applied]:
+        """Settle at most 256 different attempts together.
+
+        A value that the database refuses fails only its own task, without a retry.
+        """
+
+    async def renew(
+        self, tx: TxT, leases: list[tuple[int, UUID]], lease_s: float
+    ) -> dict[UUID, bool]:
+        """Extend the leases that are still valid: token -> whether a cancel request waits."""
+
+    async def reap(self, tx: TxT, limit: int = 100) -> list[Applied]:
+        """End attempts whose lease has ended."""
+
+    async def release_orphans(self, tx: TxT, worker: str, live: list[UUID]) -> list[Applied]:
+        """Give back up to 256 tasks of this worker that it does not know (a lost claim answer)."""
+
+    async def set_progress(self, tx: TxT, task_id: int, token: UUID, progress_json: str) -> bool:
+        """False: the attempt is not valid any more."""
+
+    async def request_cancel(self, tx: TxT, task_id: int) -> State | None:
+        """Cancel a queued task at once or flag a running one. None when unknown or terminal."""
+
+    async def requeue(self, tx: TxT, task_id: int) -> str:
+        """Queue a failed or cancelled task again; returns its type."""
+
+    async def get_task(self, tx: TxT, task_id: int) -> TaskRow | None: ...
+
+    async def list_tasks(self, tx: TxT, flt: TaskFilter) -> list[TaskSummary]:
+        """Newest first, keyset by id: pass the last id seen as `before` for the next page."""
+
+    # ------------------------------------------------------------------ operation
+
+    async def publish_types(self, tx: TxT, specs: list[TaskTypeSpec]) -> dict[str, str]:
+        """Publish all definitions or none: name -> the fingerprint that was replaced."""
+
+    async def get_task_types(self, tx: TxT) -> list[TaskTypeRow]: ...
+
+    async def get_task_type(self, tx: TxT, name: str) -> TaskTypeRow | None: ...
+
+    async def set_paused(self, tx: TxT, task_type: str, paused: bool) -> None: ...
+
+    async def stats(self, tx: TxT) -> dict[str, Any]: ...
+
+    async def purge_tasks(self, tx: TxT, retention_s: float, batch: int) -> int:
+        """Delete up to `batch` old terminal tasks; returns their number."""
+
+    async def purge_events(self, tx: TxT, retention_s: float, batch: int) -> dict[str, int]:
+        """Delete up to `batch` old feed events: subscription -> number."""
+
+    # ------------------------------------------------------------------ feeds
+
+    def feed(self) -> AbstractAsyncContextManager[TxT]:
+        """The connection of one consumer, which hears feed hints from the start."""
+
+    async def register(
+        self,
+        tx: TxT,
+        name: str,
+        states: list[str],
+        types: list[str] | None,
+        backfill: bool | float,
+    ) -> UUID | None:
+        """Create or update a subscription and finish its pending backfill.
+
+        Returns its generation, or None if the subscription was removed or replaced meanwhile.
+        """
+
+    async def next_events(
+        self, tx: TxT, name: str, generation: UUID, limit: int
+    ) -> list[TaskEvent] | None:
+        """Begin a delivery: the events stay locked until `ack()` or `rollback()`.
+
+        An empty list leaves no transaction open. None: the subscription was removed or replaced.
+        """
+
+    async def wait_for_events(self, tx: TxT, timeout_s: float) -> None:
+        """Return at the next feed hint or after the timeout."""
+
+    async def ack(self, tx: TxT, name: str, events: list[TaskEvent]) -> None:
+        """Delete the events and commit the delivery with everything written on `tx`."""
+
+    async def rollback(self, tx: TxT) -> None:
+        """End a delivery without ack, if there is one."""
+
+    async def unregister(self, tx: TxT, name: str) -> None:
+        """Remove a subscription with its events, after deliveries and transitions in flight."""

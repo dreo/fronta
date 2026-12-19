@@ -12,123 +12,104 @@ from fronta import (
     TaskNotFound,
     UnknownTaskType,
     Worker,
-    get_task,
-    pause,
-    requeue,
-    resume,
-    stats,
-    store,
-    subscribe,
     task,
 )
-from fronta.model import Completion
-from tests.conftest import wait_until
+from tests.conftest import settle, wait_until
 from tests.workers import In, fail_task, sleep_task
 
 
-@pytest.mark.usefixtures("sdk")
-async def test_pause_survives_publish_and_other_types_drain(conn, settings, run_worker):
-    await store.publish_task_type(conn, sleep_task.spec)
-    await pause("sleep")
-    sleeper = await sleep_task.enqueue(In())
-    failed = await fail_task.enqueue(In())
-    async with run_worker(Worker([sleep_task, fail_task], settings=settings)):
+async def test_pause_survives_publish_and_other_types_drain(client, conn, run_worker):
+    await client.store.publish_types(conn, [sleep_task.spec])
+    await client.pause(task="sleep")
+    sleeper = await client.enqueue(sleep_task, In())
+    failed = await client.enqueue(fail_task, In())
+    async with run_worker(Worker(client, [sleep_task, fail_task])):
 
         async def other_started():
-            return (await get_task(failed, conn=conn)).attempt > 0
+            return (await client.get_task(failed)).attempt > 0
 
         await wait_until(other_started)
-        assert (await get_task(sleeper, conn=conn)).state is State.QUEUED
-        assert (await store.get_task_type(conn, "sleep")).paused
-        await resume("sleep")
+        assert (await client.get_task(sleeper)).state is State.QUEUED
+        assert (await client.store.get_task_type(conn, "sleep")).paused
+        await client.resume(task="sleep")
 
         async def succeeded():
-            return (await get_task(sleeper, conn=conn)).state is State.SUCCEEDED
+            return (await client.get_task(sleeper)).state is State.SUCCEEDED
 
         await wait_until(succeeded, timeout=2)
     with pytest.raises(UnknownTaskType):
-        await pause("unknown")
+        await client.pause(task="unknown")
 
 
-@pytest.mark.usefixtures("sdk")
 @pytest.mark.parametrize("terminal", [State.FAILED, State.CANCELLED])
 async def test_requeue_resets_failures_and_emits_a_new_transition(
-    conn, settings, run_worker, terminal
+    client, conn, run_worker, terminal
 ):
-    await store.publish_task_type(conn, sleep_task.spec)
-    task_id = await sleep_task.enqueue(In(), metadata={"trace": "abc"})
-    rows = await store.claim(
-        conn, types=["sleep"], worker="operator", lease_s=30, deadline_s=1, count=1
-    )
+    await client.store.publish_types(conn, [sleep_task.spec])
+    task_id = await client.enqueue(sleep_task, In(), metadata={"trace": "abc"})
+    rows = await client.store.claim(conn, types=["sleep"], worker="operator", lease_s=30, count=1)
     if terminal is State.CANCELLED:
-        await store.request_cancel(conn, task_id)
-    await store.complete(
+        await client.store.request_cancel(conn, task_id)
+    await settle(
+        client,
         conn,
-        [
-            Completion(
-                task_id,
-                rows[0].token,
-                "fail" if terminal is State.CANCELLED else "fail_final",
-                '{"reason":"test"}',
-            )
-        ],
+        rows[0],
+        "fail" if terminal is State.CANCELLED else "fail_final",
+        '{"reason":"test"}',
     )
-    async with subscribe("requeue", settings=settings, states=[State.QUEUED]) as feed:
-        await requeue(task_id)
+    async with client.subscribe("requeue", states=[State.QUEUED]) as feed:
+        await client.requeue(task_id)
         batch = await asyncio.wait_for(anext(feed), 2)
         assert [(e.id, e.attempt) for e in batch.events] == [(task_id, 1)]
         await batch.ack()
-    row = await get_task(task_id, conn=conn)
+    row = await client.get_task(task_id)
     assert row.failures == 0
     assert row.error == {"reason": "test"}
     assert row.cancel_requested_at is None
     assert row.metadata == {"trace": "abc"}
-    async with run_worker(Worker([sleep_task], settings=settings)):
+    async with run_worker(Worker(client, [sleep_task])):
 
         async def succeeded():
-            return (await get_task(task_id, conn=conn)).state is State.SUCCEEDED
+            return (await client.get_task(task_id)).state is State.SUCCEEDED
 
         await wait_until(succeeded)
-    assert (await get_task(task_id, conn=conn)).attempt == 2
+    assert (await client.get_task(task_id)).attempt == 2
     with pytest.raises(NotRequeueable):
-        await requeue(task_id)
+        await client.requeue(task_id)
     with pytest.raises(TaskNotFound):
-        await requeue(999999)
+        await client.requeue(999999)
 
 
-@pytest.mark.usefixtures("sdk")
-async def test_requeue_refuses_active_tasks_and_dedupe_conflicts(conn):
-    first = await sleep_task.enqueue(In(), key="key")
+async def test_requeue_refuses_active_tasks_and_dedupe_conflicts(client, conn):
+    first = await client.enqueue(sleep_task, In(), key="key")
     with pytest.raises(NotRequeueable):
-        await requeue(first)
-    await store.request_cancel(conn, first)
-    await sleep_task.enqueue(In(), key="key")
+        await client.requeue(first)
+    await client.store.request_cancel(conn, first)
+    await client.enqueue(sleep_task, In(), key="key")
     with pytest.raises(NotRequeueable, match="active duplicate"):
-        await requeue(first)
-    assert (await get_task(first, conn=conn)).state is State.CANCELLED
+        await client.requeue(first)
+    assert (await client.get_task(first)).state is State.CANCELLED
 
 
-@pytest.mark.usefixtures("sdk")
-async def test_requeue_refuses_a_running_task(conn):
-    await store.publish_task_type(conn, sleep_task.spec)
-    task_id = await sleep_task.enqueue(In())
-    rows = await store.claim(conn, types=["sleep"], worker="w", lease_s=30, deadline_s=1, count=1)
+async def test_requeue_refuses_a_running_task(client, conn):
+    await client.store.publish_types(conn, [sleep_task.spec])
+    task_id = await client.enqueue(sleep_task, In())
+    rows = await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=1)
     with pytest.raises(NotRequeueable, match="running"):
-        await requeue(task_id)
-    row = await get_task(task_id, conn=conn)
+        await client.requeue(task_id)
+    row = await client.get_task(task_id)
     assert row.state is State.RUNNING
     assert row.token == rows[0].token
 
 
-@pytest.mark.usefixtures("sdk")
-async def test_stats_match_seeded_tasks_and_subscription_backlog(conn, settings):
-    await store.publish_task_type(conn, sleep_task.spec)
-    async with subscribe("stats", settings=settings, states=[State.QUEUED]):
+async def test_stats_match_seeded_tasks_and_subscription_backlog(client, conn):
+    await client.store.publish_types(conn, [sleep_task.spec])
+    async with client.subscribe("stats", states=[State.QUEUED]):
         for _ in range(4):
-            await sleep_task.enqueue(In())
-        await sleep_task.enqueue(In(), run_at=datetime.now(UTC) + timedelta(hours=1))
-        await store.claim(conn, types=["sleep"], worker="stats", lease_s=30, deadline_s=1, count=2)
-        result = await stats()
+            await client.enqueue(sleep_task, In())
+        await client.enqueue(sleep_task, In(), run_at=datetime.now(UTC) + timedelta(hours=1))
+        await client.store.claim(conn, types=["sleep"], worker="stats", lease_s=30, count=2)
+        result = await client.stats()
     assert result["types"][0] | {"oldest_due_age_s": 0} == {
         "type": "sleep",
         "queued_due": 2,
@@ -141,24 +122,23 @@ async def test_stats_match_seeded_tasks_and_subscription_backlog(conn, settings)
     assert result["subscriptions"][0]["oldest_event_age_s"] >= 0
 
 
-@pytest.mark.usefixtures("sdk")
-async def test_metadata_reaches_context_and_is_not_propagated(conn, settings, run_worker):
+async def test_metadata_reaches_context_and_is_not_propagated(client, settings, run_worker):
     seen = []
 
     @task("metadata", input=In)
     async def handler(ctx, inp):
         seen.append(ctx.metadata)
         if inp.n == 0:
-            await ctx.enqueue(handler, In(n=1))
+            await ctx.client.enqueue(handler, In(n=1))
 
-    async with run_worker(Worker([handler], settings=settings)):
-        task_id = await handler.enqueue(In(n=0), metadata={"trace": "value"})
+    async with run_worker(Worker(client, [handler])):
+        task_id = await client.enqueue(handler, In(n=0), metadata={"trace": "value"})
 
         async def done():
             return len(seen) == 2
 
         await wait_until(done)
     assert seen == [{"trace": "value"}, None]
-    assert (await get_task(task_id, conn=conn)).metadata == {"trace": "value"}
+    assert (await client.get_task(task_id)).metadata == {"trace": "value"}
     with pytest.raises(PayloadTooLarge, match="metadata"):
-        await handler.enqueue(In(), metadata={"value": "x" * settings.progress_cap})
+        await client.enqueue(handler, In(), metadata={"value": "x" * settings.progress_cap})

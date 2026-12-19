@@ -16,8 +16,7 @@ def _split(value: str | None) -> list[str]:
 class Settings(BaseSettings):
     """Runtime settings. Durations are seconds; caps are UTF-8 bytes of the JSON encoding.
 
-    `dsn` is required wherever Fronta opens its own connections (workers, the server, the SDK pool,
-    event subscriptions) and is checked there, so enqueueing through a caller-supplied connection
+    `dsn` is checked when a client opens, so `client.bind(conn)` on a connection of the application
     needs no DSN at all.
     """
 

@@ -1,4 +1,4 @@
-"""Task definitions: the `task` / `process_task` decorators, `Sandbox`, and `enqueue`.
+"""Task definitions: the `task` / `process_task` decorators and what a handler receives.
 
 Stored inputs are the model's JSON-mode dump by alias (the shape the published validation schema
 describes and the server stores), made round-trippable (`round_trip=True`, so `Json[T]` fields
@@ -11,21 +11,20 @@ permanently at claim time.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Protocol
 
-from psycopg.pq import TransactionStatus
 from pydantic import BaseModel, ValidationError
 
-from fronta import codec, runtime, store
-from fronta.errors import InvalidInput, PayloadTooLarge, TaskNotFound
-from fronta.model import Backoff, Executor, NewTask, Policy, Sandbox, TaskRow, TaskTypeSpec
+from fronta import codec
+from fronta.errors import InvalidInput, PayloadTooLarge
+from fronta.model import Backoff, Executor, Policy, Sandbox, TaskTypeSpec, check_name
 
 if TYPE_CHECKING:
     import asyncio
     import logging
 
-    from fronta.config import Settings
+    from fronta.client import Client
     from fronta.model import JSON
 
 
@@ -38,22 +37,11 @@ class Context[StateT](Protocol):
     log: logging.LoggerAdapter[logging.Logger]
     metadata: JSON
     cancelled: asyncio.Event
+    client: Client
+    """The client of the worker. A task that it enqueues does not depend on this attempt."""
 
     async def progress(self, value: JSON) -> None:
         """Store progress (any JSON value up to the progress cap; over-cap raises)."""
-
-    async def enqueue[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
-        self,
-        task: TaskDefinition[I, Any],
-        input: I,
-        *,
-        priority: int = 0,
-        run_at: datetime | None = None,
-        key: str | None = None,
-        concurrency_key: str | None = None,
-        metadata: JSON = None,
-    ) -> int:
-        """Enqueue another task, immediately and independently of this task's outcome."""
 
 
 type Handler[InputT: BaseModel, OutputT] = Callable[[Context[Any], InputT], Awaitable[OutputT]]
@@ -91,7 +79,7 @@ class TaskDefinition[InputT: BaseModel, OutputT]:
         policy: Policy,
         handler: Handler[InputT, OutputT] | None,
     ) -> None:
-        store.check_name(name)
+        check_name(name)
         self.name = name
         self.input_model = input_model
         self.output_model = output_model
@@ -141,72 +129,6 @@ class TaskDefinition[InputT: BaseModel, OutputT]:
             )
             raise InvalidInput(msg) from exc
         return text
-
-    async def enqueue(  # noqa: PLR0913  # the public enqueue signature
-        self,
-        input: InputT | Mapping[str, Any],
-        *,
-        conn: store.Conn | None = None,
-        priority: int = 0,
-        run_at: datetime | None = None,
-        key: str | None = None,
-        concurrency_key: str | None = None,
-        metadata: JSON = None,
-    ) -> int:
-        """Enqueue with SDK settings; a supplied transaction keeps its commit/rollback boundary."""
-        return await self.enqueue_with(
-            runtime.get_settings(),
-            input,
-            conn=conn,
-            priority=priority,
-            run_at=run_at,
-            key=key,
-            concurrency_key=concurrency_key,
-            metadata=metadata,
-        )
-
-    async def enqueue_with(  # noqa: PLR0913  # the public signature plus the settings
-        self,
-        settings: Settings,
-        input: InputT | Mapping[str, Any],
-        *,
-        conn: store.Conn | None = None,
-        priority: int = 0,
-        run_at: datetime | None = None,
-        key: str | None = None,
-        concurrency_key: str | None = None,
-        metadata: JSON = None,
-    ) -> int:
-        """`enqueue()` with explicit settings for the caps and the dedupe deadline.
-
-        A worker context uses its own worker's settings here, so its caps never depend on the
-        process-global SDK configuration.
-        """
-        new_task = NewTask(
-            type=self.name,
-            input_json=self.encode_input(input, settings.payload_cap),
-            policy=self.policy,
-            priority=priority,
-            run_at=run_at,
-            key=key,
-            concurrency_key=concurrency_key,
-            metadata_json=encode_metadata(metadata, settings.progress_cap),
-        )
-        deadline = settings.statement_timeout_s
-        if conn is not None:
-            task_id = await store.enqueue(conn, new_task, deadline_s=deadline)
-            if conn.autocommit and conn.info.transaction_status == TransactionStatus.IDLE:
-                hints = runtime.hints(settings, conn=conn)
-                hints.wake([self.name])
-                hints.feed(["queued"])
-            return task_id
-        pool = await runtime.open_pool()
-        async with pool.connection() as own_conn:
-            task_id = await store.enqueue(own_conn, new_task, deadline_s=deadline)
-        hints = runtime.hints(settings)
-        hints.wake([self.name])
-        hints.feed(["queued"])
-        return task_id
 
 
 class ProcessTaskDefinition[InputT: BaseModel](TaskDefinition[InputT, dict[str, Any]]):
@@ -300,59 +222,3 @@ def process_task[InputT: BaseModel](  # noqa: PLR0913  # one keyword per policy 
     return ProcessTaskDefinition(
         name, argv=tuple(argv), input_model=input, policy=policy, sandbox=sandbox or Sandbox()
     )
-
-
-async def get_task(task_id: int, *, conn: store.Conn | None = None) -> TaskRow:
-    """Return a task's latest durable row; raise :class:`TaskNotFound` when it is absent."""
-    if conn is None:
-        pool = await runtime.open_pool()
-        async with pool.connection() as own_conn:
-            row = await store.get_task(own_conn, task_id)
-    else:
-        row = await store.get_task(conn, task_id)
-    if row is None:
-        msg = f"no task {task_id}"
-        raise TaskNotFound(msg)
-    return row
-
-
-def encode_metadata(value: JSON, cap: int) -> str | None:
-    if value is None:
-        return None
-    try:
-        return codec.encode_capped(value, cap, "metadata")
-    except codec.OverCap as exc:
-        raise PayloadTooLarge(str(exc)) from exc
-    except (codec.Unstorable, TypeError) as exc:
-        raise InvalidInput(str(exc)) from exc
-
-
-async def _pause(task_type: str, paused: bool) -> None:
-    pool = await runtime.open_pool()
-    async with pool.connection() as conn:
-        await store.set_paused(conn, task_type, paused)
-    if not paused:
-        runtime.hints().wake([task_type])
-
-
-async def pause(task_type: str) -> None:
-    """Stop new admissions of a type without interrupting its running tasks."""
-    await _pause(task_type, True)
-
-
-async def resume(task_type: str) -> None:
-    await _pause(task_type, False)
-
-
-async def requeue(task_id: int) -> None:
-    pool = await runtime.open_pool()
-    async with pool.connection() as conn:
-        task_type = await store.requeue(conn, task_id)
-    runtime.hints().wake([task_type])
-    runtime.hints().feed(["queued"])
-
-
-async def stats() -> dict[str, Any]:
-    pool = await runtime.open_pool()
-    async with pool.connection() as conn:
-        return await store.stats(conn)

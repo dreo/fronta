@@ -26,7 +26,8 @@ import pytest_asyncio
 import uvicorn
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-from fronta import Settings, Worker, runtime, sandbox, store
+from fronta import Client, Settings, State, Worker, sandbox
+from fronta.model import Completion
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -68,12 +69,7 @@ def test_dsn() -> Iterator[str]:
     with psycopg.connect(maint, autocommit=True) as conn:
         conn.execute(f'CREATE DATABASE "{name}"')
     dsn = make_conninfo(**{**conninfo_to_dict(maint), "dbname": name})
-
-    async def init() -> None:
-        async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as conn:
-            await store.init_schema(conn)
-
-    asyncio.run(init())
+    asyncio.run(Client(dsn).init())
     try:
         yield dsn
     finally:
@@ -98,33 +94,23 @@ def settings(dsn: str) -> Settings:
 
 
 @pytest_asyncio.fixture
+async def client(settings: Settings) -> AsyncIterator[Client]:
+    """The open client of a test, on an empty database. A later store becomes a parameter here."""
+    async with Client(settings=settings) as c:
+        yield c
+
+
+@pytest_asyncio.fixture
 async def conn(dsn: str) -> AsyncIterator[psycopg.AsyncConnection[Any]]:
+    """A connection beside the client, to look into the tables and to drive store operations."""
     async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as c:
         yield c
 
 
-@pytest_asyncio.fixture(autouse=True)
-async def _no_sdk_pool_left_behind() -> AsyncIterator[None]:
-    """A test that opens the SDK pool must close it (use the `sdk` fixture): leaked pools keep
-    idle database connections alive for as long as the interpreter lives."""
-    yield
-    await runtime.close_hints(immediate=True)
-    loop = asyncio.get_running_loop()
-    entry = runtime._pools.get(loop)
-    if entry is not None and not entry[1].closed:
-        await entry[1].close()
-        msg = "the test left the SDK pool open on its event loop"
-        raise AssertionError(msg)
-
-
-@pytest_asyncio.fixture
-async def sdk(settings: Settings) -> AsyncIterator[Settings]:
-    """Process-global runtime bound to the test database (for `task.enqueue()` without conn)."""
-    runtime.configure(settings)
-    try:
-        yield settings
-    finally:
-        await runtime.close_pool()
+async def settle(client, conn, row, kind, data=None) -> State | None:
+    """End one attempt as its worker would; None: the write came too late."""
+    applied = await client.store.complete(conn, [Completion(row.id, row.token, kind, data)])
+    return applied[0].state if applied else None
 
 
 @contextlib.asynccontextmanager

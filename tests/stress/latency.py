@@ -7,9 +7,8 @@ import time
 
 import psycopg
 
-from fronta import Settings, Worker, runtime, store, subscribe, task
+from fronta import Client, Worker, task
 from fronta.hints import Hints
-from fronta.server.service import Service
 from tests.conftest import running, running_all
 from tests.stress.__main__ import percentiles
 from tests.stress.worker import Input
@@ -31,7 +30,7 @@ async def sparse(worker, definition, finished):
                 for _ in range(100):
                     finished.clear()
                     started = time.monotonic()
-                    await definition.enqueue(Input(n=9))
+                    await worker.client.enqueue(definition, Input(n=9))
                     await asyncio.wait_for(finished.wait(), 5)
                     durations[mode].append(time.monotonic() - started)
     finally:
@@ -41,39 +40,39 @@ async def sparse(worker, definition, finished):
     return metrics
 
 
-async def idle_polling(definition, settings):
-    original, count = store.claim, 0
+async def idle_polling(definition, dsn):
+    clients, count = [Client(dsn) for _ in range(8)], 0
 
-    async def claim(*args, **kwargs):
-        nonlocal count
-        result = await original(*args, **kwargs)
-        assert not result
-        count += 1
-        return result
+    def counted(original):
+        async def claim(*args):
+            nonlocal count
+            result = await original(*args)
+            assert not result
+            count += 1
+            return result
 
-    store.claim = claim
-    try:
-        async with running_all([Worker([definition], settings=settings) for _ in range(8)]):
-            await asyncio.sleep(3)  # reach the one-second backoff ceiling
-            count = 0
-            start = time.monotonic()
-            await asyncio.sleep(30)
-            elapsed = time.monotonic() - start
-            return {
-                "workers": 8,
-                "seconds": elapsed,
-                "empty_claims": count,
-                "claims_per_s": count / elapsed,
-            }
-    finally:
-        store.claim = original
+        return claim
+
+    for client in clients:
+        client.store.claim = counted(client.store.claim)
+    async with running_all([Worker(client, [definition]) for client in clients]):
+        await asyncio.sleep(3)  # reach the one-second backoff ceiling
+        count = 0
+        start = time.monotonic()
+        await asyncio.sleep(30)
+        elapsed = time.monotonic() - start
+        return {
+            "workers": 8,
+            "seconds": elapsed,
+            "empty_claims": count,
+            "claims_per_s": count / elapsed,
+        }
 
 
 async def measure(_conn, dsn, repetitions):  # noqa: PLR0915  # linear measurement procedure
-    settings = Settings(dsn=dsn)
-    await runtime.open_pool(settings)
+    client = Client(dsn)
     completed, received, last_ids = {}, {}, set()
-    completion, send = store.complete, Hints._send
+    completion, send = client.store.complete, Hints._send
     finished = asyncio.Event()
     entered, cancelled = asyncio.Event(), asyncio.Event()
 
@@ -81,7 +80,7 @@ async def measure(_conn, dsn, repetitions):  # noqa: PLR0915  # linear measureme
         before = time.monotonic()
         result = await completion(conn, outcomes)
         after = time.monotonic()
-        for task_id in result:
+        for task_id, _type, _state in result:
             completed[task_id] = (before, after)
             if task_id in last_ids:
                 finished.set()
@@ -90,7 +89,7 @@ async def measure(_conn, dsn, repetitions):  # noqa: PLR0915  # linear measureme
     @task("latency_chain", input=Input)
     async def chain(ctx, inp):
         if inp.n < 9:
-            await ctx.enqueue(chain, Input(n=inp.n + 1))
+            await ctx.client.enqueue(chain, Input(n=inp.n + 1))
         else:
             last_ids.add(ctx._attempt.row.id)
 
@@ -113,13 +112,11 @@ async def measure(_conn, dsn, repetitions):  # noqa: PLR0915  # linear measureme
                 received[event.id] = stamp
             await batch.ack()
 
-    worker = Worker([chain, sleeper], settings=settings)
-    service = Service(settings)
-    await service.start()
+    worker = Worker(client, [chain, sleeper])
     chains, cancellations = {}, []
-    store.complete = complete
+    client.store.complete = complete
     try:
-        async with running(worker), subscribe("latency", settings=settings) as feed:
+        async with client, running(worker), client.subscribe("latency") as feed:
             consumer = asyncio.create_task(consume(feed))
             try:
                 for broken in (False, True):
@@ -128,7 +125,7 @@ async def measure(_conn, dsn, repetitions):  # noqa: PLR0915  # linear measureme
                     for _ in range(int(repetitions)):
                         finished.clear()
                         started = time.monotonic()
-                        await chain.enqueue(Input())
+                        await client.enqueue(chain, Input())
                         await asyncio.wait_for(finished.wait(), 10)
                         durations.append(time.monotonic() - started)
                     chains["broken_hints" if broken else "hints"] = percentiles(durations)
@@ -141,14 +138,14 @@ async def measure(_conn, dsn, repetitions):  # noqa: PLR0915  # linear measureme
                         lower = [received[i] - end for i, (_, end) in completed.items()]
                         feed_bounds = {"upper": percentiles(upper), "lower": percentiles(lower)}
                 Hints._send = send
-                await runtime.close_hints()
+                await asyncio.sleep(1)  # the last hints of the chains go out
                 for _ in range(int(repetitions)):
                     entered.clear()
                     cancelled.clear()
-                    task_id = await sleeper.enqueue(Input())
+                    task_id = await client.enqueue(sleeper, Input())
                     await asyncio.wait_for(entered.wait(), 5)
                     started = time.monotonic()
-                    await service.cancel(task_id)
+                    await client.cancel(task_id)
                     await asyncio.wait_for(cancelled.wait(), 5)
                     cancellations.append(time.monotonic() - started)
                 sparse_metrics = await sparse(worker, chain, finished)
@@ -156,15 +153,13 @@ async def measure(_conn, dsn, repetitions):  # noqa: PLR0915  # linear measureme
                 consumer.cancel()
                 await asyncio.gather(consumer, return_exceptions=True)
     finally:
-        store.complete, Hints._send = completion, send
-        await service.stop()
-        await runtime.close_pool()
+        client.store.complete, Hints._send = completion, send
     result = {
         "chains": chains,
         "feed_commit_latency_bounds": feed_bounds,
         "cancel": percentiles(cancellations),
         "sparse": sparse_metrics,
-        "idle_polling": await idle_polling(chain, settings),
+        "idle_polling": await idle_polling(chain, dsn),
     }
     result["passed"] = (
         chains["hints"]["p50_ms"] < 100

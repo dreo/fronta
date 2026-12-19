@@ -15,7 +15,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from fronta import Settings, Worker, store, task
+from fronta import Client, Settings, Worker, task
 
 
 class Input(BaseModel):
@@ -51,14 +51,28 @@ async def main():
     logging.basicConfig(level=logging.WARNING)
     observations = defaultdict(list)
     batch_sizes = defaultdict(list)
-    for name in ("claim", "complete", "heartbeat", "set_progress"):
-        original = getattr(store, name)
+    client = Client(
+        settings=Settings(
+            dsn=os.environ["FRONTA_DSN"],
+            pool_size=config.get("pool", 4),
+            concurrency=config.get("concurrency", 10),
+            poll_interval_s=config.get("poll_s", 1),
+            heartbeat_s=config.get("heartbeat_s", 10),
+            lease_s=config.get("lease_s", 30),
+            reaper_interval_s=config.get("reaper_interval_s", 15),
+            grace_s=5,
+            retention_s=config.get("retention_s", 7 * 86400),
+            purge_interval_s=config.get("purge_interval_s", 600),
+        )
+    )
+    for name in ("claim", "complete", "renew", "set_progress"):
+        original = getattr(client.store, name)
 
         def instrument(fn, operation):
             async def wrapped(*args, **kwargs):
                 begin = time.monotonic()
                 result = await fn(*args, **kwargs)
-                if operation in ("claim", "complete", "heartbeat"):
+                if operation in ("claim", "complete", "renew"):
                     batch_sizes[operation].append(len(result))
                 observations[operation].append(
                     [
@@ -66,7 +80,7 @@ async def main():
                         time.monotonic() - begin,
                         bool(result) if operation == "claim" else True,
                         len(result)
-                        if operation in ("claim", "complete", "heartbeat")
+                        if operation in ("claim", "complete", "renew")
                         else int(bool(result)),
                     ]
                 )
@@ -74,23 +88,9 @@ async def main():
 
             return wrapped
 
-        setattr(store, name, instrument(original, name))
+        setattr(client.store, name, instrument(original, name))
 
-    settings = Settings(
-        dsn=os.environ["FRONTA_DSN"],
-        pool_size=config.get("pool", 4),
-        concurrency=config.get("concurrency", 10),
-        poll_interval_s=config.get("poll_s", 1),
-        heartbeat_s=config.get("heartbeat_s", 10),
-        lease_s=config.get("lease_s", 30),
-        reaper_interval_s=config.get("reaper_interval_s", 15),
-        grace_s=5,
-        retention_s=config.get("retention_s", 7 * 86400),
-        purge_interval_s=config.get("purge_interval_s", 600),
-    )
-    worker = Worker(
-        [definition(config, name) for name in config.get("types", ["stress"])], settings=settings
-    )
+    worker = Worker(client, [definition(config, name) for name in config.get("types", ["stress"])])
     samples = []
 
     def write_chunk(chunk):
@@ -111,7 +111,7 @@ async def main():
                     "lag_s": max(0, time.monotonic() - begin - 0.05),
                     "cpu_s": usage.ru_utime + usage.ru_stime,
                     "rss": usage.ru_maxrss,
-                    "pool": worker.pool.get_stats(),
+                    "pool": client.store._connections.short.get_stats(),
                 }
             )
 

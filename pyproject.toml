@@ -100,21 +100,49 @@ platform = "linux"
 
 [tool.importlinter]
 root_package = "fronta"
+include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Layers: cli > server | worker > executors > sandbox | definitions > runtime > store > codec > model | config | errors"
+name = "Layers: cli > server | worker > executors > client : definitions > sandbox > postgres > hints > store | codec > model | config > errors"
 type = "layers"
 layers = [
     "fronta.cli",
     "fronta.server | fronta.worker",
     "fronta.executors",
-    "fronta.sandbox | fronta.definitions | fronta.feed",
-    "fronta.runtime",
-    "fronta.store",
+    "fronta.client : fronta.definitions",  # each names the other in its types
+    "fronta.sandbox",
+    "fronta.postgres",
     "fronta.hints",
-    "fronta.codec",
-    "fronta.model | fronta.config | fronta.errors",
+    "fronta.store | fronta.codec",
+    "fronta.model | fronta.config",
+    "fronta.errors",
 ]
+
+[[tool.importlinter.contracts]]
+name = "The client and the definitions do not know the sandbox"
+type = "forbidden"
+source_modules = ["fronta.client", "fronta.definitions"]
+forbidden_modules = ["fronta.sandbox"]
+
+[[tool.importlinter.contracts]]
+name = "Only the PostgreSQL store knows the database driver"
+type = "forbidden"
+source_modules = [
+    "fronta.cli",
+    "fronta.server",
+    "fronta.worker",
+    "fronta.executors",
+    "fronta.client",
+    "fronta.definitions",
+    "fronta.sandbox",
+    "fronta.store",
+    "fronta.codec",
+    "fronta.model",
+    "fronta.config",
+    "fronta.errors",
+]
+forbidden_modules = ["psycopg", "psycopg_pool"]
+allow_indirect_imports = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

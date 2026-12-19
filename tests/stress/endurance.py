@@ -29,7 +29,7 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
-from fronta import Settings, State, runtime, store, subscribe
+from fronta import Client, State
 from tests.stress.__main__ import (
     REPO,
     db_snapshot,
@@ -42,6 +42,7 @@ from tests.stress.__main__ import (
     seed,
     source_fingerprint,
     wait_done,
+    wake,
     worker_chunks,
 )
 from tests.stress.producer import fingerprint_id
@@ -115,7 +116,7 @@ class Consumer:
 
     async def run(self, dsn, ready):
         states = list(State) if self.loss else [State.SUCCEEDED, State.FAILED, State.CANCELLED]
-        async with subscribe("endurance", states=states, settings=Settings(dsn=dsn)) as feed:
+        async with Client(dsn) as client, client.subscribe("endurance", states=states) as feed:
             self.clock = await feed_clock(feed.conn)
             ready.set()
             async for batch in feed:
@@ -244,7 +245,7 @@ async def run(conn, dsn, args, directory, report):
     report["diagnostic"] = args.diagnostic
     report["violations"] = []
 
-    await store.publish_task_type(conn, definition(config).spec)
+    await Client(dsn).store.publish_types(conn, [definition(config).spec])
     await conn.execute("CREATE TABLE public.xmin_holder(n int)")
     await conn.execute("INSERT INTO public.xmin_holder VALUES (0)")
     if loss:
@@ -262,7 +263,7 @@ async def run(conn, dsn, args, directory, report):
         for _ in range(8):
             await fleet.add()
         await seed(conn, config, 1000)
-        await conn.execute("SELECT pg_notify('fronta_wake', '')")
+        await wake(conn, [definition(config)])
         await wait_done(conn, 1000, fleet.active, 60)
         await conn.execute("TRUNCATE fronta.tasks, fronta.events RESTART IDENTITY")
         if args.history:
@@ -443,14 +444,13 @@ async def main(args):
         await admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
         try:
             async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as conn:
-                await store.init_schema(conn)
+                await Client(dsn).init()
                 report["postgres"] = await scalar(conn, "SELECT version()")
                 await run(conn, dsn, args, directory, report)
         except BaseException as exc:
             report.update(passed=False, error=f"{type(exc).__name__}: {exc}")
             raise
         finally:
-            await runtime.close_pool()
             await admin.execute(
                 sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name))
             )

@@ -117,7 +117,9 @@ async def progress_task(ctx: Context[Any], inp: In) -> dict[str, Any]:
 @task("fanout", input=In, attempt_timeout=30, backoff=Backoff(0.1, 2.0, 0.5))
 async def fanout_task(ctx: Context[Any], inp: In) -> int:
     """Enqueues a child, then fails its first attempt: the child must exist anyway."""
-    await ctx.enqueue(sleep_task, In(n=inp.n + 1, sleep_s=2.0), key=f"child-of-{ctx.task_id}")
+    await ctx.client.enqueue(
+        sleep_task, In(n=inp.n + 1, sleep_s=2.0), key=f"child-of-{ctx.task_id}"
+    )
     if ctx.attempt == 1:
         msg = "parent fails after enqueueing"
         raise RuntimeError(msg)

@@ -13,7 +13,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import BaseModel
 
-from fronta import Settings, State, Worker, store, task
+from fronta import Client, Settings, State, Worker, task
 from fronta.model import NewTask
 from fronta.server import create_app
 from fronta.server.service import Service
@@ -38,13 +38,13 @@ INITIALIZE = {
 
 
 @pytest.mark.parametrize("key", [None, "dedupe"])
-async def test_service_enqueue_commits_and_hints(dsn, conn, key):
-    await store.publish_task_type(conn, sleep_task.spec)
-    service = Service(Settings(dsn=dsn))
+async def test_service_enqueue_commits_and_hints(client, conn, key):
+    await client.store.publish_types(conn, [sleep_task.spec])
+    service = Service(client)
     await service.start()
     try:
         task_id = await service.enqueue("sleep", {"n": 7}, key=key)
-        row = await store.get_task(conn, task_id)
+        row = await client.get_task(task_id)
         assert row.input["n"] == 7
         assert row.key == key
     finally:
@@ -64,7 +64,7 @@ async def server(dsn) -> AsyncIterator[str]:
             "list_page_max": 5,
         },
     )
-    async for base in serve(create_app(settings), port):
+    async for base in serve(create_app(Client(settings=settings)), port):
         yield base
 
 
@@ -72,13 +72,13 @@ async def server(dsn) -> AsyncIterator[str]:
 async def api(server) -> AsyncIterator[httpx.AsyncClient]:
     async with httpx.AsyncClient(
         base_url=server + "/api/v1", headers={"Authorization": f"Bearer {TOKEN}"}
-    ) as client:
-        yield client
+    ) as http:
+        yield http
 
 
 @pytest_asyncio.fixture
-async def published(conn):
-    await store.publish_task_type(conn, sleep_task.spec)
+async def published(client, conn):
+    await client.store.publish_types(conn, [sleep_task.spec])
 
 
 @pytest.mark.usefixtures("published")
@@ -117,7 +117,7 @@ async def test_list_task_types_returns_the_published_definitions(api):
 
 
 @pytest.mark.usefixtures("published")
-async def test_enqueue_get_and_cancel_through_rest(api, conn):
+async def test_enqueue_get_and_cancel_through_rest(client, api):
     created = await api.post(
         "/tasks",
         json={
@@ -149,7 +149,7 @@ async def test_enqueue_get_and_cancel_through_rest(api, conn):
     assert cancelled.json() == {"id": task_id, "state": "cancelled"}
     again = await api.post(f"/tasks/{task_id}/cancel")
     assert again.status_code == 409
-    assert (await store.get_task(conn, task_id)).state is State.CANCELLED
+    assert (await client.get_task(task_id)).state is State.CANCELLED
 
 
 @pytest.mark.usefixtures("published")
@@ -213,9 +213,11 @@ async def _chunks(total, size=65536):
 
 
 @pytest.mark.usefixtures("published")
-async def test_list_returns_summaries_with_keyset_pagination_and_filters(api, conn):
+async def test_list_returns_summaries_with_keyset_pagination_and_filters(client, api, conn):
     ids = [
-        await store.enqueue(conn, NewTask("sleep", "{}", sleep_task.policy, key=f"k{i}"))
+        await client.store.enqueue(
+            conn, NewTask("sleep", "{}", sleep_task.policy, key=f"k{i}"), notify=False
+        )
         for i in range(7)
     ]
     page = await api.get("/tasks")
@@ -257,8 +259,8 @@ async def test_list_returns_summaries_with_keyset_pagination_and_filters(api, co
 
 
 @pytest.mark.usefixtures("published")
-async def test_rest_reflects_a_running_workers_results(api, settings, run_worker):
-    async with run_worker(Worker([sleep_task], settings=settings)):
+async def test_rest_reflects_a_running_workers_results(client, api, run_worker):
+    async with run_worker(Worker(client, [sleep_task])):
         created = await api.post("/tasks", json={"type": "sleep", "input": {"n": 9}})
         task_id = created.json()["id"]
         await wait_until(lambda: _done(api, task_id))
@@ -274,7 +276,7 @@ async def _done(api, task_id):
 
 
 @pytest.mark.usefixtures("published")
-async def test_mcp_tools_mirror_the_rest_operations(server, conn):
+async def test_mcp_tools_mirror_the_rest_operations(client, server):
     async with (
         httpx.AsyncClient(headers={"Authorization": f"Bearer {TOKEN}"}) as http,
         streamable_http_client(server + "/mcp", http_client=http) as streams,
@@ -336,7 +338,7 @@ async def test_mcp_tools_mirror_the_rest_operations(server, conn):
             result = await session.call_tool(name, args)
             assert result.is_error, name
             assert text in result.content[0].text
-    assert (await store.get_task(conn, task_id)).state is State.CANCELLED
+    assert (await client.get_task(task_id)).state is State.CANCELLED
 
 
 @pytest.mark.usefixtures("published")
@@ -366,8 +368,8 @@ async def test_dashboard_serves_the_shell_and_alpine(server):
         assert len(alpine.content) > 10000
 
 
-async def test_enqueue_enforces_json_schema_formats(api, conn):
-    await store.publish_task_type(conn, timed_task.spec)
+async def test_enqueue_enforces_json_schema_formats(client, api, conn):
+    await client.store.publish_types(conn, [timed_task.spec])
     bad = await api.post("/tasks", json={"type": "timed", "input": {"at": "not-a-date"}})
     assert bad.status_code == 422
     assert "date-time" in bad.json()["detail"]
@@ -396,7 +398,7 @@ def test_the_server_never_runs_without_a_token(dsn):
     from fronta.server.api import bearer_ok  # noqa: PLC0415
 
     with pytest.raises(ConfigurationError, match="FRONTA_SERVER_TOKEN"):
-        create_app(Settings(dsn=dsn, **FAST))
+        create_app(Client(settings=Settings(dsn=dsn, **FAST)))
     assert not bearer_ok(None, None)
     assert not bearer_ok("Bearer anything", None)
 
@@ -437,12 +439,12 @@ class RecursiveInput(BaseModel):
     child: RecursiveInput | None = None
 
 
-async def test_recursive_schema_input_is_rejected_without_crashing(api, conn):
+async def test_recursive_schema_input_is_rejected_without_crashing(client, api, conn):
     @task("recursive", input=RecursiveInput)
     async def recursive(ctx, inp):
         del ctx, inp
 
-    await store.publish_task_type(conn, recursive.spec)
+    await client.store.publish_types(conn, [recursive.spec])
     nested = {}
     for _ in range(180):
         nested = {"child": nested}
@@ -452,10 +454,10 @@ async def test_recursive_schema_input_is_rejected_without_crashing(api, conn):
     assert (await (await conn.execute("SELECT count(*) FROM fronta.tasks")).fetchone())[0] == 0
 
 
-async def test_body_limit_allows_configured_metadata_and_payload(dsn, conn):
-    await store.publish_task_type(conn, sleep_task.spec)
+async def test_body_limit_allows_configured_metadata_and_payload(client, dsn, conn):
+    await client.store.publish_types(conn, [sleep_task.spec])
     settings = Settings(dsn=dsn, server_token=TOKEN, payload_cap=1024, progress_cap=128 * 1024)
-    app = create_app(settings)
+    app = create_app(Client(settings=settings))
     async with (
         app.router.lifespan_context(app),
         httpx.AsyncClient(
@@ -469,7 +471,7 @@ async def test_body_limit_allows_configured_metadata_and_payload(dsn, conn):
             "/api/v1/tasks", json={"type": "sleep", "input": {}, "metadata": metadata}
         )
         assert response.status_code == 201, response.text
-        row = await store.get_task(conn, response.json()["id"])
+        row = await client.get_task(response.json()["id"])
         assert row.metadata == metadata
 
 
@@ -490,7 +492,7 @@ async def proxied(dsn) -> AsyncIterator[str]:
             "server_allowed_origins": f"https://{PROXY_HOST}",
         },
     )
-    async for base in serve(create_app(settings), port):
+    async for base in serve(create_app(Client(settings=settings)), port):
         yield base
 
 

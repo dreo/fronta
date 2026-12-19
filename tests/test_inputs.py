@@ -25,7 +25,7 @@ from pydantic import (
     field_serializer,
 )
 
-from fronta import InvalidInput, Settings, State, Worker, store, task
+from fronta import Client, InvalidInput, Settings, State, Worker, task
 from fronta.definitions import dump_input
 from fronta.model import NewTask
 from fronta.server import create_app
@@ -109,19 +109,16 @@ async def twisted_in(ctx: Any, inp: Twisted) -> int:
 ALL = [strict_in, aliased_in, choices_in, wrapped_in, twisted_in]
 
 
-async def _settled(conn, task_id, timeout=20):
+async def _settled(client, task_id, timeout=20):
     async def done():
-        row = await store.get_task(conn, task_id)
+        row = await client.get_task(task_id)
         return row is not None and row.state in (State.SUCCEEDED, State.FAILED)
 
     await wait_until(done, timeout=timeout)
-    return await store.get_task(conn, task_id)
+    return await client.get_task(task_id)
 
 
-@pytest.mark.usefixtures("sdk")
-async def test_strict_aliased_and_wrapped_inputs_reach_the_handler_intact(
-    conn, settings, run_worker
-):
+async def test_strict_aliased_and_wrapped_inputs_reach_the_handler_intact(client, run_worker):
     RECEIVED.clear()
     when = datetime(2030, 1, 2, 3, 4, 5, tzinfo=UTC)
     ident = UUID("12345678-1234-5678-1234-567812345678")
@@ -131,14 +128,14 @@ async def test_strict_aliased_and_wrapped_inputs_reach_the_handler_intact(
         Choices(fullName="Ada"),
         Wrapped(raw='{"a": 1}', inner=Aliased(userId=9, note="x"), tags=["t"]),
     ]
-    async with run_worker(Worker(ALL, settings=settings)):
+    async with run_worker(Worker(client, ALL)):
         ids = [
-            await strict_in.enqueue(originals[0]),
-            await aliased_in.enqueue(originals[1]),
-            await choices_in.enqueue(originals[2]),
-            await wrapped_in.enqueue(originals[3]),
+            await client.enqueue(strict_in, originals[0]),
+            await client.enqueue(aliased_in, originals[1]),
+            await client.enqueue(choices_in, originals[2]),
+            await client.enqueue(wrapped_in, originals[3]),
         ]
-        rows = [await _settled(conn, task_id) for task_id in ids]
+        rows = [await _settled(client, task_id) for task_id in ids]
     assert [row.state for row in rows] == [State.SUCCEEDED] * 4, [row.error for row in rows]
     by_model = {type(model).__name__: model for model in RECEIVED}  # handlers ran concurrently
     assert by_model == {type(model).__name__: model for model in originals}
@@ -148,46 +145,46 @@ async def test_strict_aliased_and_wrapped_inputs_reach_the_handler_intact(
     assert rows[3].result == {"raw": {"a": 1}, "user_id": 9, "tags": ["t"]}
 
 
-@pytest.mark.usefixtures("sdk")
-async def test_a_legacy_row_stored_by_field_name_still_validates(conn, settings, run_worker):
+async def test_a_legacy_row_stored_by_field_name_still_validates(client, conn, run_worker):
     RECEIVED.clear()
-    async with run_worker(Worker([aliased_in], settings=settings)):
-        legacy = await store.enqueue(
-            conn, NewTask("aliased_in", '{"user_id": 5}', aliased_in.policy)
+    async with run_worker(Worker(client, [aliased_in])):
+        legacy = await client.store.enqueue(
+            conn, NewTask("aliased_in", '{"user_id": 5}', aliased_in.policy), notify=False
         )
-        row = await _settled(conn, legacy)
+        row = await _settled(client, legacy)
     assert row.state is State.SUCCEEDED, row.error
     assert [Aliased(userId=5)] == RECEIVED
 
 
-@pytest.mark.usefixtures("sdk")
-async def test_dict_inputs_accept_aliases_and_field_names(conn, settings, run_worker):
+async def test_dict_inputs_accept_aliases_and_field_names(client, run_worker):
     RECEIVED.clear()
-    async with run_worker(Worker([aliased_in], settings=settings)):
-        by_alias = await aliased_in.enqueue({"userId": 1})
-        rows = [await _settled(conn, by_alias)]
+    async with run_worker(Worker(client, [aliased_in])):
+        by_alias = await client.enqueue(aliased_in, {"userId": 1})
+        rows = [await _settled(client, by_alias)]
         with pytest.raises(ValidationError):  # pydantic's own rule: dict input by alias only
-            await aliased_in.enqueue({"user_id": 2})
+            await client.enqueue(aliased_in, {"user_id": 2})
     assert rows[0].state is State.SUCCEEDED
 
 
-@pytest.mark.usefixtures("sdk")
-async def test_inputs_that_cannot_round_trip_are_rejected_at_enqueue(conn):
-    await store.publish_task_type(conn, twisted_in.spec)
+async def test_inputs_that_cannot_round_trip_are_rejected_at_enqueue(client, conn):
+    await client.store.publish_types(conn, [twisted_in.spec])
     with pytest.raises(InvalidInput, match="round trip"):
-        await twisted_in.enqueue(Twisted(value=1))
+        await client.enqueue(twisted_in, Twisted(value=1))
     cur = await conn.execute("SELECT count(*) FROM fronta.tasks")
     assert (await cur.fetchone())[0] == 0
 
 
-@pytest.mark.usefixtures("sdk")
-async def test_invalid_values_are_still_rejected(conn, settings, run_worker):
+async def test_invalid_values_are_still_rejected(client, conn, run_worker):
     with pytest.raises(ValidationError):
-        await strict_in.enqueue({"when": "2030-01-02T03:04:05Z", "ident": "nope", "count": "1"})
-    async with run_worker(Worker([strict_in], settings=settings)):
+        await client.enqueue(
+            strict_in, {"when": "2030-01-02T03:04:05Z", "ident": "nope", "count": "1"}
+        )
+    async with run_worker(Worker(client, [strict_in])):
         # A row that bypassed enqueue validation fails at claim, without retry, as before.
-        bad = await store.enqueue(conn, NewTask("strict_in", '{"when": 1}', strict_in.policy))
-        row = await _settled(conn, bad)
+        bad = await client.store.enqueue(
+            conn, NewTask("strict_in", '{"when": 1}', strict_in.policy), notify=False
+        )
+        row = await _settled(client, bad)
     assert row.state is State.FAILED
     assert row.error["type"] == "InputValidationError"
     assert row.attempt == 1
@@ -214,19 +211,16 @@ def test_the_process_stdin_representation_is_the_stored_one():
 async def api(dsn) -> AsyncIterator[httpx.AsyncClient]:
     port = free_port()
     settings = Settings(dsn=dsn, **{**FAST, "server_token": TOKEN, "server_port": port})
-    async for base in serve(create_app(settings), port):
+    async for base in serve(create_app(Client(settings=settings)), port):
         async with httpx.AsyncClient(
             base_url=base + "/api/v1", headers={"Authorization": f"Bearer {TOKEN}"}
-        ) as client:
-            yield client
+        ) as http:
+            yield http
 
 
-@pytest.mark.usefixtures("sdk")
-async def test_rest_inputs_in_the_published_shape_reach_the_handler(
-    conn, settings, run_worker, api
-):
+async def test_rest_inputs_in_the_published_shape_reach_the_handler(client, run_worker, api):
     RECEIVED.clear()
-    async with run_worker(Worker([strict_in, aliased_in], settings=settings)):
+    async with run_worker(Worker(client, [strict_in, aliased_in])):
         strict = await api.post(
             "/tasks",
             json={
@@ -242,8 +236,8 @@ async def test_rest_inputs_in_the_published_shape_reach_the_handler(
         aliased = await api.post("/tasks", json={"type": "aliased_in", "input": {"userId": 7}})
         assert aliased.status_code == 201, aliased.text
         rows = [
-            await _settled(conn, strict.json()["id"]),
-            await _settled(conn, aliased.json()["id"]),
+            await _settled(client, strict.json()["id"]),
+            await _settled(client, aliased.json()["id"]),
         ]
         wrong = await api.post("/tasks", json={"type": "aliased_in", "input": {"user_id": 7}})
         assert wrong.status_code == 422  # the published schema is by alias

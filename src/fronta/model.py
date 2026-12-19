@@ -1,4 +1,4 @@
-"""Value objects shared by every layer. No I/O, no dependencies."""
+"""Value objects shared by every layer, with the checks of their values. No I/O."""
 
 from __future__ import annotations
 
@@ -8,7 +8,9 @@ import math
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
+
+from fronta.errors import InvalidInput
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -29,6 +31,44 @@ MAX_NAME_BYTES = 255
 
 MAX_KEY_BYTES = 1024
 """Dedupe and concurrency keys are indexed; B-tree entries must stay small."""
+
+MIN_PRIORITY = -(2**31)
+MAX_PRIORITY = 2**31 - 1
+"""`priority` is a 32-bit integer."""
+
+
+def _check_text(value: str, what: str, max_bytes: int) -> None:
+    """Text the database will store: 1..max UTF-8 bytes, no NUL, no lone surrogates."""
+    if "\x00" in value:
+        msg = f"{what} must not contain NUL characters"
+        raise InvalidInput(msg)
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        msg = f"{what} must be valid Unicode text (lone surrogates cannot be stored)"
+        raise InvalidInput(msg) from exc
+    if not 1 <= size <= max_bytes:
+        msg = f"{what} must be 1..{max_bytes} UTF-8 bytes"
+        raise InvalidInput(msg)
+
+
+def check_name(name: str) -> None:
+    _check_text(name, "task type name", MAX_NAME_BYTES)
+
+
+def check_key(value: str | None, what: str) -> None:
+    if value is not None:
+        _check_text(value, what, MAX_KEY_BYTES)
+
+
+def check_priority(value: int) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not (MIN_PRIORITY <= value <= MAX_PRIORITY)
+    ):
+        msg = f"priority must be an integer in [{MIN_PRIORITY}, {MAX_PRIORITY}], got {value!r}"
+        raise InvalidInput(msg)
 
 
 class State(StrEnum):
@@ -55,6 +95,24 @@ class Completion:
     token: UUID
     kind: CompletionKind
     data: str | None = None
+
+
+class Applied(NamedTuple):
+    """A committed transition: the task and its new state."""
+
+    id: int
+    type: str
+    state: State
+
+
+class Hint(NamedTuple):
+    """News after a commit. It can get lost, so it only makes somebody look at the rows earlier.
+
+    The value is a task type, the id of a task with a cancel request, or a new state for feeds.
+    """
+
+    kind: Literal["task", "cancel", "feed"]
+    value: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,7 +292,7 @@ class TaskTypeSpec:
 
 @dataclass(frozen=True, slots=True)
 class NewTask:
-    """An enqueue request whose input is already encoded and cap-checked."""
+    """A checked enqueue request. Input and metadata are already encoded and cap-checked."""
 
     type: str
     input_json: str
@@ -244,6 +302,15 @@ class NewTask:
     key: str | None = None
     concurrency_key: str | None = None
     metadata_json: str | None = None
+
+    def __post_init__(self) -> None:
+        check_name(self.type)
+        check_key(self.key, "key")
+        check_key(self.concurrency_key, "concurrency_key")
+        check_priority(self.priority)
+        if self.run_at is not None and self.run_at.tzinfo is None:
+            msg = "run_at must be timezone-aware"
+            raise InvalidInput(msg)
 
 
 @dataclass(frozen=True, slots=True)

@@ -16,7 +16,7 @@ import pytest
 import pytest_asyncio
 import uvicorn
 
-from fronta import Settings, Worker
+from fronta import Client, Settings, Worker
 from fronta.server import create_app
 from tests.conftest import FAST, free_port, wait_until
 from tests.workers import progress_task, sleep_task
@@ -51,9 +51,10 @@ class Dash:
 
 
 @pytest_asyncio.fixture
-async def dash(dsn, settings, run_worker) -> AsyncIterator[Dash]:
+async def dash(client, dsn, run_worker) -> AsyncIterator[Dash]:
     port = free_port()
-    app = create_app(Settings(dsn=dsn, **{**FAST, "server_token": TOKEN, "server_port": port}))
+    settings = Settings(dsn=dsn, **{**FAST, "server_token": TOKEN, "server_port": port})
+    app = create_app(Client(settings=settings))
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
     serving = asyncio.create_task(server.serve())
     base = f"http://127.0.0.1:{port}"
@@ -61,7 +62,7 @@ async def dash(dsn, settings, run_worker) -> AsyncIterator[Dash]:
     try:
         async with httpx.AsyncClient(base_url=base, headers=headers) as api:
             await wait_until(lambda: _up(api), timeout=10)
-            async with run_worker(Worker([sleep_task, progress_task], settings=settings)):
+            async with run_worker(Worker(client, [sleep_task, progress_task])):
                 await wait_until(lambda: _types(api, 2), timeout=10)
                 async with playwright.async_playwright() as p:
                     try:
