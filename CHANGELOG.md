@@ -11,6 +11,16 @@ follow each release's database initialization instructions.
 Run `fronta db init` after stopping all older workers, consumers and servers: the schema version
 is now 2 and older workers cannot claim from it.
 
+### Added
+
+- `fronta.Client(dsn)`: everything goes through one object for one database, and nothing is global.
+  Two clients for two databases can live in one process. `async with client:` (or `open()` and
+  `close()`), `init`, `enqueue`, `transaction`, `bind`, `get_task`, `list_tasks`, `cancel`, `requeue`,
+  `pause(task=)`, `resume(task=)`, `stats`, `subscribe` and `unsubscribe`.
+- `client.transaction()` commits tasks and your own SQL together without a connection of your own.
+- `batch.enqueue()` adds tasks to the transaction of a feed batch.
+- `list_tasks` and `cancel` in Python; before, only the server had them.
+
 ### Fixed
 
 - A worker that lost a lease and claimed the same task again no longer loses track of the new
@@ -29,8 +39,24 @@ is now 2 and older workers cannot claim from it.
 
 - `fronta db init` refuses a database that belongs to a newer release, and drops the claim
   functions of earlier releases.
+- `Worker(client, tasks, *, lifespan=None)` and `fronta.server.create_app(client)` take a client in
+  place of `settings`. In a handler, `ctx.client` replaces `ctx.enqueue`.
+- `application_name` is `fronta-client` in place of `fronta-worker`, `fronta-server` and `fronta-sdk`.
+  Connections of `client.transaction()` are `fronta-transaction`.
 
 ### Removed
+
+- The global functions and the calls that took a connection:
+
+  | Before | Now |
+  |---|---|
+  | `configure(settings)`, `open_pool()`, `close_pool()` | `Client(dsn, settings=...)`, `async with client:` |
+  | `await task.enqueue(input)` | `await client.enqueue(task, input)` |
+  | `await task.enqueue(input, conn=conn)` | `await client.bind(conn).enqueue(task, input)` |
+  | `await task.enqueue(input, conn=batch.conn)` | `await batch.enqueue(task, input)` |
+  | `await ctx.enqueue(task, input)` | `await ctx.client.enqueue(task, input)` |
+  | `get_task`, `requeue`, `stats`, `subscribe`, `unsubscribe` | the method of the client |
+  | `pause(name)`, `resume(name)` | `client.pause(task=name)`, `client.resume(task=name)` |
 
 - `fronta db init --prune` and versioned claim functions (`claim_v1` is now `claim`): they served
   mixed-version operation, which is not supported.

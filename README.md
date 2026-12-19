@@ -96,6 +96,8 @@ worker:
 import fronta
 from pydantic import BaseModel
 
+client = fronta.Client()  # reads FRONTA_DSN when it is first used
+
 
 class Text(BaseModel):
     text: str
@@ -107,7 +109,7 @@ async def word_count(ctx: fronta.Context, job: Text) -> dict[str, int]:
     return {"words": len(job.text.split())}
 
 
-worker = fronta.Worker([word_count])
+worker = fronta.Worker(client, [word_count])
 ```
 
 Run `uv run fronta worker tasks:worker` in one terminal. In another, with the same `FRONTA_DSN`,
@@ -117,27 +119,38 @@ run `uv run python enqueue.py`:
 # enqueue.py
 import asyncio
 
-import fronta
-from tasks import Text, word_count
+from tasks import Text, client, word_count
 
 
 async def main() -> None:
-    await fronta.open_pool()
-    try:
-        task_id = await word_count.enqueue(Text(text="hello world"), key="example", priority=5)
+    async with client:
+        task_id = await client.enqueue(
+            word_count, Text(text="hello world"), key="example", priority=5
+        )
         print(task_id)
-    finally:
-        await fronta.close_pool()
 
 
 asyncio.run(main())
 ```
 
-Read state, progress and result with `await fronta.get_task(task_id)`. In a service, open the
-pool at startup and close it at shutdown. Inputs are Pydantic models; results are JSON.
+Read state, progress and result with `await client.get_task(task_id)`. In a service, open the
+client at startup and close it at shutdown. A client belongs to one database and nothing in it is
+global: use one client for each database. Inputs are Pydantic models; results are JSON.
 
-Pass `conn=conn` inside your own psycopg transaction to commit application writes and the
-enqueue together. Use `run_at=` with a timezone-aware datetime for scheduling. A `key`
+Commit application writes and tasks together, or neither:
+
+```python
+async with client.transaction() as tx:  # Fronta commits at the end of the block
+    await tx.conn.execute("INSERT INTO documents (body) VALUES (%s)", ("hello world",))
+    await tx.enqueue(word_count, Text(text="hello world"))
+
+await client.bind(conn).enqueue(word_count, Text(text="hello"))  # you commit your own `conn`
+```
+
+`bind` takes a psycopg `AsyncConnection`; [with SQLAlchemy](REFERENCE.md#transactions), pass its
+driver connection.
+
+Use `run_at=` with a timezone-aware datetime for scheduling. A `key`
 deduplicates only while a task with that key is queued or running; it is not permanent
 idempotency. Handlers must honor `asyncio.CancelledError` and be safe to run twice.
 
@@ -157,10 +170,10 @@ uppercase = fronta.process_task(
     max_concurrency=4,
 )
 
-worker = fronta.Worker([word_count, uppercase])
+worker = fronta.Worker(client, [word_count, uppercase])
 ```
 
-Enqueue with `await uppercase.enqueue(Text(text="hello world"))`. The result contains
+Enqueue with `await client.enqueue(uppercase, Text(text="hello world"))`. The result contains
 `exit_code`, `stdout`, `stderr` and `truncated`; here stdout is `"HELLO WORLD\n"`. Exit zero
 succeeds; other exits follow the retry policy.
 
@@ -171,8 +184,8 @@ them. [Sandbox contract and limits](REFERENCE.md#sandboxed-processes).
 
 ## Event feed and workflows
 
-Tasks can enqueue children with `ctx.enqueue(...)`; those enqueues commit independently of the
-parent's outcome. For branching, joining or reacting to completions, run a consumer. Workflow
+Tasks can enqueue children with `ctx.client.enqueue(...)`; those enqueues commit independently of
+the parent's outcome. For branching, joining or reacting to completions, run a consumer. Workflow
 rules and checkpoints stay in your code and your tables; Fronta does not replay workflow code
 or provide durable steps.
 
@@ -183,18 +196,20 @@ Linux worker:
 # workflow.py
 import asyncio
 
-import fronta
-from tasks import Text, word_count
+from tasks import Text, client, word_count
 
 
 async def main() -> None:
-    async with fronta.subscribe(
-        "count-uppercase", types=["uppercase"], states=[fronta.State.SUCCEEDED], backfill=True
-    ) as feed:
+    async with (
+        client,
+        client.subscribe(
+            "count-uppercase", types=["uppercase"], states=["succeeded"], backfill=True
+        ) as feed,
+    ):
         async for batch in feed:
             for event in batch.events:
-                source = await fronta.get_task(event.id, conn=batch.conn)
-                await word_count.enqueue(Text(text=source.result["stdout"]), conn=batch.conn)
+                source = await client.get_task(event.id)
+                await batch.enqueue(word_count, Text(text=source.result["stdout"]))
             await batch.ack()  # child enqueues and acknowledgement commit together
 
 

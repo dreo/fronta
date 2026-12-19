@@ -6,10 +6,11 @@ security model. Pre-1.0, minor versions may change any of it; see the [changelog
 
 ## Scope and non-goals
 
-- Python SDK (enqueue, task lookup, durable event subscriptions, pause/resume, requeue, stats),
+- Python client (enqueue, transactions, task lookup, cancel, durable event subscriptions,
+  pause/resume, requeue, stats),
   asyncio and sandboxed-process executors, PostgreSQL queue, `fronta worker`, `fronta server`
   (REST + MCP + dashboard) and `fronta db`.
-- Hosts: Linux and macOS for the SDK, the server and asyncio-only workers; Linux for workers
+- Hosts: Linux and macOS for the client, the server and asyncio-only workers; Linux for workers
   containing process tasks.
 - Backward compatibility with older Fronta releases or schemas is not supported. Stop old
   clients, run `fronta db init`, then start the new release.
@@ -36,9 +37,9 @@ security model. Pre-1.0, minor versions may change any of it; see the [changelog
 - LISTEN/NOTIFY is only a wake-up hint; workers also poll, backing off from 50 ms to
   `poll_interval_s` after empty claims with ±20% jitter. Channels: `fronta_wake` (new or
   requeued work, payload = task type), `fronta_cancel` (payload = task id), `fronta_feed`
-  (poll the durable outbox). Hints coalesce per database and event loop and are sent after the
-  durable commit on a lazy connection whose notify-only transactions use
-  `synchronous_commit = off`; a crash can lose hints but never task or feed rows.
+  (poll the durable outbox). Hints coalesce per client and are sent after the durable commit on a
+  lazy connection whose notify-only transactions use `synchronous_commit = off`; a crash can lose
+  hints but never task or feed rows. Workers that share the client wake directly.
 - Fronta-owned connections are autocommit and pin `read committed`, independent of the DSN or
   database defaults. A single statement is one round trip; multi-statement operations open an
   explicit transaction. Caller-owned connections keep their settings.
@@ -48,6 +49,28 @@ security model. Pre-1.0, minor versions may change any of it; see the [changelog
   state or exhausts its retry budget. Duplicate and overlapping executions are possible (a
   stalled worker past its lease may still be running). Handlers must be idempotent.
 
+## Client
+
+`fronta.Client(dsn=None, *, settings=None)` is one database. Everything goes through it: nothing is
+global, so two clients for two databases can live in one process, and closing one does not affect
+the other. Without `settings`, the `FRONTA_*` variables are read when the client is first used, so
+a module can create its client at import time; `dsn` replaces the DSN of the settings.
+
+- `async with client:` or `open()` / `close()`. `open()` connects, and fails within
+  `connect_timeout_s` when the database cannot be reached. Every `open()` needs its `close()`: the client stays connected until
+  the last of its users has closed it, so an application and its `Worker` can share one client. A
+  client that is not open raises `RuntimeError`; it can be opened again.
+- `close()` sends the waiting wake-up hints (at most five seconds) and lets operations and
+  transactions that are still in flight finish on their connection. `close(immediate=True)` does
+  not send the hints. Calls that still wait for a connection of the pool fail.
+- When the database closes connections, for example in a restart, each call that gets a dead
+  connection raises a `psycopg.OperationalError` and the pool replaces the connection. Repeat the
+  call; with a `key`, an enqueue whose commit was not confirmed gives no second active task.
+  Workers repeat their own operations.
+- A client belongs to the event loop in which it is open.
+- `await client.init()` creates the schema, like `fronta db init`.
+- `client.bind(conn)` needs neither a DSN nor an open client.
+
 ## Tasks
 
 ### Definitions
@@ -56,13 +79,9 @@ security model. Pre-1.0, minor versions may change any of it; see the [changelog
   max_concurrency, max_concurrency_per_key)` decorates `async def handler(ctx, input) -> output`.
 - `fronta.process_task(name, argv, input=Model, sandbox=Sandbox(...), <same policy>)` runs an
   executable ([sandbox](#sandboxed-processes)).
-- There is no global registry: `fronta.Worker(tasks=[...], lifespan=asynccontextmanager)` lists
+- There is no global registry: `fronta.Worker(client, [...], lifespan=asynccontextmanager)` lists
   the accepted task types explicitly. The lifespan yields application resources (pools,
-  clients), exposed to handlers as `ctx.state`.
-- `fronta.configure(settings)` is optional; defaults come from the environment. `open_pool()` /
-  `close_pool()` manage the pool used by `enqueue()` without `conn`, one pool per event loop,
-  opened lazily on first use. `FRONTA_DSN` is required only where Fronta opens its own
-  connections; `enqueue(..., conn=conn)` needs none.
+  clients), exposed to handlers as `ctx.state`. The worker opens the client and closes it again.
 - On start, a worker checks the installed schema version, then publishes each definition to
   `task_types` (name, executor, JSON schemas, policy, fingerprint, paused) in one transaction.
   Publication preserves the pause flag. The same name with a different fingerprint: last writer
@@ -99,19 +118,12 @@ over-cap `progress()` raises in the task, and error metadata is truncated.
 
 ### Enqueue
 
-`await task.enqueue(input, *, conn=None, priority=0, run_at=None, key=None,
-concurrency_key=None, metadata=None) -> int` returns the task id (a monotonic bigint).
+`await client.enqueue(task, input, *, priority=0, run_at=None, key=None, concurrency_key=None,
+metadata=None) -> int` commits the task and returns its id (a monotonic bigint). `input` is the
+input model or a mapping that the model accepts.
 `priority` is a 32-bit integer; names are 1..255 and keys 1..1024 UTF-8 bytes without NUL or
 lone surrogates; `run_at` must be timezone-aware. An invalid argument raises `InvalidInput`
 (also a `ValueError`) before anything is written; the server answers 422 and MCP a tool error.
-
-With a non-autocommit `conn`, the insert joins the caller's transaction: Fronta never commits,
-rolls back or closes it. An explicit `conn.transaction()` on an autocommit connection is also
-caller-owned. Otherwise the insert commits as one statement and post-commit hints follow.
-Caller-owned enqueue writes transactional wake and feed NOTIFYs, which preserves rollback
-semantics but serializes commits on PostgreSQL's notification lock; several enqueues in one
-transaction amortize it. Use read committed on caller-owned connections when later statements
-must observe filter updates or unsubscribe; repeatable-read snapshots can retain old filters.
 
 `key` deduplicates: while a queued or running task of the same type has the key, `enqueue`
 returns its id and never mutates it (a partial unique index enforces this; if the conflicting
@@ -121,15 +133,45 @@ finished, the same key enqueues a new one. It is not permanent idempotency.
 `metadata` is optional JSON stored on the row and exposed as `ctx.metadata`; it shares the
 progress cap and is not inherited by children.
 
-`ctx.enqueue()` is immediate and independent of the task's outcome, so a retried task enqueues
-again; make children idempotent or give them a business-level key. Enqueueing a type the same
-worker accepts wakes it directly.
+`ctx.client.enqueue()` is immediate and independent of the task's outcome, so a retried task
+enqueues again; make children idempotent or give them a business-level key. Enqueueing a type the
+same worker accepts wakes it directly.
+
+### Transactions
+
+| Call | Who commits | Connection | Wake-up of workers |
+|---|---|---|---|
+| `client.enqueue(...)` | Fronta, at once | of the client | after the commit |
+| `async with client.transaction() as tx` | Fronta, at the end of the block; an exception rolls back | of the client, apart from the ones that claims and completions use | after the commit |
+| `client.bind(conn)` | the application | of the application | NOTIFY in the transaction, so it arrives with the commit and not after a rollback |
+| `batch` of a [feed](#event-feed) | `batch.ack()` | of the feed | after the commit |
+
+Each gives an object with `enqueue(task, input, ...)`, the same options as `client.enqueue`, and
+with `conn`, the psycopg connection for your own SQL. Use it only until its block ends. In a
+`transaction()` or a batch, do not commit or roll back `conn` yourself.
+
+`bind(conn)` takes a psycopg `AsyncConnection` to the database of the client, with any row factory.
+Fronta never commits, rolls back or closes it. On a connection in autocommit mode outside an
+explicit `conn.transaction()` each enqueue commits by itself. The transactional NOTIFYs serialize
+commits on PostgreSQL's notification lock; several enqueues in one transaction amortize it. Use read
+committed when later statements must observe filter updates or unsubscribe; repeatable-read
+snapshots can retain old filters.
+
+With SQLAlchemy and its psycopg driver (`postgresql+psycopg://`), pass the driver connection of the
+session. The session commits, the task included:
+
+```python
+async with AsyncSession(engine) as session, session.begin():
+    session.add(Document(body="hello world"))
+    raw = await (await session.connection()).get_raw_connection()
+    await client.bind(raw.driver_connection).enqueue(word_count, Text(text="hello world"))
+```
 
 ### Handler context
 
 `ctx` carries `task_id`, `attempt`, `state` (lifespan resources), `metadata`, `log` (a logger
-adapter prefixed with the correlation fields), `cancelled` (an `asyncio.Event`), `progress(value)`
-and `enqueue()`. Handlers must honor `asyncio.CancelledError` and be safe to run twice.
+adapter prefixed with the correlation fields), `cancelled` (an `asyncio.Event`), `client` (the client
+of the worker) and `progress(value)`. Handlers must honor `asyncio.CancelledError` and be safe to run twice.
 
 One worker loop runs every `heartbeat_s / 2` and renews due attempts in chunks of 1,000
 through a reserved connection. Each renewal statement's end-to-end budget is
@@ -243,32 +285,35 @@ published by a worker and are enforced exactly at claim.
 
 ### Operator actions
 
-- `await fronta.pause(type)` stops future claims after the operation commits; running attempts
-  continue, and worker publication preserves the flag. `resume(type)` clears it and wakes
-  workers.
-- `await fronta.requeue(id)` moves a failed or cancelled task back to queued, runs it now, resets
+- `await client.get_task(id)` returns the latest durable row (not an event snapshot) and raises
+  `TaskNotFound` when it is absent or purged. `await client.list_tasks(type=, state=, key=,
+  before=, limit=50)` returns summaries, newest first; `before` is the last id of the previous page.
+- `await client.cancel(id)` cancels a queued task at once or asks a running one to stop, and returns
+  the state; a finished task raises `NotCancellable`.
+- `await client.pause(task=type)` stops future claims after the operation commits; running attempts
+  continue, and worker publication preserves the flag. `resume(task=type)` clears it and wakes
+  workers. A type that no worker has published raises `UnknownTaskType`.
+- `await client.requeue(id)` moves a failed or cancelled task back to queued, runs it now, resets
   failures and cancellation, and keeps the last error and attempt count. Missing rows raise
   `TaskNotFound`; other states or an active dedupe-key conflict raise `NotRequeueable`.
-- `await fronta.stats()` returns `types` (`type`, `queued_due`, `queued_scheduled`, `running`,
+- `await client.stats()` returns `types` (`type`, `queued_due`, `queued_scheduled`, `running`,
   `oldest_due_age_s`) and `subscriptions` (`name`, `backlog`, `oldest_event_age_s`,
   `backfill_pending`). Empty ages are null. These scan active tasks and unacknowledged events;
   cost grows with both backlogs.
-- `await fronta.get_task(id, conn=None)` returns the latest durable row (not an event
-  snapshot) and raises `TaskNotFound` after purge.
 
 ## Event feed
 
-`subscribe(name, *, states=("succeeded", "failed", "cancelled"), types=None, settings=None,
-batch_size=256, backfill=None)` registers or updates a named subscription, completes any pending
+`client.subscribe(name, *, states=("succeeded", "failed", "cancelled"), types=None, backfill=None,
+batch_size=256)` registers or updates a named subscription, completes any pending
 backfill, and yields batches from one dedicated connection. `types=None` matches every type; an
 empty filter matches none. Batch size is 1–1,000. Filters apply to subsequent transition
 statements; existing backlog keeps its original filters. Reusing a name updates filters, so
 competing consumers should specify the same filters. Connection failures surface to the caller;
 re-enter `subscribe` with the same name to resume.
 
-Each batch exposes `events` (`TaskEvent(seq, id, type, state, attempt)`) and `conn`, and holds
-row locks. `await batch.ack()` deletes its rows and commits, including any reaction written on
-that connection. Advancing the iterator or leaving the context without ack rolls back for
+Each batch exposes `events` (`TaskEvent(seq, id, type, state, attempt)`), `enqueue()` and `conn`, and
+holds row locks. `await batch.ack()` deletes its rows and commits, together with the tasks of
+`batch.enqueue()` and any reaction written on `batch.conn`. Advancing the iterator or leaving the context without ack rolls back for
 redelivery; a stale batch cannot be acknowledged. Keep batch handling short and never commit or
 roll back `batch.conn` yourself. Consumer crashes or ambiguous commit responses may cause
 redelivery, while database reactions sharing the acknowledgement transaction stay atomic.
@@ -286,7 +331,7 @@ unlocked rows. Delivery is at least once until acknowledgement or retention expi
 live-only subscriptions, `(subscription, seq)` identifies a delivery; manual requeue means
 `(id, attempt, state)` is not always unique.
 
-Closing a consumer preserves its registration and backlog. `unsubscribe(name)` deletes both
+Closing a consumer preserves its registration and backlog. `client.unsubscribe(name)` deletes both
 transactionally after waiting for matching publishers, deliveries and backfill chunks (they
 share-lock the registration row); unrelated subscriptions are not blocked. A busy subscription
 or large backlog may exceed `statement_timeout_s`; retry after its consumers finish their
@@ -477,7 +522,7 @@ at startup. Durations are seconds and must be finite; caps are bytes.
 |---|---|---|
 | `FRONTA_DSN` | — | PostgreSQL connection string; required wherever Fronta opens its own connections |
 | `FRONTA_CONCURRENCY` | 10 | attempts a worker runs at once (both executors) |
-| `FRONTA_POOL_SIZE` | 4 | ordinary connections per worker/SDK pool; renewals have a reserved connection |
+| `FRONTA_POOL_SIZE` | 4 | ordinary connections of a client, and the most that its open `transaction()` blocks use in addition; renewals have a reserved connection |
 | `FRONTA_CONNECT_TIMEOUT_S` / `FRONTA_STATEMENT_TIMEOUT_S` | 10 / 30 | connection/readiness and statement deadlines |
 | `FRONTA_LEASE_S` / `FRONTA_HEARTBEAT_S` | 30 / 10 | lease length and heartbeat interval (at most half the lease) |
 | `FRONTA_GRACE_S` | 30 | time a stopped attempt gets to end before it is killed (shutdown, cancel, timeout) |
@@ -493,10 +538,12 @@ at startup. Durations are seconds and must be finite; caps are bytes.
 | `FRONTA_BWRAP_PATH` | `bwrap` | Linux workers containing process tasks only |
 | `LOG_LEVEL_OURS` / `LOG_LEVEL_LIBS` | INFO / WARNING | log levels for Fronta and for libraries |
 
-Fronta's connections carry an `application_name` (`fronta-worker`, `fronta-renewal`,
-`fronta-listener`, `fronta-server`, `fronta-sdk`, `fronta-feed`, `fronta-hints`, `fronta-init`),
-so `pg_stat_activity` tells them apart. A worker uses up to `pool_size + 3` connections (pool,
-listener, renewal, hints); each feed consumer uses one.
+Fronta's connections carry an `application_name`, so `pg_stat_activity` tells them apart:
+`fronta-client` (claims, completions and the operations of a client, up to `pool_size`),
+`fronta-transaction` (open `client.transaction()` blocks, up to `pool_size`, none before the first
+one), `fronta-hints` (one, after the first wake-up), `fronta-renewal` and `fronta-listener` (one each
+for a worker), `fronta-feed` (one for each open feed) and `fronta-init`. A worker whose handlers open
+no transactions therefore uses up to `pool_size + 3` connections.
 
 ## Database
 
@@ -606,7 +653,7 @@ still admitted, and stored size does not bound decoded Python memory. Completion
 immediately when idle and coalesce while a write is in flight. Completion and renewal rows lock
 in ascending task-id order.
 
-Wake, cancel and feed hints share a lazy connection per database and event loop. Only hint-only
+Wake, cancel and feed hints share a lazy connection per client. Only hint-only
 transactions use asynchronous commit; task transitions and feed acknowledgements stay durable.
 Hints use a five-second statement timeout and retry at 0.1–1 s; a graceful close allows five
 seconds to flush, an immediate close discards them.
