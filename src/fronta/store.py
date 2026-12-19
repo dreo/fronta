@@ -61,7 +61,10 @@ class Store[TxT](Protocol):
         """For lease renewals: never waits for `short()` or `long()` work."""
 
     def long(self) -> AbstractAsyncContextManager[TxT]:
-        """A transaction that stays open over application code; it never takes a `short()` slot."""
+        """A transaction that stays open over application code; it never takes a `short()` slot.
+
+        It commits or it raises, also if the application has caught an error of the database.
+        """
 
     def join(self, conn: Any) -> TxT:  # noqa: ANN401  # the driver connection of the application
         """The handle of a connection of the application, which owns the commit."""

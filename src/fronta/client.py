@@ -8,8 +8,10 @@ import sys
 from datetime import timedelta
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Self
+from weakref import WeakKeyDictionary
 
 from fronta import codec
+from fronta.cleanup import finish_cleanup
 from fronta.config import Settings
 from fronta.errors import InvalidInput, NotCancellable, PayloadTooLarge, TaskNotFound
 from fronta.model import Hint, NewTask, State, TaskFilter, check_name
@@ -146,7 +148,9 @@ class Client:
     def __init__(self, dsn: str | None = None, *, settings: Settings | None = None) -> None:
         self._dsn, self._settings = dsn, settings
         self._users = 0
-        self._lock = asyncio.Lock()
+        self._locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+            WeakKeyDictionary()
+        )
         self._listeners: set[Callable[[Hint], None]] = set()  # the workers of this process
 
     @cached_property
@@ -162,8 +166,13 @@ class Client:
 
     # ------------------------------------------------------------------ lifecycle
 
+    @property
+    def _lock(self) -> asyncio.Lock:
+        """One for each event loop: a lock works only on the loop that first waited for it."""
+        return self._locks.setdefault(asyncio.get_running_loop(), asyncio.Lock())
+
     async def open(self) -> Self:
-        """Connect; fails within `connect_timeout_s` when the database cannot be reached."""
+        """Connect, or raise when the database cannot be reached within `connect_timeout_s`."""
         async with self._lock:
             if self._users == 0:
                 await self.store.open()
@@ -171,7 +180,13 @@ class Client:
         return self
 
     async def close(self, *, immediate: bool = False) -> None:
-        """Send the waiting wake-up hints and disconnect; `immediate` does not send them."""
+        """Send the waiting wake-up hints and disconnect; `immediate` does not send them.
+
+        A cancelled `close()` also disconnects before the cancellation goes on.
+        """
+        await finish_cleanup(self._close(immediate=immediate))
+
+    async def _close(self, *, immediate: bool) -> None:
         async with self._lock:
             if self._users > 0:
                 self._users -= 1

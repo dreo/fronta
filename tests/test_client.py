@@ -35,6 +35,10 @@ async def names(conn) -> set[str]:
     return {row[0] for row in await cur.fetchall()}
 
 
+async def _disconnected(conn):
+    return not await names(conn)
+
+
 async def _succeeded(client, task_id):
     return (await client.get_task(task_id)).state is State.SUCCEEDED
 
@@ -78,11 +82,40 @@ async def test_a_client_stays_open_until_its_last_user_has_closed_it(dsn, conn):
 def test_a_client_of_a_module_serves_one_event_loop_after_the_other(dsn):
     client = Client(dsn)
 
-    async def use():
+    async def enqueue():
         async with client:
             return await client.enqueue(sleep_task, In())
 
-    assert asyncio.run(use()) < asyncio.run(use())
+    async def use():  # several users at once wait for each other
+        return await asyncio.gather(*(enqueue() for _ in range(3)))
+
+    assert max(asyncio.run(use())) < min(asyncio.run(use()))
+
+
+async def test_a_cancelled_open_or_close_still_disconnects(dsn, conn):
+    """Also when it is cancelled again and again; afterwards the client opens as before."""
+    client = Client(settings=Settings(dsn=dsn, **FAST))
+
+    async def cancel(operation):
+        running = asyncio.create_task(operation)
+        for _ in range(5):
+            await asyncio.sleep(0)
+            running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        with pytest.raises(RuntimeError, match="not open"):
+            await client.stats()
+        assert not [t.get_name() for t in asyncio.all_tasks() if "pool" in t.get_name()]
+        await wait_until(lambda: _disconnected(conn))
+
+    await cancel(client.open())
+    for _ in range(2):
+        await client.open()
+        async with client.transaction() as tx:
+            await tx.enqueue(sleep_task, In())
+        await cancel(client.close())
+    async with client:
+        assert len(await client.list_tasks()) == 2
 
 
 async def test_an_unreachable_database_fails_open_and_leaves_nothing_behind(dsn):
@@ -137,11 +170,7 @@ async def test_closing_lets_work_in_flight_end(dsn, conn):
     task_id, slept = await asyncio.gather(*busy)
     assert slept
     assert (await (await conn.execute("SELECT id FROM fronta.tasks")).fetchall()) == [(task_id,)]
-
-    async def disconnected():
-        return not await names(conn)
-
-    await wait_until(disconnected)
+    await wait_until(lambda: _disconnected(conn))
 
 
 # ---------------------------------------------------------------- transactions
@@ -173,6 +202,70 @@ async def test_a_transaction_commits_tasks_and_own_writes_together(client, conn)
         assert await (await conn.execute("SELECT id FROM orders")).fetchall() == [(1,)]
     finally:
         await conn.execute("DROP TABLE orders")
+
+
+@pytest.mark.parametrize(
+    "statement",
+    ["SELECT 1 / 0", "SELECT pg_terminate_backend(pg_backend_pid())", "ROLLBACK"],
+)
+async def test_a_transaction_that_cannot_commit_raises_at_its_end(client, dsn, statement):
+    """Also when the application has caught the error: the driver itself would say nothing."""
+    async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as listener:
+        await listener.execute("LISTEN fronta_wake")
+
+        async def lose():
+            async with client.transaction() as tx:
+                await tx.enqueue(sleep_task, In())
+                with contextlib.suppress(psycopg.Error):
+                    await tx.conn.execute(statement)
+
+        with pytest.raises(psycopg.errors.InFailedSqlTransaction, match="did not commit"):
+            await lose()
+        assert await client.list_tasks() == []
+        assert [n async for n in listener.notifies(timeout=0.3)] == []
+
+
+async def test_a_savepoint_keeps_a_transaction_after_a_failed_statement(client):
+    async with client.transaction() as tx:
+        task_id = await tx.enqueue(sleep_task, In())
+        with pytest.raises(psycopg.errors.DivisionByZero):
+            async with tx.conn.transaction():
+                await tx.conn.execute("SELECT 1 / 0")
+    assert [t.id for t in await client.list_tasks()] == [task_id]
+
+
+@pytest.mark.parametrize("statement", ["SELECT 1 / 0", "ROLLBACK"])
+async def test_a_batch_that_lost_its_transaction_cannot_be_acknowledged(client, statement):
+    """The events would go and the reaction to them would be missing."""
+    async with client.subscribe("orders", states=["queued"]) as feed:
+        task_id = await client.enqueue(sleep_task, In())
+        batch = await anext(feed)
+        await batch.enqueue(sleep_task, In())
+        with contextlib.suppress(psycopg.Error):
+            await batch.conn.execute(statement)
+        with pytest.raises(psycopg.errors.InFailedSqlTransaction, match="did not commit"):
+            await batch.ack()
+        assert [e.id for e in (await anext(feed)).events] == [task_id]  # the batch comes again
+    assert [t.id for t in await client.list_tasks()] == [task_id]
+
+
+async def test_a_lost_connection_does_not_replace_the_error_of_a_consumer(client):
+    """Nor a cancellation: there is nothing to roll back."""
+
+    class Declined(Exception):
+        pass
+
+    async def consume():
+        async with client.subscribe("orders", states=["queued"]) as feed:
+            batch = await anext(feed)
+            with contextlib.suppress(psycopg.Error):
+                await batch.conn.execute("SELECT pg_terminate_backend(pg_backend_pid())")
+            raise Declined
+
+    async with client.subscribe("orders", states=["queued"]):
+        await client.enqueue(sleep_task, In())
+    with pytest.raises(Declined):
+        await consume()
 
 
 async def test_open_transactions_do_not_take_the_connections_of_the_workers(dsn):
@@ -224,6 +317,23 @@ async def test_workers_hear_of_a_task_after_its_commit_and_not_after_a_rollback(
         await client.bind(caller).enqueue(sleep_task, In())  # commits by itself
         assert await heard(2) == ["sleep"]
     assert len(await client.list_tasks()) == 3
+
+
+async def test_an_enqueue_that_fails_on_an_autocommit_connection_stores_nothing(client, dsn, conn):
+    """Otherwise the caller repeats it and the task runs twice. Here NOTIFY does not work."""
+    await conn.execute("CREATE SCHEMA broken")
+    try:
+        await conn.execute(
+            "CREATE FUNCTION broken.pg_notify(text, text) RETURNS void LANGUAGE plpgsql"
+            " AS $$ BEGIN RAISE 'no hints today'; END $$"
+        )
+        async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as caller:
+            await caller.execute("SET search_path = broken, pg_catalog")
+            with pytest.raises(psycopg.errors.RaiseException, match="no hints"):
+                await client.bind(caller).enqueue(sleep_task, In())
+        assert await client.list_tasks() == []
+    finally:
+        await conn.execute("DROP SCHEMA broken CASCADE")
 
 
 async def test_bind_names_the_connection_that_it_needs(client, dsn):

@@ -357,6 +357,24 @@ async def test_a_result_the_database_refuses_fails_only_its_own_task(
     assert rows[0].error["type"] == "ResultSerializationError"
 
 
+async def test_a_refused_result_inside_a_transaction_fails_only_its_own_task(client, conn):
+    """The transaction goes on and commits the other outcomes together with its own writes."""
+    ids = await batch_seed(client, conn, count=3)
+    rows = await batch_claims(client, conn)
+    data = ["1", "1" + "0" * 140_000, "1"]
+    async with client.store.long() as tx:
+        await client.store.enqueue(tx, NewTask("sleep", "{}", sleep_task.policy), notify=False)
+        applied = await client.store.complete(
+            tx,
+            [Completion(r.id, r.token, "succeed", d) for r, d in zip(rows, data, strict=True)],
+        )
+    states = [State.SUCCEEDED, State.FAILED, State.SUCCEEDED]
+    assert [(task.id, task.state) for task in applied] == list(zip(ids, states, strict=True))
+    stored = {t.id: t.state for t in await client.list_tasks()}
+    assert [stored.pop(i) for i in ids] == states
+    assert list(stored.values()) == [State.QUEUED]
+
+
 async def test_a_connection_lost_while_a_refused_batch_is_split_loses_no_outcome(client, conn, dsn):
     """The rows are written one by one, but together: a repeated batch reports all of them."""
     ids = await batch_seed(client, conn, count=3)

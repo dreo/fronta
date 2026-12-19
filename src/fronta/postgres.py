@@ -19,10 +19,12 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, TypedDict
 
 import psycopg
 from psycopg import sql
+from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row, tuple_row
 from psycopg_pool import AsyncConnectionPool
 
 from fronta import codec
+from fronta.cleanup import finish_cleanup
 from fronta.errors import (
     ConfigurationError,
     InvalidInput,
@@ -125,7 +127,7 @@ def _with_events(query: sql.SQL | sql.Composed, columns: str, *, where: str = ""
     )
 
 
-_ENQUEUE: sql.SQL | sql.Composed = sql.SQL("""
+_INSERT = sql.SQL("""
 INSERT INTO fronta.tasks (type, state, priority, key, concurrency_key, input, max_attempts,
     attempt_timeout_s, backoff_base_s, backoff_factor, backoff_cap_s, run_at, metadata)
 VALUES (%(type)s, 'queued', %(priority)s, %(key)s, %(concurrency_key)s, %(input)s::jsonb,
@@ -134,7 +136,10 @@ VALUES (%(type)s, 'queued', %(priority)s, %(key)s, %(concurrency_key)s, %(input)
 ON CONFLICT (type, key) WHERE key IS NOT NULL AND state IN ('queued', 'running') DO NOTHING
 RETURNING id, type, state, attempt
 """)
-_ENQUEUE = _with_events(_ENQUEUE, "id")
+_ENQUEUE = _with_events(_INSERT, "id")
+_ENQUEUE_AND_NOTIFY = _with_events(  # one statement: both or nothing, also in autocommit mode
+    _INSERT, "id, pg_notify('fronta_wake', type), pg_notify('fronta_feed', 'queued')"
+)
 
 _FIND_ACTIVE_BY_KEY = sql.SQL("""
 SELECT id FROM fronta.tasks
@@ -367,6 +372,19 @@ def _refused(completion: Completion, exc: psycopg.DataError) -> Completion:
     return Completion(completion.id, completion.token, kind, error)
 
 
+def _require_transaction(conn: Conn) -> None:
+    """Raise when a commit would silently do nothing.
+
+    The application may have caught the error that ended its transaction.
+    """
+    if conn.info.transaction_status is not TransactionStatus.INTRANS:
+        msg = (
+            "the transaction did not commit: a statement in it failed or ended it. Run a statement"
+            " that may fail in a savepoint: `async with conn.transaction():`"
+        )
+        raise psycopg.errors.InFailedSqlTransaction(msg)
+
+
 def candidate_sql() -> str:
     names = {
         "types": "p_types",
@@ -470,7 +488,7 @@ class PostgresStore:
         try:
             await short.wait(timeout=settings.connect_timeout_s)
         except BaseException:
-            await short.close()
+            await finish_cleanup(short.close())
             raise
         self._open = _Connections(
             short,
@@ -535,6 +553,7 @@ class PostgresStore:
         await pool.open()
         async with pool.connection() as conn, conn.transaction():
             yield conn
+            _require_transaction(conn)
 
     def join(self, conn: Any) -> Conn:  # noqa: ANN401  # the driver connection of the application
         if not isinstance(conn, psycopg.AsyncConnection):
@@ -590,17 +609,12 @@ class PostgresStore:
         cur = conn.cursor(row_factory=tuple_row)  # not the caller's: it may fail on our columns
         while True:
             try:
-                await cur.execute(_ENQUEUE, params)
+                await cur.execute(_ENQUEUE_AND_NOTIFY if notify else _ENQUEUE, params)
             except psycopg.DataError as exc:  # backstop: the codec lets only known values pass
                 msg = f"the database refused a value of {task.type!r}: {exc}"
                 raise InvalidInput(msg) from exc
             rec = await cur.fetchone()
             if rec is not None:
-                if notify:
-                    await cur.execute(
-                        "SELECT pg_notify('fronta_wake', %s), pg_notify('fronta_feed', 'queued')",
-                        (task.type,),
-                    )
                 return int(rec[0])
             # Conflict with an active task of the same key: return its id, untouched.
             await cur.execute(_FIND_ACTIVE_BY_KEY, {"type": task.type, "key": task.key})
@@ -631,8 +645,10 @@ class PostgresStore:
         if len(completions) > 256 or len({c.id for c in completions}) != len(completions):  # noqa: PLR2004
             msg = "completion batches require at most 256 distinct task ids"
             raise InvalidInput(msg)
-        try:
-            return await self._settle(conn, completions)
+        in_transaction = conn.info.transaction_status is TransactionStatus.INTRANS
+        try:  # an error must not end the transaction of the caller
+            async with conn.transaction() if in_transaction else contextlib.nullcontext():
+                return await self._settle(conn, completions)
         except psycopg.DataError as exc:
             # The codec rejects what `jsonb` is known to refuse. This is the backstop for the rest.
             log.warning("completion batch refused (%s); writing its rows one by one", exc)
@@ -992,6 +1008,7 @@ class PostgresStore:
                 break
 
     async def ack(self, conn: Conn, name: str, events: list[TaskEvent]) -> None:
+        _require_transaction(conn)
         await conn.execute(
             "DELETE FROM fronta.events WHERE subscription = %s AND seq = ANY(%s)",
             (name, [e.seq for e in events]),
@@ -999,7 +1016,8 @@ class PostgresStore:
         await conn.commit()
 
     async def rollback(self, conn: Conn) -> None:
-        await conn.rollback()
+        if not conn.closed:  # else there is nothing to do, and an error would hide the first one
+            await conn.rollback()
 
     async def unregister(self, conn: Conn, name: str) -> None:
         async with conn.transaction():

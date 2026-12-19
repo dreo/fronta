@@ -28,6 +28,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, cast
 
 from fronta import codec, sandbox
+from fronta.cleanup import finish_cleanup
 from fronta.definitions import ProcessTaskDefinition
 from fronta.errors import (
     ConfigurationError,
@@ -458,7 +459,7 @@ class Worker[StateT]:
                 self.state = state
                 await self._serve()
         finally:
-            await _finish_cleanup(self._close())
+            await finish_cleanup(self._close())
         return self._exit_code
 
     async def _close(self) -> None:
@@ -555,7 +556,7 @@ class Worker[StateT]:
             await self._drain()
             raise
         finally:
-            await _finish_cleanup(self._stop_loops(loops))
+            await finish_cleanup(self._stop_loops(loops))
 
     async def _stop_loops(self, loops: list[asyncio.Task[None]]) -> None:
         # Handler cleanup still owns lifespan resources and renewal connections here.
@@ -921,17 +922,3 @@ class Worker[StateT]:
                 )
                 sys.stderr.flush()
                 os._exit(EXIT_FATAL)
-
-
-async def _finish_cleanup(operation: Awaitable[None]) -> None:
-    """Defer repeated caller cancellations until owned cleanup is complete."""
-    cleanup = asyncio.ensure_future(operation)
-    cancelled = False
-    while not cleanup.done():
-        try:
-            await asyncio.shield(cleanup)
-        except asyncio.CancelledError:
-            cancelled = True
-    cleanup.result()
-    if cancelled:
-        raise asyncio.CancelledError

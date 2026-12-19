@@ -56,13 +56,16 @@ global, so two clients for two databases can live in one process, and closing on
 the other. Without `settings`, the `FRONTA_*` variables are read when the client is first used, so
 a module can create its client at import time; `dsn` replaces the DSN of the settings.
 
-- `async with client:` or `open()` / `close()`. `open()` connects, and fails within
-  `connect_timeout_s` when the database cannot be reached. Every `open()` needs its `close()`: the client stays connected until
-  the last of its users has closed it, so an application and its `Worker` can share one client. A
-  client that is not open raises `RuntimeError`; it can be opened again.
+- `async with client:` or `open()` / `close()`. `open()` connects, and raises when the database
+  cannot be reached within `connect_timeout_s`. If a connection attempt still runs at that moment,
+  `open()` first waits for its end, at most five seconds; the PostgreSQL driver gives one attempt at
+  least two seconds. Every `open()` needs its `close()`: the client stays connected until the last
+  of its users has closed it, so an application and its `Worker` can share one client. A client that
+  is not open raises `RuntimeError`; it can be opened again, also on another event loop.
 - `close()` sends the waiting wake-up hints (at most five seconds) and lets operations and
   transactions that are still in flight finish on their connection. `close(immediate=True)` does
-  not send the hints. Calls that still wait for a connection of the pool fail.
+  not send the hints. Calls that still wait for a connection of the pool fail. A cancelled
+  `close()` also disconnects before the cancellation goes on.
 - When the database closes connections, for example in a restart, each call that gets a dead
   connection raises a `psycopg.OperationalError` and the pool replaces the connection. Repeat the
   call; with a `key`, an enqueue whose commit was not confirmed gives no second active task.
@@ -150,12 +153,28 @@ Each gives an object with `enqueue(task, input, ...)`, the same options as `clie
 with `conn`, the psycopg connection for your own SQL. Use it only until its block ends. In a
 `transaction()` or a batch, do not commit or roll back `conn` yourself.
 
+After a failed statement, PostgreSQL commits nothing in that transaction. If you catch the error and
+go on, the end of the `transaction()` block and `batch.ack()` raise
+`psycopg.errors.InFailedSqlTransaction`, and nothing is stored. Run a statement that may fail in a
+savepoint:
+
+```python
+async with client.transaction() as tx:
+    await tx.enqueue(send_mail, Mail(to="a@example.com"))
+    with contextlib.suppress(psycopg.errors.UniqueViolation):
+        async with tx.conn.transaction():
+            await tx.conn.execute("INSERT INTO customers VALUES (%s)", ("a@example.com",))
+```
+
+Fronta does not see a savepoint that rolls back: the wake-up for a task in it can still go out. A
+wake-up without a task does no harm.
+
 `bind(conn)` takes a psycopg `AsyncConnection` to the database of the client, with any row factory.
 Fronta never commits, rolls back or closes it. On a connection in autocommit mode outside an
-explicit `conn.transaction()` each enqueue commits by itself. The transactional NOTIFYs serialize
-commits on PostgreSQL's notification lock; several enqueues in one transaction amortize it. Use read
-committed when later statements must observe filter updates or unsubscribe; repeatable-read
-snapshots can retain old filters.
+explicit `conn.transaction()` each enqueue commits by itself, together with its NOTIFY. The
+transactional NOTIFYs serialize commits on PostgreSQL's notification lock; several enqueues in one
+transaction amortize it. Use read committed when later statements must observe filter updates or
+unsubscribe; repeatable-read snapshots can retain old filters.
 
 With SQLAlchemy and its psycopg driver (`postgresql+psycopg://`), pass the driver connection of the
 session. The session commits, the task included:
