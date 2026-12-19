@@ -480,7 +480,7 @@ async def enqueue(conn: Conn, task: NewTask, deadline_s: float = 30.0) -> int:
         "metadata": task.metadata_json,
     }
     deadline = time.monotonic() + deadline_s
-    cur = conn.cursor(row_factory=tuple_row)  # the caller's connection may return dicts
+    cur = conn.cursor(row_factory=tuple_row)  # not the caller's: it may fail on our columns
     while True:
         await cur.execute(_ENQUEUE, params)
         rec = await cur.fetchone()
@@ -490,7 +490,7 @@ async def enqueue(conn: Conn, task: NewTask, deadline_s: float = 30.0) -> int:
                 not conn.autocommit
                 or conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
             ):
-                await conn.execute(
+                await cur.execute(
                     "SELECT pg_notify('fronta_wake', %s), pg_notify('fronta_feed', 'queued')",
                     (task.type,),
                 )

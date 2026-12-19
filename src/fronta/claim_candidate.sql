@@ -17,9 +17,12 @@ WITH eligible_types AS MATERIALIZED (
 ), every_type AS MATERIALIZED (
     -- The global head mixes all types, so it is read only when this claim can run every type that
     -- has queued rows (one index probe each; scheduled rows count, to keep the probe bounded).
+    -- `type >= name ORDER BY type` forces that probe: the planner turns EXISTS into one scan of all
+    -- queued rows, and `ORDER BY priority` into a walk of the queue index of all types.
     SELECT NOT EXISTS (SELECT 1 FROM fronta.task_types ty
         WHERE NOT EXISTS (SELECT 1 FROM eligible_types e WHERE e.name = ty.name)
-          AND EXISTS (SELECT 1 FROM fronta.tasks q WHERE q.type = ty.name AND q.state = 'queued')
+          AND ty.name = (SELECT q.type FROM fronta.tasks q
+              WHERE q.type >= ty.name AND q.state = 'queued' ORDER BY q.type LIMIT 1)
     ) AS eligible
 ), head AS MATERIALIZED (
     SELECT t.id, t.type, t.concurrency_key, pg_column_size(t.input) AS bytes, t.priority, t.run_at
