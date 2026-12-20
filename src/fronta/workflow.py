@@ -144,6 +144,35 @@ class Run:
             metadata=metadata,
         )
 
+    async def enqueue_many[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
+        self,
+        task: TaskDefinition[I, Any],
+        inputs: Sequence[I | Mapping[str, Any]],
+        *,
+        retries: int = 0,
+        priority: int = 0,
+        run_at: datetime | None = None,
+        key: str | Sequence[str | None] | None = None,
+        limit_key: str | Sequence[str | None] | None = None,
+        metadata: JSON = None,
+    ) -> list[int]:
+        """Add a task to this run for each input, like `Client.enqueue_many`. Returns the ids.
+
+        Faster than `enqueue` for each, so the run is locked for a shorter time. If the task of
+        somebody else has one of the keys, `KeyInUse` is raised and none is added.
+        """
+        return await self._tx._enqueue_many(
+            task,
+            inputs,
+            self,
+            retries=retries,
+            priority=priority,
+            run_at=run_at,
+            key=key,
+            limit_key=limit_key,
+            metadata=metadata,
+        )
+
     async def retry(self, task: RunEvent | int, *, delay: timedelta | float = 0) -> bool:
         """Start a failed or cancelled task of this run once more, after `delay` (seconds).
 

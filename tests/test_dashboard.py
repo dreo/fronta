@@ -16,7 +16,8 @@ import pytest
 import pytest_asyncio
 import uvicorn
 
-from fronta import Client, Settings, Worker, task
+from fronta import Client, Reason, Settings, Worker, task
+from fronta.model import Completion
 from fronta.server import create_app
 from tests.conftest import FAST, free_port, wait_until
 from tests.workers import In, progress_task, sleep_task
@@ -186,6 +187,30 @@ async def test_the_first_view_says_that_no_worker_takes_the_tasks(dash, client, 
     await _text(
         page, "[data-testid=findings]", "No worker runs. The worker of busy is gone for 5 min"
     )
+
+
+async def test_a_task_of_a_run_says_what_its_workflow_does(dash, client, conn):
+    class Gate:
+        async def on_events(self, run, events) -> None: ...
+
+        async def decide_start(self, run, task) -> None: ...
+
+    await client.store.publish_types(conn, [sleep_task.spec])
+    async with client.run(Gate(), "a") as run:
+        ids = await run.enqueue_many(sleep_task, [In(), In()])
+    page = await dash.page()
+    await _sign_in(page, dash.base)
+    await page.goto(f"{dash.base}/#/tasks?task={ids[0]}")
+    await _text(page, DETAIL, "its workflow must permit the start")
+    store = client.store
+    claim = await store.claim(conn, ["sleep"], "w", 600, 1, workflows=["Gate"])
+    assert [row.id for row in claim.tasks] == ids[:1]
+    await page.reload()
+    await _text(page, DETAIL, "Its workflow decides now if it may start.")
+    (row,) = claim.tasks
+    await store.complete(conn, [Completion(row.id, row.token, "stop", Reason.STOPPED)])
+    await page.reload()
+    await _text(page, DETAIL, "Its workflow decided that it must not start.")
 
 
 async def test_the_text_of_a_task_is_shown_and_never_interpreted(dash, client, conn):

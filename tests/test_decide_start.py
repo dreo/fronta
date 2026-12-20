@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -21,6 +22,7 @@ from fronta import (
     task,
 )
 from tests.conftest import running, wait_until
+from tests.test_operators import run_cli
 
 
 class Job(BaseModel):
@@ -351,6 +353,8 @@ async def test_a_missing_class_holds_up_only_its_tasks(client, run_worker, caplo
     assert STARTED == [(3, 1)]
     row = await client.get_task(ids[0])
     assert (row.state, row.waiting) == ("queued", "workflow")
+    _, text = await run_cli(client.settings.dsn, "stats")
+    assert re.search(r"^Gate +0 +- +0 +2 ", text, re.MULTILINE), text
     (backlog,) = (await client.stats()).workflows
     assert (backlog.workflow, backlog.queued_due, backlog.events) == ("Gate", 2, 0)
     assert backlog.oldest_due_age_s > 1
@@ -454,6 +458,16 @@ async def test_feeds_hear_of_a_start_and_not_of_a_claim(client, run_worker):
         (2, "cancelled", 0),
         (2, "queued", 0),
     ]
+
+
+async def test_enqueue_many_of_a_run_asks_for_each_task(client, run_worker):
+    gate = Gate({1: [Stop("no")]})
+    async with run_worker(Worker(client, [job_task], workflows=[gate])):
+        async with client.run(gate, "a") as run:
+            ids = await run.enqueue_many(job_task, [Job(n=n) for n in range(4)])
+        await ended(client, ids)
+    assert sorted(gate.asked) == [(0, 0), (1, 0), (2, 0), (3, 0)]
+    assert sorted(STARTED) == [(0, 1), (2, 1), (3, 1)]
 
 
 async def test_many_runs_and_workers_start_each_task_once(client, settings, conn):

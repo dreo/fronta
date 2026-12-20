@@ -260,6 +260,58 @@ async def test_the_key_of_a_foreign_task_is_an_error(client):
     )  # a plain caller waits for nothing
 
 
+async def test_enqueue_many_adds_tasks_of_the_run(client, run_worker):
+    """More than one statement, with keys. Each task gives its event once."""
+
+    class Fan(Recorder):
+        async def on_events(self, run, events) -> None:
+            await super().on_events(run, events)
+            if "more" not in run.state:
+                jobs = [Job(n=n) for n in range(100, 200)]
+                run.state["more"] = len(await run.enqueue_many(job_task, jobs))
+
+    fan, count = Fan(), 1500
+    async with client.run(fan, "a") as run:
+        jobs = [{"n": n} for n in range(count)]
+        keys = [f"{n:04}"[::-1] for n in range(count)]
+        ids = await run.enqueue_many(job_task, jobs, retries=2, key=keys, limit_key="x")
+        assert await run.enqueue_many(job_task, jobs[:3], key=keys[:3]) == ids[:3]
+        assert await run.enqueue_many(job_task, []) == []
+    last = await client.get_task(ids[-1])
+    assert (last.input["n"], last.key, last.limit_key, last.max_attempts) == (
+        count - 1,
+        keys[-1],
+        "x",
+        3,
+    )
+
+    async def told() -> bool:
+        return (await client.list_runs())[0].state.get("seen") == count + 100
+
+    quick = client.settings.model_copy(update={"concurrency": 100})
+    async with run_worker(Worker(Client(settings=quick), [job_task], workflows=[fan])):
+        await wait_until(told, timeout=40)
+    heard = Counter(event.id for _, events in fan.calls for event in events)
+    assert len(heard) == count + 100
+    assert set(heard.values()) == {1}
+
+
+@pytest.mark.parametrize("count", [3, 1500])
+async def test_enqueue_many_with_the_key_of_a_foreign_task_adds_none(client, conn, count):
+    foreign = await client.enqueue(job_task, Job(), key="foreign")
+    jobs = [Job()] * count
+    async with client.run(Recorder(), "a") as run:
+        kept = await run.enqueue(job_task, Job())
+        with pytest.raises(KeyInUse, match=str(foreign)):
+            await run.enqueue_many(job_task, jobs, key=["foreign", *[None] * (count - 1)])
+    rows = await (await conn.execute("SELECT id FROM fronta.tasks ORDER BY id")).fetchall()
+    assert rows == [(foreign,), (kept,)]
+    async with client.run(Recorder(), "a") as run:
+        await run.cancel()
+        with pytest.raises(RunClosed):
+            await run.enqueue_many(job_task, jobs)
+
+
 async def test_the_name_of_a_workflow(client):
     class Old:
         name = "invoices"

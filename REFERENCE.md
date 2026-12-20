@@ -491,6 +491,9 @@ together when the block or the method ends, or not at all.
 - `await run.enqueue(task, input, ...)` has the options of `client.enqueue`. If the `key` belongs to an
   active task of this run, its id comes back. If the task belongs to somebody else, `KeyInUse` is
   raised: this run would never hear of its end.
+- `await run.enqueue_many(task, inputs, ...)` adds one task for each input, like
+  [`client.enqueue_many`](#enqueue). After a `KeyInUse` nothing of the call is stored. Use it for many
+  tasks: the run is locked until the block ends, and `on_events` has `workflow_timeout_s`.
 - `await run.retry(event or id, delay=0)` starts a failed or cancelled task of this run once more,
   without further retries. It returns False if the task already runs again, or did since this event. A
   task that has succeeded raises `NotRequeueable`; one that is not of this run, or was deleted after
