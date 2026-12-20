@@ -153,37 +153,58 @@ CREATE OR REPLACE FUNCTION fronta.is_paused(p_type text, p_tags text[]) RETURNS 
         WHERE (p.kind = 'task' AND p.name = p_type) OR (p.kind = 'tag' AND p.name = ANY(p_tags)))
 $fronta$;
 
+-- A claim holds this lock in share mode until it commits, and whatever changes a type, a pause or a limit takes
+-- it alone and first. So a claim sees one state of them, and after pause() nothing starts. Locks of the rows
+-- cannot do it: claims that overlap kept a pause out until its timeout. Here, one that waits stops new claims.
+CREATE OR REPLACE FUNCTION fronta.stop_claims() RETURNS void LANGUAGE sql VOLATILE AS $fronta$
+    SELECT pg_advisory_xact_lock(hashtextextended('fronta.claim', 0))
+$fronta$;
+
+-- Begins or ends one pause. Returns the types that it names, and whether they are paused now.
+CREATE OR REPLACE FUNCTION fronta.set_paused(p_kind text, p_name text, p_paused boolean)
+RETURNS TABLE (o_name text, o_paused boolean) LANGUAGE plpgsql VOLATILE AS $fronta$
+BEGIN
+    PERFORM fronta.stop_claims();
+    IF p_paused THEN
+        INSERT INTO fronta.pauses (kind, name) VALUES (p_kind, p_name) ON CONFLICT DO NOTHING;
+    ELSE
+        DELETE FROM fronta.pauses p WHERE p.kind = p_kind AND p.name = p_name;
+    END IF;
+    RETURN QUERY UPDATE fronta.task_types ty SET paused = fronta.is_paused(ty.name, ty.tags)
+        WHERE CASE p_kind WHEN 'task' THEN ty.name = p_name ELSE p_name = ANY(ty.tags) END
+        RETURNING ty.name, ty.paused;
+END;
+$fronta$;
+
 -- Publishes the definitions of a worker. For each type: the fingerprint it had, whether its limit
--- changed, and whether nobody has set its limit.
+-- changed, and whether nobody has set its limit. It writes only what changed: a worker that starts again
+-- stops no claim.
 CREATE OR REPLACE FUNCTION fronta.publish_types(p_types jsonb)
 RETURNS TABLE (o_name text, o_replaced text, o_moved boolean, o_unset boolean)
 LANGUAGE plpgsql VOLATILE AS $fronta$
+DECLARE
+    v_changed text[] := ARRAY(
+        SELECT t.name FROM jsonb_to_recordset(p_types) t(name text, fingerprint text)
+            LEFT JOIN fronta.task_types ty ON ty.name = t.name WHERE ty.fingerprint IS DISTINCT FROM t.fingerprint);
 BEGIN
-    -- One after the other with pause() and resume(): they must see each new type, or it must see them.
-    LOCK TABLE fronta.pauses IN SHARE ROW EXCLUSIVE MODE;
-    -- A claim that holds one of these limits has counted without this change.
-    PERFORM 1 FROM fronta.limits l WHERE l.name = ANY(ARRAY(
-        SELECT unnest(ARRAY[ty.limit_name, t.limit_name])
-        FROM jsonb_to_recordset(p_types) t(name text, limit_name text) JOIN fronta.task_types ty ON ty.name = t.name
-        WHERE ty.limit_name IS DISTINCT FROM t.limit_name)) ORDER BY l.name FOR UPDATE;
-    RETURN QUERY WITH before AS MATERIALIZED (
-        SELECT ty.name, ty.fingerprint, ty.limit_name FROM fronta.task_types ty
+    IF cardinality(v_changed) > 0 THEN PERFORM fronta.stop_claims(); END IF;
+    RETURN QUERY WITH given AS MATERIALIZED (
+        SELECT * FROM jsonb_to_recordset(p_types) t(name text, executor text, input_schema jsonb, output_schema jsonb,
+            tags text[], limit_name text, fingerprint text)
     ), published AS (
         INSERT INTO fronta.task_types (name, executor, input_schema, output_schema, tags, limit_name, paused,
             fingerprint, updated_at)
         SELECT t.name, t.executor, t.input_schema, t.output_schema, t.tags, t.limit_name,
             fronta.is_paused(t.name, t.tags), t.fingerprint, now()
-        FROM jsonb_to_recordset(p_types) t(name text, executor text, input_schema jsonb, output_schema jsonb,
-            tags text[], limit_name text, fingerprint text)
-        ORDER BY t.name
+        FROM given t WHERE t.name = ANY(v_changed)
         ON CONFLICT (name) DO UPDATE SET
             executor = EXCLUDED.executor, input_schema = EXCLUDED.input_schema,
             output_schema = EXCLUDED.output_schema, tags = EXCLUDED.tags, limit_name = EXCLUDED.limit_name,
             paused = EXCLUDED.paused, fingerprint = EXCLUDED.fingerprint, updated_at = now()
-        RETURNING task_types.name, task_types.limit_name
     )
-    SELECT p.name, b.fingerprint, b.name IS NOT NULL AND b.limit_name IS DISTINCT FROM p.limit_name,
-        p.limit_name IS NOT NULL AND NOT EXISTS (SELECT 1 FROM fronta.limits l WHERE l.name = p.limit_name)
-    FROM published p LEFT JOIN before b USING (name);
+    -- Both parts see the types as they were before.
+    SELECT t.name, ty.fingerprint, ty.name IS NOT NULL AND ty.limit_name IS DISTINCT FROM t.limit_name,
+        t.limit_name IS NOT NULL AND NOT EXISTS (SELECT 1 FROM fronta.limits l WHERE l.name = t.limit_name)
+    FROM given t LEFT JOIN fronta.task_types ty ON ty.name = t.name;
 END;
 $fronta$;

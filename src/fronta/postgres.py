@@ -421,15 +421,10 @@ ON CONFLICT (name) DO UPDATE SET states = EXCLUDED.states, types = EXCLUDED.type
 RETURNING generation, backfill
 """)
 
-_SET_PAUSED = sql.SQL("""
-UPDATE fronta.task_types ty SET paused = fronta.is_paused(ty.name, ty.tags)
-WHERE CASE %(kind)s WHEN 'task' THEN ty.name = %(name)s ELSE %(name)s = ANY(ty.tags) END
-RETURNING ty.name, ty.paused
-""")
-
 _SET_LIMIT = sql.SQL("""
+WITH alone AS MATERIALIZED (SELECT fronta.stop_claims())
 INSERT INTO fronta.limits (name, rate, per_s, burst, running, running_per_key)
-VALUES (%(name)s, %(rate)s, %(per_s)s, %(burst)s, %(running)s, %(running_per_key)s)
+SELECT %(name)s, %(rate)s, %(per_s)s, %(burst)s, %(running)s, %(running_per_key)s FROM alone
 ON CONFLICT (name) DO UPDATE SET rate = EXCLUDED.rate, per_s = EXCLUDED.per_s,
     burst = EXCLUDED.burst, running = EXCLUDED.running,
     running_per_key = EXCLUDED.running_per_key, updated_at = clock_timestamp()
@@ -1232,17 +1227,11 @@ class PostgresStore(PostgresRuns):
     async def set_paused(
         self, conn: Conn, kind: Literal["task", "tag"], name: str, paused: bool
     ) -> dict[str, bool]:
-        change = (
-            "INSERT INTO fronta.pauses (kind, name) VALUES (%s, %s) ON CONFLICT DO NOTHING"
-            if paused
-            else "DELETE FROM fronta.pauses WHERE kind = %s AND name = %s"
+        # One statement: no claim begins before it commits, so a slow network must not add to it.
+        cur = await conn.execute(
+            "SELECT * FROM fronta.set_paused(%s, %s, %s)", (kind, name, paused)
         )
-        async with conn.transaction():
-            await conn.execute("LOCK TABLE fronta.pauses IN SHARE ROW EXCLUSIVE MODE")
-            await conn.execute(change, (kind, name))
-            # It waits for the claims that have locked one of these types.
-            cur = await conn.execute(_SET_PAUSED, {"kind": kind, "name": name})
-            return dict(await cur.fetchall())
+        return dict(await cur.fetchall())
 
     async def set_limit(self, conn: Conn, limit: NewLimit) -> None:
         params = {

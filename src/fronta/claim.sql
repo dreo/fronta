@@ -1,4 +1,5 @@
--- Starts due tasks, best one first. It never waits for another worker: SKIP LOCKED everywhere.
+-- Starts due tasks, best one first. It never waits for another worker: SKIP LOCKED everywhere, and it
+-- returns nothing while somebody changes a type, a pause or a limit (see `stop_claims`).
 -- A last row without values says that the claim left something out for now: look again soon.
 --
 -- A claim locks the limits under which it starts tasks, so its counts are exact. VOLATILE gives each
@@ -19,14 +20,16 @@ AS $fronta$
 DECLARE
     v_c record;
     v_limit fronta.limits;
-    v_limit_name text;
     i integer;                               -- position in the arrays of locked limits; NULL: no limit
     n integer;
     v_slots integer;
     v_want integer;
     v_locked integer;
-    v_look bigint[];                         -- the best due tasks
-    v_ahead constant integer := 16;          -- more than wanted: other workers hold some for the moment
+    v_look record;                           -- the best due tasks behind this place in their order:
+    v_priority integer := 2147483647;
+    v_run_at timestamptz := '-infinity';
+    v_id bigint := 0;
+    v_ahead integer := 16;                   -- more than wanted: other workers hold some for the moment
     v_again boolean;
     v_until timestamptz := clock_timestamp() + make_interval(secs => p_deadline);
     v_now timestamptz;
@@ -34,10 +37,6 @@ DECLARE
     v_gates text[] := p_workflows || ''::text;
     v_bytes bigint := 0;
     v_ids bigint[] := '{}';
-    v_skip bigint[] := '{}';
-    v_known text[] := '{}';                  -- types whose row is locked, and the limit of each one
-    v_known_limits text[] := '{}';
-    v_skip_types text[] := '{}';
     v_wanted text[] := '{}';                 -- limits with a free slot and a due task, best task first
     v_limits text[] := '{}';                 -- locked limits, and for each one:
     v_left integer[] := '{}';                --   the starts that it permits
@@ -52,6 +51,10 @@ BEGIN
     IF p_count < 1 THEN RETURN; END IF;
     -- If the connection breaks, the release of this claim waits here for its commit.
     PERFORM pg_advisory_xact_lock(hashtextextended(p_token::text, 0));
+    IF NOT pg_try_advisory_xact_lock_shared(hashtextextended('fronta.claim', 0)) THEN
+        RETURN NEXT NULL::fronta.tasks;
+        RETURN;
+    END IF;
 
     IF EXISTS (SELECT 1 FROM fronta.task_types ty WHERE ty.name = ANY(p_types) AND ty.limit_name IS NOT NULL) THEN
         v_wanted := ARRAY(
@@ -93,72 +96,58 @@ BEGIN
         v_want := v_cap - cardinality(v_ids);
         -- This look takes no locks: nobody else can start a locked task, so a claim must not lock more
         -- tasks than it wants.
-        v_look := ARRAY(
-            SELECT t.id FROM fronta.task_types ty CROSS JOIN unnest(v_gates) g(gate) CROSS JOIN LATERAL (
+        SELECT coalesce(array_agg(t.id), '{}') AS ids, array_agg(t.ctid) AS tids,
+            array_agg(t.priority) AS priorities, array_agg(t.run_at) AS times
+        INTO v_look FROM (
+            SELECT t.* FROM fronta.task_types ty CROSS JOIN unnest(v_gates) g(gate) CROSS JOIN LATERAL (
                 WITH RECURSIVE {priorities}
                 SELECT t.* FROM priorities p CROSS JOIN LATERAL (
-                    SELECT t.priority, t.run_at, t.id FROM fronta.tasks t
+                    SELECT t.priority, t.run_at, t.id, t.ctid FROM fronta.tasks t
                     WHERE t.type = ty.name AND t.gate = g.gate AND t.priority = p.priority
-                        AND t.state = 'queued' AND NOT t.parked AND t.run_at <= now() AND t.id <> ALL(v_skip)
+                        AND t.state = 'queued' AND NOT t.parked AND t.run_at <= now()
+                        AND (t.run_at, t.id) > (CASE WHEN p.priority = v_priority THEN v_run_at ELSE '-infinity' END,
+                            CASE WHEN p.priority = v_priority THEN v_id ELSE 0 END)
                         AND (ty.limit_name IS NULL OR t.limit_key IS NULL OR (ty.limit_name, t.limit_key)
                             NOT IN (SELECT * FROM unnest(v_full_limits, v_full_keys)))
                     ORDER BY t.run_at, t.id LIMIT v_want + v_ahead
-                ) t LIMIT v_want + v_ahead
+                ) t WHERE p.priority <= v_priority LIMIT v_want + v_ahead
             ) t
-            WHERE ty.name = ANY(p_types) AND NOT ty.paused AND ty.name <> ALL(v_skip_types)
+            WHERE ty.name = ANY(p_types) AND NOT ty.paused
                 AND (ty.limit_name IS NULL
                     OR EXISTS (SELECT 1 FROM unnest(v_limits, v_left, v_taken) l(name, n, taken)
                         WHERE l.name = ty.limit_name AND l.taken < l.n)
                     OR EXISTS (SELECT 1 FROM fronta.limits l WHERE l.name = ty.limit_name
                         AND coalesce(l.rate, l.running, l.running_per_key) IS NULL))
-            ORDER BY t.priority DESC, t.run_at, t.id LIMIT v_want + v_ahead);
+            ORDER BY t.priority DESC, t.run_at, t.id LIMIT v_want + v_ahead) t;
         v_locked := 0;
         FOR v_c IN
-            SELECT t.* FROM unnest(v_look) look(id) CROSS JOIN LATERAL (
+            -- Many can be held by other workers. By ctid, a try costs half of the time of an index.
+            SELECT t.*, look.place, (SELECT ty.limit_name FROM fronta.task_types ty WHERE ty.name = t.type) AS limit_name
+            FROM unnest(v_look.ids, v_look.tids) WITH ORDINALITY look(id, tid, place) CROSS JOIN LATERAL (
                 SELECT t.id, t.type, t.limit_key, pg_column_size(t.input) AS bytes FROM fronta.tasks t
-                WHERE t.id = look.id AND t.state = 'queued' AND NOT t.parked AND t.run_at <= now()
+                WHERE t.ctid = look.tid AND t.id = look.id AND t.state = 'queued' AND NOT t.parked AND t.run_at <= now()
                 FOR UPDATE SKIP LOCKED
             ) t LIMIT v_want  -- it stops the locks too
         LOOP
             v_locked := v_locked + 1;
-            v_skip := v_skip || v_c.id;
-            CONTINUE WHEN v_c.type = ANY(v_skip_types);
-            IF v_c.type <> ALL(v_known) THEN
-                -- This lock makes pause() exact. A deployment can also have changed the limit.
-                SELECT ty.limit_name INTO v_limit_name FROM fronta.task_types ty
-                    WHERE ty.name = v_c.type AND NOT ty.paused FOR SHARE SKIP LOCKED;
-                IF v_limit_name IS NOT NULL AND v_limit_name <> ALL(v_limits) THEN
-                    -- No numbers are set: set_limit() must wait until these tasks count as running.
-                    PERFORM 1 FROM fronta.limits l WHERE l.name = v_limit_name
-                        AND coalesce(l.rate, l.running, l.running_per_key) IS NULL FOR SHARE SKIP LOCKED;
-                END IF;
-                IF NOT FOUND THEN
-                    v_skip_types := v_skip_types || v_c.type;
-                    v_again := true;
-                    CONTINUE;
-                END IF;
-                v_known := v_known || v_c.type;
-                v_known_limits := v_known_limits || v_limit_name;
-            END IF;
-            v_limit_name := v_known_limits[array_position(v_known, v_c.type)];
-            i := array_position(v_limits, v_limit_name);
+            i := array_position(v_limits, v_c.limit_name);
             CONTINUE WHEN v_taken[i] >= v_left[i];
             IF v_per_key[i] IS NOT NULL AND v_c.limit_key IS NOT NULL THEN
                 -- Limit and key stay two values: as one text, ('a', 'b:c') and ('a:b', 'c') are equal.
                 CONTINUE WHEN EXISTS (SELECT 1 FROM unnest(v_full_limits, v_full_keys) f(name, key)
-                    WHERE f.name = v_limit_name AND f.key = v_c.limit_key);
+                    WHERE f.name = v_c.limit_name AND f.key = v_c.limit_key);
                 v_slots := v_per_key[i] - (SELECT count(*) FROM unnest(v_taken_limits, v_taken_keys) k(name, key)
-                    WHERE k.name = v_limit_name AND k.key = v_c.limit_key);
+                    WHERE k.name = v_c.limit_name AND k.key = v_c.limit_key);
                 SELECT count(*) INTO n FROM fronta.tasks r WHERE r.state = 'running' AND r.limit_key = v_c.limit_key
-                    AND r.type = ANY(ARRAY(SELECT name FROM fronta.task_types WHERE limit_name = v_limit_name));
+                    AND r.type = ANY(ARRAY(SELECT name FROM fronta.task_types WHERE limit_name = v_c.limit_name));
                 IF n >= v_slots THEN
-                    v_full_limits := v_full_limits || v_limit_name;
+                    v_full_limits := v_full_limits || v_c.limit_name;
                     v_full_keys := v_full_keys || v_c.limit_key;
                     -- The tasks that fill the key must not stop before this claim commits: their
                     -- completion would not see the tasks that are parked here.
                     SELECT count(*) INTO n FROM (
                         SELECT 1 FROM fronta.tasks r WHERE r.state = 'running' AND r.limit_key = v_c.limit_key
-                            AND r.type = ANY(ARRAY(SELECT name FROM fronta.task_types WHERE limit_name = v_limit_name))
+                            AND r.type = ANY(ARRAY(SELECT name FROM fronta.task_types WHERE limit_name = v_c.limit_name))
                         LIMIT v_slots FOR SHARE SKIP LOCKED) r;
                     IF n < v_slots THEN
                         v_again := true;
@@ -171,7 +160,7 @@ BEGIN
                                 AND q.state = 'queued' AND NOT q.parked AND q.run_at <= now() AND q.id <> ALL(v_ids)
                             ORDER BY q.limit_key, q.gate, q.priority DESC, q.run_at, q.id  -- see limits.sql
                             LIMIT 1000 - v_parked FOR UPDATE SKIP LOCKED
-                        ) q WHERE ty.limit_name = v_limit_name LIMIT 1000 - v_parked));
+                        ) q WHERE ty.limit_name = v_c.limit_name LIMIT 1000 - v_parked));
                     GET DIAGNOSTICS n = ROW_COUNT;
                     v_parked := v_parked + n;
                     IF v_parked >= 1000 OR cardinality(v_full_keys) >= 100 THEN
@@ -186,15 +175,18 @@ BEGIN
             v_ids := v_ids || v_c.id;
             IF i IS NOT NULL THEN
                 v_taken[i] := v_taken[i] + 1;
-                v_taken_limits := v_taken_limits || v_limit_name;
+                v_taken_limits := v_taken_limits || v_c.limit_name;
                 v_taken_keys := v_taken_keys || v_c.limit_key;
             END IF;
             EXIT admission WHEN cardinality(v_ids) >= v_cap;
         END LOOP;
+        n := v_c.place;
         IF v_locked < v_want THEN  -- it tried all tasks of the look
-            EXIT WHEN cardinality(v_look) < v_want + v_ahead;  -- there are no more
-            v_skip := v_skip || v_look;
+            n := cardinality(v_look.ids);
+            EXIT WHEN n < v_want + v_ahead;  -- there are no more
+            v_ahead := v_ahead * 4;  -- many workers hold many tasks
         END IF;
+        v_priority := v_look.priorities[n]; v_run_at := v_look.times[n]; v_id := v_look.ids[n];
         IF clock_timestamp() >= v_until THEN
             v_again := true;
             EXIT;

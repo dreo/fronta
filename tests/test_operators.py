@@ -21,8 +21,14 @@ from fronta import (
     task,
 )
 from fronta.cli import main
+from fronta.model import Claim
 from tests.conftest import CLAIM_TOKEN, running_all, settle, wait_until
-from tests.workers import In, fail_task, sleep_task
+from tests.workers import In, fail_task, limited_task, sleep_task
+
+
+async def publish(client, spec):
+    async with client.store.short() as tx:
+        return await client.store.publish_types(tx, [spec])
 
 
 async def run_cli(dsn, *args):
@@ -68,7 +74,7 @@ async def test_nothing_starts_after_a_pause_has_returned(client, conn, settings,
     for d in definitions:
         await conn.execute(
             "INSERT INTO fronta.tasks (type, state, input, max_attempts)"
-            " SELECT %s, 'queued', '{}', 1 FROM generate_series(1, 3000)",
+            " SELECT %s, 'queued', '{}', 1 FROM generate_series(1, 20000)",
             (d.name,),
         )
 
@@ -89,7 +95,7 @@ async def test_nothing_starts_after_a_pause_has_returned(client, conn, settings,
 
             await asyncio.sleep(0.15)
             await wait_until(others_start)
-            assert await started("web") == before < 3000
+            assert await started("web") == before < 20000
             await client.resume(**what)
 
             async def continues(before=before):
@@ -134,6 +140,49 @@ async def test_a_pause_waits_for_a_claim_that_has_begun(client, conn, dsn):
             await asyncio.wait_for(asyncio.shield(pausing), 0.1)
         await claiming.commit()
         await asyncio.wait_for(pausing, 5)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("change", ["pause", "resume", "set_limit", "deployment"])
+async def test_no_claim_overtakes_a_change_that_waits(client, conn, dsn, change):
+    """Claims of 16 busy workers overlap: a pause waited for 30 s and failed."""
+    await client.set_limit("service")  # without numbers: a claim locks no limit
+    spec = limited_task.spec
+    await client.store.publish_types(conn, [spec])
+    await client.enqueue_many(limited_task, [In()] * 2)
+    async with await psycopg.AsyncConnection.connect(dsn) as claiming:
+        assert len((await client.store.claim(claiming, ["limited"], "w", 30, 1)).tasks) == 1
+        changing = asyncio.create_task(
+            {
+                "pause": lambda: client.pause(task="limited"),
+                "resume": lambda: client.resume(task="limited"),
+                "set_limit": lambda: client.set_limit("service", running=9),
+                "deployment": lambda: publish(client, replace(spec, tags=("new",))),
+            }[change]()
+        )
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(changing), 0.1)
+        assert await client.store.claim(conn, ["limited"], "w", 30, 1) == Claim([], again=True)
+        await claiming.commit()
+        await asyncio.wait_for(changing, 5)
+
+
+@pytest.mark.postgres
+async def test_a_worker_that_starts_again_waits_for_no_claim(client, dsn):
+    await publish(client, sleep_task.spec)
+    await client.enqueue(sleep_task, In())
+    async with await psycopg.AsyncConnection.connect(dsn) as claiming:
+        assert len((await client.store.claim(claiming, ["sleep"], "w", 30, 1)).tasks) == 1
+        await asyncio.wait_for(publish(client, sleep_task.spec), 1)
+
+
+async def test_the_last_change_of_a_type_is_no_restart_of_a_worker(client, conn):
+    await publish(client, sleep_task.spec)
+    first = await client.store.get_task_type(conn, "sleep")
+    await publish(client, sleep_task.spec)
+    assert await client.store.get_task_type(conn, "sleep") == first
+    await publish(client, replace(sleep_task.spec, tags=("new",)))
+    assert (await client.store.get_task_type(conn, "sleep")).updated_at > first.updated_at
 
 
 @pytest.mark.postgres

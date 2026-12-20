@@ -324,6 +324,9 @@ any type with this tag, also of a type that is published later. Running tasks go
 argument ends this pause; a type starts again when neither its name nor one of its tags is paused. A name that
 no type has is accepted, with a warning in the log. `fronta pause` and `fronta resume` do the same.
 
+A change of a pause, of a limit, or of a task type by a deployment waits for the starts that have begun. Until it has
+finished, some milliseconds later, no worker starts another task, also of other types.
+
 ### Why a task waits
 
 `waiting` in `get_task` says what holds a queued task at this moment, and `stats()` says it for each type:
