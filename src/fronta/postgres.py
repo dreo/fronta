@@ -42,6 +42,7 @@ from fronta.model import (
     Executor,
     Hint,
     LimitRow,
+    PauseRow,
     Published,
     Reason,
     State,
@@ -243,7 +244,9 @@ SELECT jsonb_build_object(
             count(t.id) FILTER (WHERE t.parked AND t.state='queued') AS queued_parked,
             count(t.id) FILTER (WHERE t.state='running') AS running,
             extract(epoch FROM now() - min(t.run_at) FILTER (
-                WHERE t.state='queued' AND t.run_at <= now())) AS oldest_due_age_s
+                WHERE t.state='queued' AND t.run_at <= now())) AS oldest_due_age_s,
+            extract(epoch FROM now() - min(t.lease_until) FILTER (
+                WHERE t.state='running' AND t.lease_until < now())) AS lease_ended_s
         FROM fronta.task_types ty LEFT JOIN fronta.tasks t
             ON t.type=ty.name AND t.state IN ('queued','running') GROUP BY ty.name
     ) x), '[]'::jsonb),
@@ -310,10 +313,31 @@ ON CONFLICT (name) DO UPDATE SET rate = EXCLUDED.rate, per_s = EXCLUDED.per_s,
     burst = EXCLUDED.burst, running = EXCLUDED.running,
     running_per_key = EXCLUDED.running_per_key, updated_at = now()
 """)
+# The bucket was empty at `empty_at`, so it has its first token `per_s / rate` later. The bucket of
+# a new limit was never empty.
 _LIMITS = sql.SQL("""
-SELECT name, rate, per_s, burst, running, running_per_key, updated_at FROM fronta.limits
-ORDER BY name
+WITH named AS (
+    SELECT limit_name AS name, array_agg(name ORDER BY name) AS types
+    FROM fronta.task_types WHERE limit_name IS NOT NULL GROUP BY limit_name
+), busy AS MATERIALIZED (
+    SELECT ty.limit_name, t.limit_key, count(*) AS n
+    FROM fronta.tasks t JOIN fronta.task_types ty ON ty.name = t.type
+    WHERE t.state = 'running' AND ty.limit_name IS NOT NULL GROUP BY ty.limit_name, t.limit_key
+)
+SELECT name, l.rate, coalesce(l.per_s, 1), l.burst, l.running, l.running_per_key, l.updated_at,
+    l.per_s IS NOT NULL, coalesce(n.types, '{}'),
+    (SELECT coalesce(sum(b.n), 0)::bigint FROM busy b WHERE b.limit_name = name),
+    (SELECT count(*) FROM busy b WHERE b.limit_name = name AND b.limit_key IS NOT NULL
+        AND b.n >= l.running_per_key),
+    CASE WHEN l.rate IS NOT NULL THEN greatest(extract(epoch FROM l.updated_at),
+        extract(epoch FROM l.empty_at) + l.per_s / l.rate)::float8
+        - extract(epoch FROM clock_timestamp())::float8 END
+FROM fronta.limits l FULL JOIN named n USING (name) ORDER BY name
 """)
+_PAUSES = """
+SELECT CASE kind WHEN 'task' THEN name END, CASE kind WHEN 'tag' THEN name END, created_at
+FROM fronta.pauses ORDER BY kind, name
+"""
 
 _UNPARK_UNLIMITED = sql.SQL("""
 WITH returned AS (
@@ -913,9 +937,12 @@ class PostgresStore:
 
     async def limits(self, conn: Conn) -> list[LimitRow]:
         return [
-            LimitRow(name, rate, timedelta(seconds=per_s), *numbers)
-            for name, rate, per_s, *numbers in await (await conn.execute(_LIMITS)).fetchall()
+            LimitRow(name, rate, timedelta(seconds=per_s), *values)
+            for name, rate, per_s, *values in await (await conn.execute(_LIMITS)).fetchall()
         ]
+
+    async def pauses(self, conn: Conn) -> list[PauseRow]:
+        return [PauseRow(*rec) for rec in await (await conn.execute(_PAUSES)).fetchall()]
 
     async def unpark_unlimited(self, conn: Conn) -> dict[str, int]:
         return dict(await (await conn.execute(_UNPARK_UNLIMITED)).fetchall())

@@ -1,20 +1,20 @@
-"""FastAPI application: REST + MCP + dashboard, with bearer auth and a request body limit."""
+"""FastAPI application: REST, dashboard and MCP, with bearer auth and a request body limit."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import json
+import logging
 from importlib import resources
 from typing import TYPE_CHECKING
 
 import uvicorn
-from fastapi import FastAPI, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from mcp.server.transport_security import TransportSecuritySettings
 
 from fronta.errors import (
     ConfigurationError,
@@ -25,8 +25,7 @@ from fronta.errors import (
     TaskNotFound,
     UnknownTaskType,
 )
-from fronta.server.api import bearer_ok, router
-from fronta.server.mcp import make_mcp
+from fronta.server.api import bearer_ok, require_auth, router
 from fronta.server.service import Service
 
 if TYPE_CHECKING:
@@ -35,37 +34,13 @@ if TYPE_CHECKING:
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
     from fronta.client import Client
-    from fronta.config import Settings
+
+log = logging.getLogger(__name__)
 
 BODY_LIMIT_MARGIN = 64 * 1024
 """Bytes allowed on top of the payload cap for the JSON envelope around the input."""
 
-_LOOPBACK_HOSTS = ("127.0.0.1:*", "localhost:*", "[::1]:*")
-_LOOPBACK_ORIGINS = ("http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*")
-
-
-def transport_security(settings: Settings) -> TransportSecuritySettings | None:
-    """DNS-rebinding protection for the MCP endpoint: loopback plus the configured public names.
-
-    With nothing configured the MCP SDK's own defaults apply: loopback hosts only on a loopback
-    bind, no check on other binds. `FRONTA_SERVER_ALLOWED_HOSTS` / `_ORIGINS` add the names a
-    reverse proxy forwards (a bare host also matches any port) while keeping the check enabled.
-    """
-    hosts = settings.allowed_hosts()
-    origins = settings.allowed_origins()
-    if not hosts and not origins:
-        return None
-    allowed_hosts = list(_LOOPBACK_HOSTS)
-    for host in hosts:
-        allowed_hosts.append(host)
-        if not host.endswith(":*") and ":" not in host.rsplit("]", 1)[-1]:
-            allowed_hosts.append(f"{host}:*")
-    return TransportSecuritySettings(
-        enable_dns_rebinding_protection=True,
-        allowed_hosts=allowed_hosts,
-        allowed_origins=[*_LOOPBACK_ORIGINS, *origins],
-    )
-
+NO_MCP = "no MCP endpoint here: the server needs pip install 'fronta[mcp]'"
 
 _STATUS_BY_ERROR: dict[type[Exception], int] = {
     UnknownTaskType: 404,
@@ -169,13 +144,21 @@ def create_app(client: Client) -> FastAPI:
         msg = "FRONTA_SERVER_TOKEN is required: the server does not run without authentication"
         raise ConfigurationError(msg)
     service = Service(client)
-    mcp = make_mcp(service)
+    body_limit = settings.payload_cap + settings.progress_cap + BODY_LIMIT_MARGIN
+    try:
+        from fronta.server.mcp import make_mcp  # noqa: PLC0415  # the extra `mcp`
+    except ModuleNotFoundError as exc:
+        if (exc.name or "").partition(".")[0] != "mcp":
+            raise
+        mcp = None
+    else:
+        mcp, mcp_app = make_mcp(service, body_limit)
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await service.start()
         try:
-            async with mcp.session_manager.run():
+            async with contextlib.nullcontext() if mcp is None else mcp.session_manager.run():
                 yield
         finally:
             await service.stop()
@@ -197,18 +180,23 @@ def create_app(client: Client) -> FastAPI:
     async def dashboard() -> HTMLResponse:
         return HTMLResponse(page)
 
-    # The MCP app answers exactly `/mcp` (a `Mount("/mcp")` would redirect to `/mcp/`, which
-    # MCP clients do not follow), so it is the root fall-through behind the bearer gate.
-    mcp_app = mcp.streamable_http_app(
-        streamable_http_path="/mcp",
-        max_request_body_size=settings.payload_cap + settings.progress_cap + BODY_LIMIT_MARGIN,
-        transport_security=transport_security(settings),
-        host=settings.server_host,
-    )
-    app.mount("/", BearerGate(mcp_app, settings.server_token), name="mcp")
-    app.add_middleware(
-        BodyLimit, limit=settings.payload_cap + settings.progress_cap + BODY_LIMIT_MARGIN
-    )
+    if mcp is None:
+
+        @app.api_route(
+            "/mcp",
+            methods=["GET", "POST", "DELETE"],
+            dependencies=[Depends(require_auth)],
+            include_in_schema=False,
+        )
+        async def no_mcp() -> None:
+            raise HTTPException(404, NO_MCP)
+
+        log.info(NO_MCP)
+    else:
+        # The MCP app answers exactly `/mcp` (a `Mount("/mcp")` would redirect to `/mcp/`, which
+        # MCP clients do not follow), so it is the root fall-through behind the bearer gate.
+        app.mount("/", BearerGate(mcp_app, settings.server_token), name="mcp")
+    app.add_middleware(BodyLimit, limit=body_limit)
     return app
 
 

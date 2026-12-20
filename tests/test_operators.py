@@ -15,6 +15,7 @@ from fronta import (
     Reason,
     State,
     TaskNotFound,
+    TypeStats,
     Waiting,
     Worker,
     task,
@@ -22,6 +23,13 @@ from fronta import (
 from fronta.cli import main
 from tests.conftest import running_all, settle, wait_until
 from tests.workers import In, fail_task, sleep_task
+
+
+async def run_cli(dsn, *args):
+    result = await asyncio.to_thread(
+        CliRunner().invoke, main, args, env={"FRONTA_DSN": dsn}, prog_name="fronta"
+    )
+    return result.exit_code, result.output
 
 
 async def test_pause_survives_publish_and_other_types_drain(client, conn, run_worker):
@@ -163,23 +171,20 @@ async def test_an_operator_sets_limits_and_pauses_with_the_cli(client, conn, dsn
         del ctx, inp
 
     async def fronta(*args):
-        result = await asyncio.to_thread(
-            CliRunner().invoke, main, args, env={"FRONTA_DSN": dsn}, prog_name="fronta"
-        )
-        return result.exit_code, result.output
+        return await run_cli(dsn, *args)
 
     await client.store.publish_types(conn, [call.spec])
     assert await fronta("limit", "set", "webiste", "--rate", "50", "--running-per-key", "3") == (
         0,
-        "webiste: 50 starts in 1 s, burst 5; 3 running for each limit key"
-        " (used by: no task type so far)\n",
+        "webiste: 50 starts in 1 s, burst 5 (can start now); 3 running for each limit key"
+        " (now 0 full); used by: no task type so far\n",
     )
     code, text = await fronta("limit", "list")
     assert code == 0
-    assert "website: NOT SET, these task types wait: call" in text
+    assert "website: NOT SET, so its tasks wait; used by: call\n" in text
     assert await fronta("limit", "set", "website", "--rate", "600", "--per", "60") == (
         0,
-        "website: 600 starts in 60 s, burst 1 (used by: call)\n",
+        "website: 600 starts in 60 s, burst 1 (can start now); used by: call\n",
     )
     [_, website] = await client.limits()
     assert (website.rate, website.per) == (600, timedelta(seconds=60))
@@ -193,6 +198,57 @@ async def test_an_operator_sets_limits_and_pauses_with_the_cli(client, conn, dsn
     ):
         code, text = await fronta(*wrong)
         assert (code, "Error: " in text) == (2, True), text
+
+
+async def test_an_operator_finds_out_with_the_cli_what_happens(client, conn, dsn, run_worker):
+    await client.store.publish_types(conn, [replace(sleep_task.spec, tags=("external",))])
+    await client.pause(tag="external")
+    waits = await client.enqueue(sleep_task, In(), key="a\x1b[2Jb\nc")
+    async with run_worker(Worker(client, [fail_task])):
+        failed = await client.enqueue(fail_task, In(n=7))
+        await wait_until(lambda: _is(client, failed, State.FAILED))
+
+    code, text = await run_cli(dsn, "stats")
+    assert code == 0
+    [fail, sleep] = [line.split() for line in text.splitlines()[1:3]]
+    assert fail == ["fail", "0", "0", "0", "-", "-", "-", "-"]
+    assert sleep[:4] == ["sleep", "0", "1", "0"]
+    assert sleep[-3:] == ["paused", "-", "external"]
+    assert "paused: tag external, since " in text
+
+    code, text = await run_cli(dsn, "task", "get", str(failed))
+    assert code == 0
+    assert "reason: error\n" in text
+    assert "error.message: failing on purpose (7)\n" in text
+    assert "error.traceback:\n  Traceback (most recent call last):\n" in text
+    code, text = await run_cli(dsn, "task", "get", str(waits))
+    assert "waiting: paused\n" in text
+    assert "key:\n  a\N{REPLACEMENT CHARACTER}[2Jb\n  c\n" in text  # it cannot look like a field
+
+    code, text = await run_cli(dsn, "task", "list", "--limit", "1")
+    [_, row, more] = text.splitlines()
+    assert row.split()[:5] == [str(failed), "fail", "failed", "error", "1/1"]
+    assert more == f"more: --before {failed}"
+    code, text = await run_cli(dsn, "task", "list", "--before", str(failed), "--state", "queued")
+    assert [line.split()[0] for line in text.splitlines()] == ["id", str(waits)]
+    assert "\x1b" not in text
+    assert await run_cli(dsn, "task", "get", "999999") == (1, "Error: no task 999999\n")
+    code, _ = await run_cli(dsn, "task", "list", "--state", "wrong")
+    assert code == 2
+
+
+async def test_task_get_does_not_print_the_token_of_the_attempt(client, conn, dsn):
+    await client.store.publish_types(conn, [sleep_task.spec])
+    task_id = await client.enqueue(sleep_task, In())
+    [row] = (await client.store.claim(conn, ["sleep"], "w", 30, 1)).tasks
+    _, text = await run_cli(dsn, "task", "get", str(task_id))
+    assert "state: running" in text
+    assert str(row.token) not in text
+    assert "token" not in text
+
+
+async def _is(client, task_id, state):
+    return (await client.get_task(task_id)).state is state
 
 
 @pytest.mark.parametrize("terminal", [State.FAILED, State.CANCELLED])
@@ -260,20 +316,34 @@ async def test_stats_match_seeded_tasks_and_subscription_backlog(client, conn):
         await client.enqueue(sleep_task, In(), run_at=datetime.now(UTC) + timedelta(hours=1))
         await client.store.claim(conn, types=["sleep"], worker="stats", lease_s=30, count=2)
         result = await client.stats()
-    assert result["types"][0] | {"oldest_due_age_s": 0} == {
-        "type": "sleep",
-        "queued_due": 2,
-        "queued_scheduled": 1,
-        "running": 2,
-        "oldest_due_age_s": 0,
-        "tags": [],
-        "limit": None,
-        "waiting": None,
-        "queued_parked": 0,
-    }
-    assert result["types"][0]["oldest_due_age_s"] >= 0
-    assert result["subscriptions"][0]["backlog"] == 5
-    assert result["subscriptions"][0]["oldest_event_age_s"] >= 0
+    [sleep] = result.types
+    assert replace(sleep, oldest_due_age_s=0) == TypeStats(
+        type="sleep",
+        tags=[],
+        limit=None,
+        waiting=None,
+        queued_due=2,
+        queued_scheduled=1,
+        queued_parked=0,
+        running=2,
+        oldest_due_age_s=0,
+        lease_ended_s=None,
+    )
+    assert sleep.oldest_due_age_s >= 0
+    assert result.pauses == []
+    assert result.subscriptions[0].backlog == 5
+    assert result.subscriptions[0].oldest_event_age_s >= 0
+
+
+async def test_stats_tells_that_the_worker_of_a_running_task_is_gone(client, conn, dsn):
+    await client.store.publish_types(conn, [sleep_task.spec])
+    await client.enqueue(sleep_task, In())
+    await client.store.claim(conn, types=["sleep"], worker="gone", lease_s=0.2, count=1)
+    await asyncio.sleep(0.5)
+    [sleep] = (await client.stats()).types
+    assert 0.1 < sleep.lease_ended_s < 60
+    _, text = await run_cli(dsn, "stats")
+    assert "sleep: the worker of a running task is gone for " in text
 
 
 async def test_metadata_reaches_context_and_is_not_propagated(client, settings, run_worker):

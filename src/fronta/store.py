@@ -26,6 +26,7 @@ if TYPE_CHECKING:
         LimitRow,
         NewLimit,
         NewTask,
+        PauseRow,
         Published,
         State,
         TaskEvent,
@@ -162,7 +163,10 @@ class Store[TxT](Protocol):
     async def set_limit(self, tx: TxT, limit: NewLimit) -> None:
         """Create a limit or replace all its values. The used part of the rate stays used."""
 
-    async def limits(self, tx: TxT) -> list[LimitRow]: ...
+    async def limits(self, tx: TxT) -> list[LimitRow]:
+        """All limits by name, also those that a task type names and nobody has set."""
+
+    async def pauses(self, tx: TxT) -> list[PauseRow]: ...
 
     async def unpark_unlimited(self, tx: TxT) -> dict[str, int]:
         """Return up to 1000 parked tasks of types without a limit per key: type -> number."""
