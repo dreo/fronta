@@ -144,6 +144,11 @@ returns its id and never mutates it (a partial unique index enforces this; if th
 row finishes between the conflict and the lookup, the insert is retried). Once that task has
 finished, the same key enqueues a new one. It is not permanent idempotency.
 
+A call that raises has added nothing, with two exceptions: the call was cancelled, also by an
+`asyncio.timeout` around it, or the database did not answer to the commit (the connection broke, the disk
+hangs). Then nobody knows if its tasks are stored, so repeat it only if each task has a `key`. This is
+true for `enqueue`, `enqueue_many` and the end of a `transaction()`.
+
 `await client.enqueue_many(task, inputs, *, ...) -> list[int]` adds one task for each input in one commit,
 all or none, with the same options. It returns the ids in the order of the inputs, and tasks of one
 priority start in this order.
@@ -159,7 +164,7 @@ priority start in this order.
 - One call takes up to 256 MiB of inputs (UTF-8 bytes of their JSON, which the client holds in memory)
   and any number of them. Fronta cuts it into statements of 1,000 tasks or 4 MiB. For more, use several
   calls in one `client.transaction()`.
-- A call that fails adds nothing. To go on in the same transaction after an error, put the call in a
+- To go on in the same transaction after an error, put the call in a
   [savepoint](#transactions) of your own: after a call of one statement, PostgreSQL refuses all
   further statements, as after a failed `enqueue`. Only a call of several statements has a savepoint
   inside.
@@ -1135,8 +1140,13 @@ time, [as on PostgreSQL](#wake-up).
   ends or renews its lease. A `client.transaction()` takes the write lock at its begin.
 - Inside `async with client.transaction() as tx`, use `tx.enqueue`. A `client.enqueue` in the same asyncio
   task would wait for itself, so it raises `RuntimeError`.
-- A write that gets no lock within `FRONTA_STATEMENT_TIMEOUT_S` raises `sqlite3.OperationalError` with the
-  path and the reason. The same is true for a full disk. Workers go on when the cause has gone.
+- A write that has no lock or no end within `FRONTA_STATEMENT_TIMEOUT_S` raises `sqlite3.OperationalError`
+  with the path and the reason, and nothing of it is stored. The same is true for a full disk. Workers go on
+  when the cause has gone. Only a commit that has begun cannot be stopped: the call waits for it, as long
+  again, and then the error says that nobody knows if the write is stored.
+- A failed statement changes nothing, and the transaction can go on. But after an `INSERT OR ROLLBACK` that
+  ends the transaction, or a cancelled call in it, each further call in the `transaction()` block and its
+  end raise `sqlite3.OperationalError`, and nothing is stored.
 - Fronta calls SQLite only from its own threads, never on the event loop. Calls that wait at the same
   moment share one commit. Busy workers leave the lock free for a fifth of the time, so that your own
   connections get it within their usual 5 s.

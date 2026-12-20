@@ -35,14 +35,14 @@ _PARK_KEYS = 100
 _FINAL = {Reason.NON_RETRYABLE, Reason.INVALID_INPUT, Reason.INVALID_RESULT}
 
 # One statement adds the tasks and finds the owners of taken keys, so it is also complete on a
-# connection of the application. A key can come back as bytes there, so it always does.
+# connection of the application.
 _ENQUEUE = """
 INSERT INTO fronta_tasks (type, state, priority, max_attempts, metadata, created_at, run_at,
     key, limit_key, input)
 SELECT :type, 'queued', :priority, :max_attempts, :metadata, :now, coalesce(:run_at, :now), {task}
 ON CONFLICT (type, key) WHERE key IS NOT NULL AND state IN ('queued', 'running')
     DO UPDATE SET max_attempts = max_attempts  -- no index has this column: the cheapest change
-RETURNING id, CAST(key AS BLOB)
+RETURNING id, key
 """
 ENQUEUE = _ENQUEUE.format(task=":key, :limit_key, :input WHERE true")
 ENQUEUE_MANY = _ENQUEUE.format(
