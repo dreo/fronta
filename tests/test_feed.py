@@ -382,7 +382,7 @@ async def test_unsubscribe_waits_for_its_batch_without_blocking_other_subscripti
                         "SELECT EXISTS (SELECT 1 FROM pg_stat_activity"
                         " WHERE datname=current_database()"
                         " AND wait_event_type='Lock'"
-                        " AND query LIKE 'DELETE FROM fronta.subscriptions%')"
+                        " AND query LIKE 'SELECT fronta.unregister%')"
                     )
                 ).fetchone()
                 return row[0]
@@ -730,7 +730,7 @@ async def test_unsubscribe_during_backfill_leaves_no_orphans(client, conn, monke
                     await conn.execute(
                         "SELECT EXISTS (SELECT FROM pg_stat_activity "
                         "WHERE datname=current_database() AND wait_event_type='Lock' "
-                        "AND query LIKE 'DELETE FROM fronta.subscriptions%')"
+                        "AND query LIKE 'SELECT fronta.unregister%')"
                     )
                 ).fetchone()
             )[0]

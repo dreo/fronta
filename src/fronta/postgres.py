@@ -1531,8 +1531,4 @@ class PostgresStore(PostgresRuns):
         await conn.rollback()
 
     async def unregister(self, conn: Conn, name: str) -> None:
-        async with conn.transaction():
-            # Publishers and deliveries lock this registration before writing/locking events.
-            # Only this subscription is blocked; no old reader can insert after its deletion.
-            await conn.execute("DELETE FROM fronta.subscriptions WHERE name = %s", (name,))
-            await conn.execute("DELETE FROM fronta.events WHERE subscription = %s", (name,))
+        await conn.execute("SELECT fronta.unregister(%s)", (name,))
