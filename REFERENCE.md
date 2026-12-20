@@ -17,7 +17,7 @@ security model. Pre-1.0, minor versions may change any of it; see the [changelog
 - Non-goals: cron; workflows (no DAG engine, dependencies, automatic triggers, durable steps,
   suspend or signals); inline execution; priority aging; tenant fairness; task
   expiry; cancellation propagation to children; exactly-once external effects; global ordering;
-  non-PostgreSQL backends; non-Linux sandboxing; result streaming; multi-tenancy; Windows.
+  other databases than PostgreSQL and SQLite; non-Linux sandboxing; result streaming; multi-tenancy; Windows.
   Task and event tables are unpartitioned; retention deletes old rows in batches.
 
 ## Architecture
@@ -91,6 +91,9 @@ a module can create its client at import time; `dsn` replaces the DSN of the set
 - There is no global registry: `fronta.Worker(client, [...], lifespan=asynccontextmanager)` lists
   the accepted task types explicitly. The lifespan yields application resources (pools,
   clients), exposed to handlers as `ctx.state`. The worker opens the client and closes it again.
+- `await worker.run()` works until SIGTERM. `run(until_idle=True)`, for tests, returns when no task of its
+  types is open, also none that is scheduled or runs in another worker. It raises `ConfigurationError` if
+  only tasks of paused types or of limits that nobody has set remain.
 - On start, a worker checks the installed schema version, then publishes each definition to
   `task_types` (name, executor, JSON schemas, tags, limit name, fingerprint, paused) in one
   transaction. A pause of the name or of a tag holds from the publication on. The same name with a
@@ -634,7 +637,7 @@ at startup. Durations are seconds and must be finite; caps are bytes.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FRONTA_DSN` | — | PostgreSQL connection string; required wherever Fronta opens its own connections |
+| `FRONTA_DSN` | — | PostgreSQL connection string or [SQLite address](#sqlite); required wherever Fronta opens its own connections |
 | `FRONTA_CONCURRENCY` | 10 | attempts a worker runs at once (both executors) |
 | `FRONTA_POOL_SIZE` | 4 | ordinary connections of a client, and the most that its open `transaction()` blocks use in addition; renewals have a reserved connection |
 | `FRONTA_CONNECT_TIMEOUT_S` / `FRONTA_STATEMENT_TIMEOUT_S` | 10 / 30 | connection/readiness and statement deadlines; an operation without any answer ends after the sum of both, so a connection that falls silent cannot hang a worker or a client; your own statements in `transaction()` and `bind()` have only the limit of the server |
@@ -689,6 +692,60 @@ events table has an index on `created_at` so expiry checks never scan an unexpir
 
 `tasks_state_idx` does not contain succeeded tasks, because nearly all old tasks have succeeded. Your own
 query for another state uses it only if its text contains `state <> 'succeeded'`.
+
+### SQLite
+
+| Address | Database |
+|---|---|
+| `sqlite:///app.db` | a file, relative to the working directory |
+| `sqlite:////srv/app.db` | a file with an absolute path |
+| `sqlite://` | a temporary file of this client, for tests; it goes with the client |
+
+There is no `:memory:` mode and there are no parameters in the address. `fronta db init` or
+`await client.init()` creates the tables `fronta_tasks`, `fronta_limits` and others, also in a file that
+has the tables of your application. Workers, the server and the CLI take the same address. Psycopg is
+not imported. SQLite 3.37 or later is necessary.
+
+**What is different.** Tasks, limits, pauses, retries, leases and the server work as on PostgreSQL.
+`client.subscribe()` raises `ConfigurationError`. All processes must run on one machine, on a local
+disk. The file is in WAL mode: a backup needs `VACUUM INTO` or the backup call of SQLite, not a copy of
+the file while a process uses it.
+
+**One writer.** SQLite permits one write transaction at a time for the whole file:
+
+- Keep your own write transactions shorter than a third of the lease. During this time no task starts,
+  ends or renews its lease. A `client.transaction()` takes the write lock at its begin.
+- Inside `async with client.transaction() as tx`, use `tx.enqueue`. A `client.enqueue` in the same asyncio
+  task would wait for itself, so it raises `RuntimeError`.
+- A write that gets no lock within `FRONTA_STATEMENT_TIMEOUT_S` raises `sqlite3.OperationalError` with the
+  path and the reason. The same is true for a full disk. Workers go on when the cause has gone.
+- Fronta calls SQLite only from its own threads, never on the event loop. Calls that wait at the same
+  moment share one commit. Busy workers leave the lock free for 0.2 s of each second, so that your own
+  connections get it within their usual 5 s.
+
+**Commits.** A file uses `synchronous=FULL`: an answer means that the commit survives a power loss.
+`sqlite://` does not wait for the disk.
+
+**`tx.conn`** runs your SQL in the dialect of the database: `?` on SQLite, `%s` on PostgreSQL.
+`await tx.conn.execute(sql, params)` gives a cursor with `fetchone`, `fetchall` and `async for`.
+
+**`client.bind(conn)`** takes a `sqlite3.Connection`, an `aiosqlite.Connection` or the driver connection of a
+SQLAlchemy session over aiosqlite ([same lines](#transactions) as for PostgreSQL). The task commits with your
+transaction. In the default mode of these drivers the enqueue opens it. If a connection commits each
+statement by itself (`isolation_level=None`, `autocommit=True`), `bind` raises `ConfigurationError` before it
+writes; execute `BEGIN IMMEDIATE` first. Three traps:
+
+- If your transaction reads before it writes, begin it with `BEGIN IMMEDIATE`. Else the write fails with
+  "database is locked" when another process has written in between.
+- With an SQLAlchemy `AsyncConnection`, call `begin()` before you take the driver connection. Without it,
+  SQLAlchemy does not know about the transaction and its `commit()` does nothing.
+- A plain `sqlite3` connection blocks your event loop while it waits for the lock. If a
+  `client.transaction()` of the same process holds the lock, both wait until "database is locked".
+
+**Speed**, on a machine with much other work (fsync 9 ms): 500 to 800 tasks without work per second, the same
+with one and with four processes; 60 enqueues per second one after another, 2,500 at the same time; from
+the enqueue to the start 30 ms. An idle worker writes nothing and looks at the file every 50 ms (2% of a
+core).
 
 ### PostgreSQL configuration
 

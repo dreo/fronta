@@ -152,7 +152,9 @@ class File(NamedTuple):
                 db.close()
                 raise
         except sqlite3.Error as exc:
-            raise self.explained(exc) from exc
+            if _code(exc) in _UNAVAILABLE:
+                raise self.explained(exc) from exc
+            raise ConfigurationError(f"cannot open {self.path}: {exc}") from exc
         return db
 
     def explained(self, exc: Exception) -> Exception:

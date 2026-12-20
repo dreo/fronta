@@ -108,6 +108,12 @@ async def test_an_address_that_cannot_work_is_refused(address, message):
         await Client(address).init()
 
 
+async def test_a_file_of_something_else_is_refused(tmp_path):
+    (tmp_path / "app.db").write_text("no database, but the notes of somebody")
+    with pytest.raises(ConfigurationError, match=r"cannot open .*app.db: file is not a database"):
+        await Client(f"sqlite:///{tmp_path}/app.db").init()
+
+
 async def test_a_database_without_the_tables_says_how_to_create_them(tmp_path):
     async with Client(f"sqlite:///{tmp_path}/new.db") as client:
         with pytest.raises(ConfigurationError, match="run `fronta db init`"):
@@ -142,7 +148,7 @@ async def test_many_processes_can_create_the_tables_at_the_same_time(tmp_path):
         await client.enqueue(sleep_task, In())
 
 
-async def test_a_closed_client_leaves_no_thread_and_no_open_file(address, path):
+async def test_a_closed_client_leaves_no_thread_and_no_open_file(address, path, monkeypatch):
     def left() -> list[str]:
         found = [t.name for t in threading.enumerate() if t.name.startswith("fronta-sqlite")]
         for fd in Path("/proc/self/fd").iterdir():
@@ -159,14 +165,20 @@ async def test_a_closed_client_leaves_no_thread_and_no_open_file(address, path):
             await tx.enqueue(sleep_task, In())
         assert left()
     await wait_until(nothing_left)
-    for operation in (client.open, client.open, client.open):
-        opening = asyncio.create_task(operation())
-        for _ in range(3):
-            await asyncio.sleep(0)
-            opening.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await opening
-        await wait_until(nothing_left)
+    connect = File.connect
+
+    def slowly(self, limit_s):
+        time.sleep(0.2)
+        return connect(self, limit_s)
+
+    monkeypatch.setattr(File, "connect", slowly)
+    opening = asyncio.create_task(client.open())
+    for _ in range(3):  # again and again
+        await asyncio.sleep(0.02)
+        opening.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await opening
+    await wait_until(nothing_left)
 
 
 # ---------------------------------------------------------------------- the write lock

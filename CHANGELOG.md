@@ -37,6 +37,10 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - `reason` says why the last attempt ended: `error`, `non_retryable`, `invalid_input`,
   `invalid_result`, `timeout`, `shutdown`, `worker_lost` or `cancelled`. It is in `get_task`,
   `list_tasks`, events, REST, MCP, the dashboard and the column `fronta.tasks.reason`.
+- SQLite: `sqlite:///app.db` for small applications on one machine, also with several worker processes, and
+  `sqlite://` for tests. All operations except event subscriptions work as on PostgreSQL, and `bind`
+  takes connections of `sqlite3`, `aiosqlite` and SQLAlchemy. [Rules](REFERENCE.md#sqlite).
+- `Worker.run(until_idle=True)` ends when no task of this worker is open, for tests.
 - The settings `FRONTA_ATTEMPT_TIMEOUT_S` (3600) and `FRONTA_BACKOFF_S` (1) of the worker.
 
 ### Fixed
