@@ -308,7 +308,7 @@ INSERT INTO fronta.limits (name, rate, per_s, burst, running, running_per_key)
 VALUES (%(name)s, %(rate)s, %(per_s)s, %(burst)s, %(running)s, %(running_per_key)s)
 ON CONFLICT (name) DO UPDATE SET rate = EXCLUDED.rate, per_s = EXCLUDED.per_s,
     burst = EXCLUDED.burst, running = EXCLUDED.running,
-    running_per_key = EXCLUDED.running_per_key, updated_at = now()
+    running_per_key = EXCLUDED.running_per_key, updated_at = clock_timestamp()
 """)
 _LIMITS = sql.SQL("""
 SELECT name, rate, per_s, burst, running, running_per_key, updated_at FROM fronta.limits
@@ -926,7 +926,7 @@ class PostgresStore:
 
     async def unpark(self, conn: Conn, keys: list[tuple[str, str]]) -> dict[str, int]:
         types, limit_keys = [type for type, _ in keys], [key for _, key in keys]
-        cur = await conn.execute("SELECT * FROM fronta.unpark(%s, %s)", (types, limit_keys))
+        cur = await conn.execute("SELECT * FROM fronta.unpark(%s, %s, true)", (types, limit_keys))
         return dict(await cur.fetchall())
 
     async def stats(self, conn: Conn) -> dict[str, Any]:

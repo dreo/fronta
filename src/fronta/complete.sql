@@ -3,7 +3,8 @@
 -- has a token; a condition on the state would make the planner read the index of running tasks with
 -- all its dead entries.
 WITH outcomes AS ({outcomes}), locked AS (
-    SELECT t.id, c.token, c.kind, c.reason, c.data, CASE
+    SELECT t.id, c.token, c.kind, c.reason, c.data,
+        CASE WHEN c.kind = 'release' THEN t.started_at END AS unstarted, CASE
         WHEN c.kind = 'succeed' THEN 'succeeded'
         WHEN c.reason IN ('non_retryable', 'invalid_input', 'invalid_result') THEN 'failed'
         WHEN t.cancel_requested_at IS NOT NULL THEN 'cancelled'
@@ -28,12 +29,12 @@ UPDATE fronta.tasks t SET
     finished_at = CASE WHEN c.state <> 'queued' THEN now() END,
     token = NULL, lease_until = NULL
 FROM locked c WHERE t.id = c.id AND t.token = c.token
-RETURNING t.id, t.type, t.limit_key, t.state, t.attempt, t.reason, c.kind
+RETURNING t.id, t.type, t.limit_key, t.state, t.attempt, t.reason, c.unstarted
 ), published AS ({published}), limited AS MATERIALIZED (
-    SELECT a.id, a.type, a.limit_key, a.kind, ty.limit_name
+    SELECT a.id, a.type, a.limit_key, a.unstarted, ty.limit_name
     FROM applied a JOIN fronta.task_types ty ON ty.name = a.type WHERE ty.limit_name IS NOT NULL
 ), woken AS MATERIALIZED (
-    SELECT fronta.after_stop(array_agg(type), array_agg(limit_key), array_agg(kind = 'release')) AS limits
+    SELECT fronta.after_stop(array_agg(type), array_agg(limit_key), array_agg(unstarted)) AS limits
     FROM limited HAVING count(*) > 0
 )
 -- With the limit of the task, if waiting tasks can start under it now.

@@ -243,7 +243,8 @@ heartbeat, progress, a running cancellation request, pause/resume and purge do n
 
 - **Claim order** is best-effort among unlocked eligible rows: priority desc, `run_at` asc, id
   asc. A task that its limit does not permit now is skipped and does not block the tasks behind it.
-  Between task types that different workers claim at the same moment, the order is approximate.
+  A claim locks at most as many limits as it wants tasks, those with the best tasks first, so the order
+  between tasks of different limits is approximate.
 - **Dispatch:** each claim takes up to the worker's free slots and 256 rows, bounded by 512 KiB
   of stored input (`pg_column_size`); the first candidate is always admitted. The worker renews the
   leases of a claim whose answer took long. The last decision comes in the same step of the event
@@ -351,7 +352,8 @@ await client.set_limit(name, *, rate=None, per=timedelta(seconds=1), burst=None,
 - A task type has the limit of its last publication, also in workers that know an older definition.
 - `running` and `running_per_key` count valid leases, not live processes: a worker that stalled for
   longer than its lease can still execute until its next token check. `rate` counts claims, also those
-  of retries; a claimed task whose handler never started gives its start back.
+  of retries. A claimed task whose handler never started gives its start back, without the time since
+  its claim: at 50 per second, after 20 ms there is nothing left to give back.
 - A handler begins some milliseconds after its claim. So a service can see a few calls more than the
   rate permits: at 300 per second up to 8, at 50 at most one. If it counts strictly, use a lower rate.
 - A worker learns by polling that the rate permits the next task, so a start can be up to
@@ -386,8 +388,8 @@ How it works:
   run beside it. To start many short tasks under one limit, use workers with a high
   `FRONTA_CONCURRENCY`: one claim starts up to 256 tasks.
 - When a key has no free slot, a claim takes the waiting tasks of the key out of the queue index (column
-  `parked`), at most 1,000 in one claim. The end of a task returns as many tasks as the key has free
-  slots. So 100,000 waiting tasks of one customer cost the claims nothing. Each such task is
+  `parked`), at most 1,000 in one claim; then the claim ends, and the worker looks again. The end of a
+  task returns the next waiting task of the key, one for each type of the limit. So 100,000 waiting tasks of one customer cost the claims nothing. Each such task is
   written two times more, and with many types on one limit per key, more tasks than one return for each
   end: 5 types cost 5 kB of WAL for each task, 20 types 16 kB.
 - The reaper repairs what a completion cannot see, for example a limit that was changed with SQL. It logs

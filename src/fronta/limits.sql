@@ -27,21 +27,25 @@ $fronta$;
 -- order, the key is a range (>= and <=) and not an equality: then only the index of the keys fits. A
 -- cached plan read the queue index instead, 200,000 tasks of other keys for each completion.
 
--- Returns the first waiting tasks of these limit keys to the queue, for each type of the limit as many
--- as the key has free slots: no type can stop the others, also if it is paused or has no worker.
+-- Returns the first waiting tasks of these limit keys to the queue, for each type of the limit: no type
+-- can stop the others, also if it is paused or has no worker. A completion returns one for each attempt
+-- that it ended and looks at nothing else: another completion can end at the same moment, and neither
+-- sees what the other one frees or returns. The check returns only what is missing in the queue for the
+-- free slots of the key, so it finds nothing if all completions did their part.
 -- VOLATILE, so it sees the tasks that a claim has parked while the caller waited for its rows.
 -- clock_timestamp(), because such a task can be newer than the transaction of the caller.
-CREATE OR REPLACE FUNCTION fronta.unpark(p_types text[], p_keys text[])
+CREATE OR REPLACE FUNCTION fronta.unpark(p_types text[], p_keys text[], p_check boolean)
 RETURNS TABLE (limit_name text, returned bigint) LANGUAGE sql VOLATILE AS $fronta$
     WITH keys AS MATERIALIZED (
-        SELECT DISTINCT l.name, l.running_per_key, x.key
+        SELECT l.name, l.running_per_key, x.key, count(*) AS ended
         FROM unnest(p_types, p_keys) x(type, key) JOIN fronta.task_types ty ON ty.name = x.type
             JOIN fronta.limits l ON l.name = ty.limit_name
         WHERE x.key IS NOT NULL AND l.running_per_key IS NOT NULL
+        GROUP BY l.name, x.key
     ), free AS MATERIALIZED (
-        SELECT k.name, k.key, k.running_per_key - (
+        SELECT k.name, k.key, CASE WHEN NOT p_check THEN k.ended ELSE greatest(0, k.running_per_key - (
             SELECT count(*) FROM fronta.tasks r WHERE r.state = 'running' AND r.limit_key = k.key
-                AND r.type = ANY(ARRAY(SELECT s.name FROM fronta.task_types s WHERE s.limit_name = k.name))) AS slots
+                AND r.type = ANY(ARRAY(SELECT s.name FROM fronta.task_types s WHERE s.limit_name = k.name)))) END AS slots
         FROM keys k WHERE EXISTS (
             SELECT 1 FROM fronta.task_types ty CROSS JOIN LATERAL (
                 SELECT 1 FROM fronta.tasks q
@@ -53,14 +57,14 @@ RETURNS TABLE (limit_name text, returned bigint) LANGUAGE sql VOLATILE AS $front
             SELECT * FROM (
                 SELECT q.priority, q.run_at, q.id, q.parked FROM fronta.tasks q
                 WHERE q.type = ty.name AND q.limit_key = f.key AND q.state = 'queued' AND q.parked
-                ORDER BY q.priority DESC, q.run_at, q.id LIMIT greatest(0, f.slots) FOR UPDATE SKIP LOCKED) parked
+                ORDER BY q.priority DESC, q.run_at, q.id LIMIT f.slots FOR UPDATE SKIP LOCKED) parked
             UNION ALL
-            SELECT * FROM (  -- these are in the queue already
+            SELECT * FROM (  -- in the queue already
                 SELECT q.priority, q.run_at, q.id, q.parked FROM fronta.tasks q
-                WHERE q.type = ty.name AND q.limit_key >= f.key AND q.limit_key <= f.key
+                WHERE p_check AND q.type = ty.name AND q.limit_key >= f.key AND q.limit_key <= f.key
                     AND q.state = 'queued' AND NOT q.parked AND q.run_at <= (SELECT clock_timestamp())
-                ORDER BY q.limit_key, q.priority DESC, q.run_at, q.id LIMIT greatest(0, f.slots)) queued
-            ORDER BY priority DESC, run_at, id LIMIT greatest(0, f.slots)) q
+                ORDER BY q.limit_key, q.priority DESC, q.run_at, q.id LIMIT f.slots) queued
+            ORDER BY priority DESC, run_at, id LIMIT f.slots) q
         WHERE q.parked
     ), returned AS (
         UPDATE fronta.tasks SET parked = false WHERE id = ANY(ARRAY(SELECT h.id FROM heads h)) RETURNING type
@@ -68,22 +72,35 @@ RETURNS TABLE (limit_name text, returned bigint) LANGUAGE sql VOLATILE AS $front
     SELECT ty.limit_name, count(*) FROM returned r JOIN fronta.task_types ty ON ty.name = r.type GROUP BY ty.limit_name
 $fronta$;
 
--- Attempts of limited types have ended: gives back the tokens of those that never started, returns the
--- next tasks of their keys, and names the limits under which a waiting task can start now.
-CREATE OR REPLACE FUNCTION fronta.after_stop(p_types text[], p_keys text[], p_unstarted boolean[])
+-- Attempts of limited types have ended: returns the next tasks of their keys, and names the limits under
+-- which a waiting task can start now. `p_unstarted` has the time of the claim for each attempt that
+-- never started, else NULL: those give their tokens back.
+--
+-- A token is worth one interval of the rate. In the time since the claim, the bucket would perhaps have
+-- been full without this token, and then it would have lost that time: so `k` tokens give `k` intervals
+-- minus this time. Full intervals would permit more starts than the rate. After `set_limit`, the token
+-- had another worth: it gives nothing back.
+CREATE OR REPLACE FUNCTION fronta.after_stop(p_types text[], p_keys text[], p_unstarted timestamptz[])
 RETURNS text[] LANGUAGE plpgsql VOLATILE AS $fronta$
 BEGIN
-    IF true = ANY(p_unstarted) THEN
+    IF num_nonnulls(VARIADIC p_unstarted) > 0 THEN
         -- In the order of the names, or two batches could wait for each other.
         PERFORM 1 FROM fronta.limits l WHERE l.rate IS NOT NULL AND l.name = ANY(ARRAY(
             SELECT ty.limit_name FROM fronta.task_types ty WHERE ty.name = ANY(p_types))) ORDER BY l.name FOR UPDATE;
-        UPDATE fronta.limits l SET empty_at = l.empty_at - make_interval(secs => x.n * l.per_s / l.rate)
-        FROM (SELECT ty.limit_name, count(*) AS n FROM unnest(p_types, p_unstarted) u(type, unstarted)
-            JOIN fronta.task_types ty ON ty.name = u.type WHERE u.unstarted GROUP BY ty.limit_name) x
-        WHERE l.name = x.limit_name AND l.rate IS NOT NULL;
+        UPDATE fronta.limits l SET empty_at = l.empty_at - make_interval(secs => x.back)
+        FROM (
+            SELECT l.name, max(u.k * l.per_s / l.rate - extract(epoch FROM clock_timestamp() - u.claimed_at)) AS back
+            FROM (
+                SELECT ty.limit_name, u.claimed_at,
+                    row_number() OVER (PARTITION BY ty.limit_name ORDER BY u.claimed_at DESC) AS k
+                FROM unnest(p_types, p_unstarted) u(type, claimed_at) JOIN fronta.task_types ty ON ty.name = u.type
+                WHERE u.claimed_at IS NOT NULL
+            ) u JOIN fronta.limits l ON l.name = u.limit_name AND l.updated_at < u.claimed_at
+            GROUP BY l.name
+        ) x WHERE l.name = x.name AND x.back > 0;
     END IF;
     RETURN ARRAY(
-        SELECT u.limit_name FROM fronta.unpark(p_types, p_keys) u
+        SELECT u.limit_name FROM fronta.unpark(p_types, p_keys, false) u
         UNION
         SELECT l.name FROM fronta.limits l JOIN (
             SELECT ty.limit_name, count(*) AS n FROM unnest(p_types) u(type)
@@ -95,15 +112,15 @@ $fronta$;
 
 -- Why a queued task cannot start now; NULL: it waits only for a worker that has its type.
 CREATE OR REPLACE FUNCTION fronta.waiting(t fronta.tasks) RETURNS text LANGUAGE sql VOLATILE AS $fronta$
-    SELECT CASE WHEN t.state <> 'queued' THEN NULL WHEN t.run_at > now() THEN 'scheduled'
-        WHEN b.reason IN ('paused', 'limit_not_set') THEN b.reason
-        WHEN l.running_per_key <= (SELECT count(*) FROM fronta.tasks r
-            WHERE r.state = 'running' AND r.limit_key = t.limit_key
-                AND r.type = ANY(ARRAY(SELECT name FROM fronta.task_types WHERE limit_name = l.name))) THEN 'key_limit'
-        ELSE b.reason END
-    FROM fronta.task_types ty CROSS JOIN LATERAL fronta.blocked(ty) b(reason)
-        LEFT JOIN fronta.limits l ON l.name = ty.limit_name
-    WHERE ty.name = t.type
+    SELECT CASE WHEN t.state <> 'queued' THEN NULL WHEN t.run_at > now() THEN 'scheduled' ELSE (
+        SELECT CASE WHEN b.reason IN ('paused', 'limit_not_set') THEN b.reason
+            WHEN l.running_per_key <= (SELECT count(*) FROM fronta.tasks r
+                WHERE r.state = 'running' AND r.limit_key = t.limit_key
+                    AND r.type = ANY(ARRAY(SELECT name FROM fronta.task_types WHERE limit_name = l.name))) THEN 'key_limit'
+            ELSE b.reason END
+        FROM fronta.task_types ty CROSS JOIN LATERAL fronta.blocked(ty) b(reason)
+            LEFT JOIN fronta.limits l ON l.name = ty.limit_name
+        WHERE ty.name = t.type) END
 $fronta$;
 
 -- The truth behind `task_types.paused`.
