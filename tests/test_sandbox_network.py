@@ -45,6 +45,8 @@ class Web:
         self.requests: list[str] = []
         self.open = self.most = 0
         self.redirect = ""
+        self.answer = b""
+        """If set: this answer to each request, on a connection that stays open."""
         self.released = asyncio.Event()
 
     async def serve(self, reader, writer):
@@ -53,6 +55,9 @@ class Web:
         try:
             head = (await reader.readuntil(b"\r\n\r\n")).decode()
             self.requests.append(head)
+            while self.answer:
+                writer.write(self.answer)
+                self.requests.append((await reader.readuntil(b"\r\n\r\n")).decode())
             if head.startswith("GET /wait"):
                 await reader.read()  # until the other side ends
             if head.startswith("GET /hold"):
@@ -317,11 +322,12 @@ async def test_hostile_requests_reach_only_the_checked_target(client, run_worker
         f"GET http://{good}/1 HTTP/1.1\r\nHost: {bad}\r\nHOST: {bad}\r\n\r\n": "200",
         f"GET http://{good}/2 HTTP/1.1\r\n\r\nGET http://{bad}/ HTTP/1.1\r\n\r\n": "200",
         f"GET http://{good}/3 HTTP/1.1\r\nProxy-Authorization: x\r\nConnection: a\r\n\r\n": "200",
+        f"GET http://{good}?@{bad}/ HTTP/1.1\r\n\r\n": "200",
         f"GET http://{good}/ HTTP/1.1\r\nHost : {bad}\r\n\r\n": "400",
+        f"GET http://{good}/ HTTP/1.1\r\nHost: {bad}\n\n": "400",
         f"GET http://{good}/ HTTP/1.1\r\nX: 1\r\n Host: {bad}\r\n\r\n": "400",
         f"GET http://{good}/ HTTP/1.1\r\nX: 1\nHost: {bad}\r\n\r\n": "400",
         f"GET http://{good}@{bad}/ HTTP/1.1\r\n\r\n": "400",
-        f"GET http://{good}?@{bad}/ HTTP/1.1\r\n\r\n": "400",
         f"GET / HTTP/1.1\r\nHost: {bad}\r\n\r\n": "400",
         f"GET https://{good}/ HTTP/1.1\r\n\r\n": "400",
         f"GET ftp://{good}/ HTTP/1.1\r\n\r\n": "400",
@@ -341,8 +347,49 @@ for request in {list(requests)!r}:
     assert answers == requests
     tail = "Connection: close\r\n\r\n"
     assert web.requests == [
-        f"GET /{number} HTTP/1.1\r\nHost: {good}\r\n{tail}" for number in (1, 2, 3)
+        f"GET /{path} HTTP/1.1\r\nHost: {good}\r\n{tail}" for path in (1, 2, 3, f"?@{bad}/")
     ]
+
+
+async def test_a_server_that_keeps_the_connection_open_gets_no_request_for_another_host(
+    client, run_worker, web, other
+):
+    """The client used the connection again, and the request went with its cookies to `web`."""
+    web.answer = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
+    code = f"""
+import http.client
+connection = http.client.HTTPConnection("127.0.0.1", 3128, timeout=5)
+for url in ("http://{web.address}/", "http://{other.address}/"):
+    connection.request("GET", url, headers={{"Cookie": "secret"}})
+    answer = connection.getresponse()
+    print(answer.status, answer.read()[:5])
+"""
+    row = await run_code(client, run_worker, code, [web.address])
+    assert row.result["stdout"].splitlines() == ["200 b'hello'", "403 b'Front'"]
+    assert len(web.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("answer", "passed"),
+    [
+        (
+            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: <a>\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nKeep-Alive: 5\r\nX: 1\r\n\r\nConnection: body",
+            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: <a>\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nX: 1\r\n\r\nConnection: body",
+        ),
+        ("HTTP/1.0 200 OK\nX: 1\n\nbody", "HTTP/1.0 200 OK\nConnection: close\r\nX: 1\n\nbody"),
+        ("no HTTP", "no HTTP"),
+        ("x" * 200_000, "x" * 200_000),
+    ],
+    ids=["interim answers", "lines without CR", "no head", "no end of the head"],
+)
+async def test_only_the_head_of_an_answer_changes(client, run_worker, web, answer, passed):
+    web.answer = answer.encode()
+    code = f"{ASK}\nprint(ask('GET http://{web.address}/ HTTP/1.1\\r\\n\\r\\n'), end='')"
+    row = await run_code(client, run_worker, code, [web.address])
+    assert row.state is State.SUCCEEDED, row.error
+    assert row.result["stdout"] == passed
 
 
 # -------------------------------------------------------------------------------- limits

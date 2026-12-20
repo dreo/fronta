@@ -45,6 +45,10 @@ _HELPER_TIMEOUT_S = 30.0
 _REQUEST = re.compile(r"([A-Za-z-]+) ([!-~]+) (HTTP/1\.[01])")
 _HEADER = re.compile(r"([!#$%&'*+.^_`|~0-9A-Za-z-]+):[^\x00\r\n]*")
 _HOP_HEADERS = {"host", "connection", "proxy-connection", "proxy-authorization", "keep-alive"}
+_ANSWER_HOP_HEADERS = re.compile(
+    rb"\n(?:proxy-)?(?:connection|keep-alive):[^\n]*(?=\n)", re.IGNORECASE
+)
+_MAX_INTERIM = 10
 
 # Only a process with one thread can enter a namespace; the worker has many. The helper first enters
 # the user namespace that owns the network (0xB701 is NS_GET_USERNS), which gives it the right to do
@@ -135,9 +139,11 @@ class _RefusedError(Exception):
         self.problem = problem
 
 
-def _parse(head: str) -> tuple[str, bytes]:
+def _parse(head: bytes) -> tuple[str, bytes]:
     """The target (`host:port`) of a request, and what the target must get first."""
-    request, *headers = head.split("\r\n")
+    if not head.endswith(b"\r\n\r\n"):
+        raise _RefusedError("400 Bad Request", "the proxy got a malformed header")
+    request, *headers = head[:-4].decode("latin-1").split("\r\n")
     words = _REQUEST.fullmatch(request)
     if words is None:
         raise _RefusedError("400 Bad Request", "the proxy got something that is not HTTP/1.1")
@@ -148,8 +154,11 @@ def _parse(head: str) -> tuple[str, bytes]:
     if scheme.lower() != "http":
         problem = "the proxy needs CONNECT or a request like 'GET http://host/path'"
         raise _RefusedError("400 Bad Request", problem)
-    host, _, path = rest.partition("/")
-    lines = [f"{method} /{path} {version}", f"Host: {host}"]
+    host = re.split("[/?]", rest, maxsplit=1)[0]
+    path = rest.removeprefix(host)
+    if not path.startswith("/"):  # http://host?query
+        path = f"/{path}"
+    lines = [f"{method} {path} {version}", f"Host: {host}"]
     for line in headers:
         header = _HEADER.fullmatch(line)
         if header is None:
@@ -160,6 +169,13 @@ def _parse(head: str) -> tuple[str, bytes]:
     lines += ["Connection: close", "", ""]
     has_port = host.rpartition(":")[2].isdigit()
     return host if has_port else f"{host}:80", "\r\n".join(lines).encode("latin-1")
+
+
+def _end_of_head(data: bytearray, start: int) -> int:
+    """The place after the empty line, or -1. Some servers end their lines without CR."""
+    lines = (b"\n\r\n", b"\n\n")
+    ends = [at + len(line) for line in lines if (at := data.find(line, start)) >= 0]
+    return min(ends, default=-1)
 
 
 class Proxy:
@@ -216,6 +232,11 @@ class Proxy:
             try:
                 async with asyncio.timeout(_HEAD_TIMEOUT_S):
                     head, rest = await self._read_head(client)
+                if not head:
+                    if len(rest) <= _MAX_HEAD:  # the client ended first
+                        return
+                    problem = "the proxy got a request with too long headers"
+                    raise _RefusedError("431 Request Header Fields Too Large", problem)
                 target, first = _parse(head)
                 upstream = await self._connect(target)
             except _RefusedError as refused:
@@ -228,22 +249,42 @@ class Proxy:
                 await loop.sock_sendall(upstream, first + rest)
                 async with asyncio.TaskGroup() as both:  # if one side breaks, both end
                     both.create_task(self._copy(client, upstream))
-                    both.create_task(self._copy(upstream, client))
+                    both.create_task((self._copy_answer if first else self._copy)(upstream, client))
 
-    async def _read_head(self, client: socket.socket) -> tuple[str, bytes]:
-        data = bytearray()
-        end = -1
-        while end < 0:
-            if len(data) > _MAX_HEAD:
-                problem = "the proxy got a request with too long headers"
-                raise _RefusedError("431 Request Header Fields Too Large", problem)
-            chunk = await self._receive(client)
+    async def _copy_answer(self, upstream: socket.socket, client: socket.socket) -> None:
+        """Tell the client that the connection ends after this answer.
+
+        A server can keep it open although the request says `Connection: close`. The client would
+        then use it for its next request, which can be for another host, and the proxy does not
+        read it: it would go to this server.
+        """
+        loop, rest = asyncio.get_running_loop(), b""
+        for _ in range(_MAX_INTERIM):
+            head, rest = await self._read_head(upstream, rest)
+            if not head.startswith(b"HTTP/1.1 1") or head.startswith(b"HTTP/1.1 101"):
+                break
+            await loop.sock_sendall(client, head)  # 100 Continue, 103 Early Hints: more follows
+        else:
+            head = b""
+        if head.startswith(b"HTTP/1."):
+            status, _, headers = _ANSWER_HOP_HEADERS.sub(b"", head).partition(b"\n")
+            head = status + b"\nConnection: close\r\n" + headers
+        await loop.sock_sendall(client, head + rest)
+        await self._copy(upstream, client)
+
+    async def _read_head(self, sock: socket.socket, start: bytes = b"") -> tuple[bytes, bytes]:
+        """The head of a message that begins with `start`, and what came after the head.
+
+        No head (b"") if the other side ends before its end, or if it is too long.
+        """
+        data, seen = bytearray(start), 0
+        while (end := _end_of_head(data, seen)) < 0:
+            chunk = b"" if len(data) > _MAX_HEAD else await self._receive(sock)
             if not chunk:
-                raise ConnectionResetError
-            seen = max(0, len(data) - 3)
+                return b"", bytes(data)
+            seen = max(0, len(data) - 2)
             data += chunk
-            end = data.find(b"\r\n\r\n", seen)
-        return data[:end].decode("latin-1"), bytes(data[end + 4 :])
+        return bytes(data[:end]), bytes(data[end:])
 
     async def _connect(self, target: str) -> socket.socket:
         try:
