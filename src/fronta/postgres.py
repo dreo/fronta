@@ -56,7 +56,7 @@ from fronta.model import (
     Waiting,
 )
 from fronta.postgres_runs import PostgresRuns
-from fronta.silence import Connection
+from fronta.silence import GIVE_UP_LIMIT_S, Connection
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
@@ -773,8 +773,9 @@ class PostgresStore(PostgresRuns):
             await hints.close(immediate=immediate)
         finally:
             self._open = None
-            for pool in (reserved, workflow, long, short):
-                await pool.close()
+            pools = (reserved, workflow, long, short)
+            # The limit is for tries to connect, which a silent server does not answer.
+            await asyncio.gather(*(pool.close(timeout=1.0) for pool in pools))
 
     async def init(self) -> None:
         async with await self._connect("fronta-init") as conn:
@@ -805,7 +806,11 @@ class PostgresStore(PostgresRuns):
         return self.settings.connect_timeout_s + self.settings.statement_timeout_s
 
     @contextlib.asynccontextmanager
-    async def short(self) -> AsyncIterator[Conn]:
+    async def short(self, *, fresh: bool = False) -> AsyncIterator[Conn]:
+        if fresh:
+            async with await self._connect("fronta-client") as conn:
+                yield conn
+            return
         async with self._connections.short.connection() as conn:
             conn.answer_limit_s = self._answer_limit_s
             yield conn
@@ -831,8 +836,10 @@ class PostgresStore(PostgresRuns):
                 conn.answer_limit_s = None
                 try:
                     yield conn
-                finally:
-                    conn.answer_limit_s = self._answer_limit_s
+                except BaseException:
+                    conn.answer_limit_s = GIVE_UP_LIMIT_S  # only the rollback follows
+                    raise
+                conn.answer_limit_s = self._answer_limit_s
                 await _require_transaction(conn)
 
     def join(self, conn: Any) -> Conn:  # noqa: ANN401  # the driver connection of the application

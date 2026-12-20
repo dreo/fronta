@@ -310,7 +310,7 @@ heartbeat, progress, a running cancellation request, pause/resume and purge do n
 - **Completions** use one fenced batch statement of at most 256 distinct ids: written
   immediately when idle, coalesced while a write is in flight, with no collection timer.
   Attempts keep their slots and renewal ownership until the outcome has a definitive answer;
-  connection failures retry idempotently.
+  connection failures retry idempotently, in a shutdown only for a limited time.
 - **Ambiguous claim responses** (the connection dropped after the claim may have committed)
   trigger a release of exactly the rows with the token of this claim, before the next claim. The
   release waits for a claim that the database still runs. Only a claim that the database begins
@@ -321,12 +321,19 @@ heartbeat, progress, a running cancellation request, pause/resume and purge do n
   fail the token check and it stops its task.
 - **Graceful shutdown** (SIGTERM/SIGINT): stop claiming (a claim that lands after the signal is
   released, never started), wait up to the grace period, stop the remaining tasks and end their
-  attempts as `shutdown`. The worker exits only once every fenced transition has
-  a definitive answer, so an unreachable database delays the exit rather than losing a recorded
-  outcome. A second signal skips the grace period and, after the stop protocol's own timeouts,
-  abandons a still-stuck transition to the reaper. Cancelling `Worker.run()` acts the same way.
-  An essential background loop (listener, renewals, reaper, purger, watchdog tick) that ends
-  with an unexpected error shuts the worker down gracefully with exit status 71.
+  attempts as `shutdown`. A second signal skips the grace period. Cancelling `Worker.run()` acts the
+  same way.
+- **Shutdown without a database:** the worker repeats its last writes until 5 s after the grace
+  period (after a second signal: for 5 s), also on new connections, so a database that comes back in
+  this time gets them. Then the worker gives up, logs one error line that names the tasks whose
+  outcome it did not store, and exits with status 72. Their leases end, and another worker repeats
+  these tasks or ends them as `worker_lost`. The same holds for a claim whose answer got lost. It can
+  have taken no task at all, so status 72 can also come from an idle worker.
+- **Longest stop:** about 15 s after the grace period, also without a database, plus the time that
+  the stopped tasks need to end (at most `FRONTA_GRACE_S` + 6 × `FRONTA_KILL_TIMEOUT_S`). A name
+  server that does not answer can add the timeout of the system's resolver.
+- **Background loops:** an essential one (listener, renewals, reaper, purger, watchdog tick) that
+  ends with an unexpected error shuts the worker down gracefully with exit status 71.
 - **Retention:** every worker purges terminal tasks with `finished_at` older than `retention_s`
   in batches, and unacknowledged feed rows of the same age with a warning per subscription.
   Concurrent purges skip locked rows.
@@ -1116,7 +1123,9 @@ on the same device, and a host that swaps heavily cannot certify performance.
 - Deterministic bad results (cycles, nesting beyond 200 levels, unstorable text) fail without
   retry; unencodable exception text is sanitized, so the outcome is always recorded.
 - Run workers under a supervisor: exit status 70 means a handler ignored cancellation or blocked
-  the event loop for a lease, 71 that an essential background loop died.
+  the event loop for a lease, 71 that an essential background loop died, 72 that the database did
+  not confirm every outcome before the end of a shutdown. Let the supervisor wait longer than the
+  [longest stop](#lifecycle) before it kills the worker.
 - The limits for memory and CPU time count for a whole sandbox only if the worker has its own
   cgroup ([table](#limits-of-a-sandbox)).
 

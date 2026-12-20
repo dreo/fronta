@@ -45,7 +45,7 @@ from fronta.model import Claim, Completion, Hint, Reason, State
 from fronta.workflow import workflow_name
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
     from pathlib import Path
     from uuid import UUID
 
@@ -64,11 +64,18 @@ EXIT_LOOP_FAILED = 71
 """Exit status when an essential background loop (listener, reaper, purger, watchdog tick) died
 of an unexpected error: the worker shut down in order and leaves the restart to its supervisor."""
 
+EXIT_NOT_STORED = 72
+"""Exit status when the database did not confirm every outcome before the end of the shutdown."""
+
 _WARN_INTERVAL_S = 60.0
 """Pause between two warnings about work that waits for a workflow class."""
 
 _TRANSITION_RETRY_S = 1.0
 _TRANSITION_RETRY_MAX_S = 10.0
+_LAST_WRITES_S = 5.0
+"""A shutdown repeats the writes that fail until this time after the grace period."""
+_LAST_TRY_S = 2.0
+"""An outcome that comes even later gets one try of this length."""
 _WATCHDOG_TICK_S = 0.5
 _BUSY_RETRY_S = 0.01
 """Another worker held a limit for the few milliseconds of its claim."""
@@ -423,7 +430,8 @@ class Attempt:
             Completion(self.row.id, self.token, kind, reason, data)
         )
         if outcome is None:
-            self.ctx.log.warning("%s rejected: token no longer valid", reason or kind)
+            if not self.worker._not_stored:  # else the last line of the worker names the task
+                self.ctx.log.warning("%s rejected: token no longer valid", reason or kind)
         else:
             self.ctx.log.info("%s -> %s", reason or kind, outcome)
 
@@ -528,6 +536,14 @@ class Worker[StateT]:
         self._stopping = asyncio.Event()
         self.started = asyncio.Event()
         self._immediate = asyncio.Event()
+        self._ends = math.inf  # time (monotonic) when a shutdown gives up on the database
+        self._tries: set[asyncio.Timeout] = set()
+        self._silent = False  # the last try in the shutdown got no answer
+        self._no_answer: tuple[type[Exception], ...] = (
+            TimeoutError,
+            *client.store.TEMPORARY_ERRORS,
+        )
+        self._not_stored: list[str] = []
         self._exit_code = 0
         self._last_tick = time.monotonic()
         self._background_stop = threading.Event()
@@ -542,11 +558,40 @@ class Worker[StateT]:
     def request_shutdown(self) -> None:
         """Begin a graceful shutdown; a second call skips the grace wait."""
         self._signals += 1
-        if self._signals > 1:
-            self._immediate.set()
+        self._stop(immediate=self._signals > 1)
         log.info("shutdown requested (%s)", "immediate" if self._immediate.is_set() else "graceful")
+
+    def _stop(self, *, immediate: bool) -> None:
+        if immediate:
+            self._immediate.set()
         self._stopping.set()
         self._wake.set()
+        grace_s = 0 if immediate else self.settings.grace_s
+        self._ends = min(self._ends, time.monotonic() + grace_s + _LAST_WRITES_S)
+        for limit in self._tries:
+            self._limit_try(limit)
+
+    def _limit_try(self, limit: asyncio.Timeout) -> None:
+        """In a shutdown, one try gets half of the time that is left.
+
+        Its connection can be dead although the database is back; the next try takes a new one.
+        """
+        if self._stopping.is_set() and not limit.expired():
+            half = (self._ends - time.monotonic()) / 2
+            limit.reschedule(asyncio.get_running_loop().time() + max(_LAST_TRY_S, half))
+
+    @contextlib.asynccontextmanager
+    async def _one_try(self) -> AsyncIterator[Any]:
+        """`store.short()` for a claim or an outcome, which a shutdown can cut short."""
+        async with asyncio.timeout(None) as limit:
+            self._tries.add(limit)
+            self._limit_try(limit)
+            try:
+                async with self.client.store.short(fresh=self._silent) as tx:
+                    yield tx
+            finally:
+                self._tries.discard(limit)
+                self._silent = limit.expired()
 
     async def run(self) -> int:
         self.worker_id = sandbox.worker_id()
@@ -581,7 +626,16 @@ class Worker[StateT]:
         """Finish owned cleanup even if the caller cancels run() repeatedly."""
         await self._completions.close()
         self.client._listeners.discard(self._on_hint)
-        await self.client.close(immediate=self._immediate.is_set())
+        if self._not_stored:
+            self._exit_code = self._exit_code or EXIT_NOT_STORED
+            log.error(
+                "the database did not confirm before the end of the shutdown: %s. After the end of"
+                " their leases, another worker repeats these tasks or ends them as worker_lost",
+                "; ".join(self._not_stored),
+            )
+        # Hints would wait 5 s more for a database that does not answer.
+        dropped = self._immediate.is_set() or bool(self._not_stored)
+        await self.client.close(immediate=dropped)
         log.info("worker %s stopped (exit %s)", self.worker_id, self._exit_code)
         if self._exit_code == EXIT_FATAL:
             # An uncooperative coroutine also blocks event-loop teardown.
@@ -590,13 +644,9 @@ class Worker[StateT]:
 
     async def _write_completions(self, completions: list[Completion]) -> dict[int, State]:
         store = self.client.store
-        # After a second signal, a task that never started gets one try to go back. An outcome gets
-        # the whole time of the stop protocol.
-        unstarted = all(c.kind == "release" for c in completions)
+        ids = ", ".join(str(c.id) for c in completions)
         applied = await self._fenced_write(
-            "completion batch",
-            lambda tx: store.complete(tx, completions),
-            abort=self._immediate if unstarted else None,
+            f"the outcome of task(s) {ids}", lambda tx: store.complete(tx, completions)
         )
         return {task.id: task.state for task in applied or ()}
 
@@ -688,15 +738,15 @@ class Worker[StateT]:
             await self._claim_loop()
             await self._drain()
             if self._deliveries is not None and deliveries is not None:
-                # The tasks that just ended are the last news. The rest is for other workers.
+                # The tasks that just ended are the last news, often at the end of the grace period.
+                # The rest is for other workers.
                 self._deliveries.stop()
-                await self._wait_all({deliveries}, self.settings.grace_s, stop_on_immediate=True)
+                left_s = self._ends - time.monotonic()
+                await self._wait_all({deliveries}, left_s, stop_on_immediate=True)
         except BaseException:
             # Cancelled (or a controller bug): the attempts still belong to this worker. Settle
             # them like an immediate shutdown before the resources they need go away.
-            self._stopping.set()
-            self._immediate.set()
-            self._wake.set()
+            self._stop(immediate=True)
             await self._drain()
             raise
         finally:
@@ -716,21 +766,19 @@ class Worker[StateT]:
     async def _drain(self) -> None:
         """Let running attempts finish within the grace period, then stop and settle the rest.
 
-        Settling means each attempt's stop protocol (grace, kill) plus its fenced transition. A
-        graceful shutdown waits for the transition without a deadline: only the database can hold
-        it, and a completed attempt is never left unrecorded. A second signal skips the handler
-        grace, waits out the stop protocol, then cancels whatever is still unsettled (a
-        cancelled controller still kills its sandbox on the way out) before the worker exits.
+        Settling means each attempt's stop protocol (grace, kill) plus its fenced transition, which
+        gives up at `_ends` if the database is gone. A second signal skips the handler grace, waits
+        out both, then cancels whatever is still unsettled (a cancelled controller still kills its
+        sandbox on the way out) before the worker exits.
         """
-        settings = self.settings
         if self._decisions is not None:
             self._decisions.stop()
         pending = {a.task for a in self.attempts.values() if a.task is not None}
         if pending and not self._immediate.is_set():
-            log.info(
-                "waiting up to %.0fs for %d running attempt(s)", settings.grace_s, len(pending)
-            )
-            await self._wait_all(pending, settings.grace_s, stop_on_immediate=True)
+            # From the signal on: without a database, the claim loop can end late.
+            left_s = max(0.0, self._ends - _LAST_WRITES_S - time.monotonic())
+            log.info("waiting up to %.0fs for %d running attempt(s)", left_s, len(pending))
+            await self._wait_all(pending, left_s, stop_on_immediate=True)
         for attempt in list(self.attempts.values()):
             attempt.stop(Reason.SHUTDOWN)
         if self._decisions is not None:
@@ -745,8 +793,8 @@ class Worker[StateT]:
             await self._wait_all(pending, self._stop_budget_s(), stop_on_immediate=False)
         pending = {a.task for a in self.attempts.values() if a.task is not None}
         if pending:
-            left = sorted(a.row.id for a in self.attempts.values())
-            log.error("immediate shutdown abandoned unsettled attempt(s): %s", left)
+            left = ", ".join(str(a.row.id) for a in self.attempts.values())
+            self._not_stored.append(f"the outcome of task(s) {left}, which did not end")
             for task in pending:
                 task.cancel()
             await self._wait_all(pending, self._stop_budget_s(), stop_on_immediate=False)
@@ -826,7 +874,7 @@ class Worker[StateT]:
         store, lease_s = self.client.store, self.settings.lease_s
         workflows = sorted(self.workflows)
         try:
-            async with store.short() as tx:
+            async with self._one_try() as tx:
                 claim = await store.claim(
                     tx, types, self.worker_id, lease_s, count, workflows=workflows, token=token
                 )
@@ -834,11 +882,11 @@ class Worker[StateT]:
             if attempts and not attempts[0].fresh:
                 log.warning("claim took %.1fs; renewing its leases", time.monotonic() - claimed_at)
                 await self._renew_attempts(attempts)
-        except store.TEMPORARY_ERRORS:
+        except self._no_answer:
             await self._release_claim(token)
             return Claim([])
         except asyncio.CancelledError:
-            self._immediate.set()  # one try
+            self._stop(immediate=True)
             await self._release_claim(token)
             raise
         except store.ERRORS as exc:
@@ -860,39 +908,40 @@ class Worker[StateT]:
         """The answer of a claim got lost: its tasks run nowhere, but have a lease."""
         store = self.client.store
         await self._fenced_write(
-            "release of a lost claim",
+            "the return of a claim whose answer got lost",
             lambda tx: store.release_claim(tx, token),
-            abort=self._immediate,
         )
 
     async def _fenced_write(
-        self,
-        what: str,
-        op: Callable[[Any], Awaitable[list[Applied]]],
-        *,
-        abort: asyncio.Event | None = None,
+        self, what: str, op: Callable[[Any], Awaitable[list[Applied]]]
     ) -> list[Applied] | None:
         """Repeat a write until the database gives a definitive answer, then announce it.
 
         A task that is missing in the answer has another owner now: the reaper acted while the
-        database was unreachable. Any other error is a bug and is logged, not retried. `abort`
-        (an immediate shutdown) permits only one try and cuts a retry sleep short; cancellation ends
-        it at once.
+        database was unreachable. Any other error is a bug and is logged, not retried. A shutdown
+        repeats it only until `_ends` and leaves the rest to the reaper.
         """
         store = self.client.store
         delay = _TRANSITION_RETRY_S
         while True:
             try:
-                async with store.short() as tx:
+                async with self._one_try() as tx:
                     applied = await op(tx)
-            except store.TEMPORARY_ERRORS as exc:
-                log.warning("%s failed (%s); retrying in %.0fs", what, exc, delay)
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for((abort or asyncio.Event()).wait(), delay)
-                if abort is not None and abort.is_set():
-                    log.error("%s abandoned by an immediate shutdown", what)
+            except self._no_answer as exc:
+                if time.monotonic() >= self._ends:
+                    self._not_stored.append(what)
                     return None
-                delay = min(delay * 2, _TRANSITION_RETRY_MAX_S)
+                if self._stopping.is_set():
+                    delay = _TRANSITION_RETRY_S
+                log.warning(
+                    "%s is not stored (%s); retrying in %.0fs", what, str(exc) or "no answer", delay
+                )
+                if self._stopping.is_set():
+                    await asyncio.sleep(delay)
+                else:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(self._stopping.wait(), delay)
+                    delay = min(delay * 2, _TRANSITION_RETRY_MAX_S)
             except store.ERRORS:
                 log.exception("%s failed permanently; left to the reaper", what)
                 return None
@@ -911,6 +960,8 @@ class Worker[StateT]:
         task = attempt.task
         if task is not None and not task.cancelled() and task.exception() is not None:
             attempt.ctx.log.error("attempt controller crashed", exc_info=task.exception())
+        if attempt.lost and not attempt._storing and self._stopping.is_set():
+            self._not_stored.append(f"the outcome of task(s) {attempt.row.id}, whose lease is lost")
         if attempt.fatal:
             log.critical("handler of task %s ignored cancellation; exiting", attempt.row.id)
             self._exit_code = EXIT_FATAL
