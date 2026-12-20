@@ -277,3 +277,23 @@ async def test_workers_that_share_types_do_not_hide_rows_from_each_other(client,
         for worker, connection in (("one", busy), ("two", conn)):
             rows = (await client.store.claim(connection, worker=worker, **args)).tasks
             assert [row.id for row in rows] == [ids.pop(0), ids.pop(0)]
+
+
+async def test_a_claim_keeps_the_order_while_another_one_holds_the_best_task(client, conn, dsn):
+    await publish(client, conn, sleep_task, fail_task)
+    best = await client.enqueue(sleep_task, In(), priority=9)
+    await client.enqueue(sleep_task, In(), priority=1)
+    second = await client.enqueue(fail_task, In(), priority=5)
+    args = {"types": ["sleep", "fail"], "worker": "w", "lease_s": 30, "count": 1}
+    async with await psycopg.AsyncConnection.connect(dsn) as busy:
+        assert [r.id for r in (await client.store.claim(busy, **args)).tasks] == [best]
+        assert [r.id for r in (await client.store.claim(conn, **args)).tasks] == [second]
+
+
+async def test_a_claim_finds_tasks_behind_many_that_others_hold(client, conn, dsn):
+    await publish(client, conn, sleep_task)
+    ids = [await client.enqueue(sleep_task, In()) for _ in range(60)]
+    async with await psycopg.AsyncConnection.connect(dsn) as busy:
+        await busy.execute("SELECT 1 FROM fronta.tasks WHERE id = ANY(%s) FOR UPDATE", (ids[:55],))
+        claim = await client.store.claim(conn, ["sleep"], "w", 30, 2)
+        assert [r.id for r in claim.tasks] == ids[55:57]

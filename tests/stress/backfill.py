@@ -17,7 +17,6 @@ from collections import defaultdict
 import psycopg
 
 from fronta import Client, Worker, postgres
-from fronta.client import LOOK_S
 from fronta.model import NewTask
 from tests.conftest import running_all, wait_until
 from tests.stress.__main__ import (
@@ -66,14 +65,18 @@ async def feed_backfill_soak(conn, settings, seed_value, *, seconds=6):
         tg.create_task(produce())
         await asyncio.sleep(random.Random(seed_value).uniform(1, 4))  # noqa: S311  # seeded timing
         async with current.subscribe("fanin", backfill=True) as feed:
+            silent = 0
             while True:
-                last = complete.is_set()  # then longer than one look: a hint can come too early
                 try:
-                    batch = await asyncio.wait_for(anext(feed), 2 * LOOK_S if last else 0.5)
+                    batch = await asyncio.wait_for(anext(feed), 0.5)
                 except TimeoutError:
-                    if last:
+                    silent += 1
+                    if complete.is_set() and (
+                        submitted <= {event.id for event in delivered} or silent >= 20
+                    ):
                         break
                     continue
+                silent = 0
                 delivered.extend(batch.events)
                 await batch.ack()
 
@@ -167,7 +170,7 @@ async def contend(conn, client):
             client.settings.dsn, application_name="backfill-blocker"
         ) as holder,
     ):
-        await client.store.enqueue(holder, NewTask("held", "{}"))
+        await client.store.enqueue(holder, NewTask("held", "{}"), notify=True)
         began = time.monotonic()
         client.store._backfill_blockers = timed
         try:

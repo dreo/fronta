@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -428,12 +427,9 @@ async def _waiting(client, task_id):
 
 
 async def test_a_rate_holds_over_several_workers_and_is_used(client, conn, settings):
-    starts = []
-
     @task("call", input=In, limit="service")
     async def call(ctx, inp):
         del ctx, inp
-        starts.append(time.monotonic())
 
     await client.set_limit("service", rate=40, burst=4)
     await client.store.publish_types(conn, [call.spec])
@@ -441,10 +437,12 @@ async def test_a_rate_holds_over_several_workers_and_is_used(client, conn, setti
     fleet = [Worker(Client(settings=settings), [call]) for _ in range(4)]
     async with running_all(fleet):
         await wait_until(lambda: batch_all_done(conn, ids), timeout=15)
-    starts.sort()
+    # The limit counts the claims. A handler starts a little later, and not always equally late.
+    cur = await conn.execute("SELECT started_at FROM fronta.tasks ORDER BY started_at")
+    starts = [started_at.timestamp() for (started_at,) in await cur.fetchall()]
     for first, start in enumerate(starts):
         for n, later in enumerate(starts[first:], 1):
-            # 50 ms: a handler starts a little later than its task, and not always equally late.
+            # 50 ms: `started_at` is the begin of the claim, and the claim counts a little later.
             assert n <= 4 + 40 * (later - start + 0.05), (first, n, later - start)
     assert starts[-1] - starts[0] < 4  # 76 tasks after the burst need 1.9 s
 
@@ -457,10 +455,9 @@ async def test_tasks_wait_until_somebody_sets_their_limit(client, run_worker, ca
             await wait_until(lambda: _succeeded(client, other))
             row = await client.get_task(task_id)
             assert (row.state, row.waiting) == (State.QUEUED, Waiting.LIMIT_NOT_SET)
-            types = {t["type"]: t for t in (await client.stats())["types"]}
-            assert types["limited"]["limit"] == "service"
-            assert types["limited"]["waiting"] == "limit_not_set"
-            assert (types["sleep"]["limit"], types["sleep"]["waiting"]) == (None, None)
+            types = {t.type: t for t in (await client.stats()).types}
+            assert (types["limited"].limit, types["limited"].waiting) == ("service", row.waiting)
+            assert (types["sleep"].limit, types["sleep"].waiting) == (None, None)
             await client.set_limit("service", running=1)
             await wait_until(lambda: _succeeded(client, task_id), timeout=3)
     warnings = [r.message for r in caplog.records if "nobody has set" in r.message]
@@ -474,9 +471,10 @@ async def _succeeded(client, task_id):
 
 
 async def test_a_task_says_why_it_waits(client, conn):
-    await client.store.publish_types(conn, [limited_task.spec])
     later = datetime.now(UTC) + timedelta(hours=1)
     scheduled = await client.enqueue(limited_task, In(), run_at=later, limit_key="a")
+    assert await _waiting(client, scheduled) is Waiting.SCHEDULED
+    await client.store.publish_types(conn, [limited_task.spec])
     first = await client.enqueue(limited_task, In(), limit_key="a")
     second = await client.enqueue(limited_task, In(), limit_key="a")
     third = await client.enqueue(limited_task, In(), limit_key="b")
@@ -601,6 +599,86 @@ async def test_a_claim_takes_nothing_out_while_a_task_of_the_key_ends(client, co
     assert [r.id for r in await batch_claims(client, conn, types=["limited"])] == [waiting]
 
 
+async def test_two_completions_at_the_same_moment_return_two_tasks(client, conn, dsn):
+    """Neither sees the other one. A new task is in the queue, so each thinks that it is enough."""
+    await client.set_limit("service", running_per_key=2)
+    await client.store.publish_types(conn, [limited_task.spec])
+    for _ in range(2):
+        await client.enqueue(limited_task, In(), limit_key="k")
+    running = await batch_claims(client, conn, types=["limited"])
+    waiting = await client.enqueue(limited_task, In(), limit_key="k")
+    assert await batch_claims(client, conn, types=["limited"]) == []  # parks it
+    new = await client.enqueue(limited_task, In(), limit_key="k", priority=1)
+    async with await psycopg.AsyncConnection.connect(dsn) as other:
+        assert await settle(client, other, running[0], "succeed") is State.SUCCEEDED
+        assert await settle(client, conn, running[1], "succeed") is State.SUCCEEDED
+        await other.commit()
+    assert [r.id for r in await batch_claims(client, conn, types=["limited"])] == [new, waiting]
+    assert await client._return_parked() == 0
+
+
+async def test_a_completion_during_the_check_returns_its_task(client, conn, dsn):
+    """The check finds nothing to return, so it must not hold the task that the completion needs."""
+    await client.set_limit("service", running_per_key=2)
+    await client.store.publish_types(conn, [limited_task.spec])
+    for _ in range(2):
+        await client.enqueue(limited_task, In(), limit_key="k")
+    running = await batch_claims(client, conn, types=["limited"])
+    waiting = [await client.enqueue(limited_task, In(), limit_key="k") for _ in range(2)]
+    assert await batch_claims(client, conn, types=["limited"]) == []  # parks them
+    assert await settle(client, conn, running[0], "succeed") is State.SUCCEEDED
+    async with await psycopg.AsyncConnection.connect(dsn) as checking:
+        [key] = await client.store.check_limits(checking)
+        assert await client.store.unpark(checking, [key]) == {}
+        assert await settle(client, conn, running[1], "succeed") is State.SUCCEEDED
+        await checking.commit()
+    assert [r.id for r in await batch_claims(client, conn, types=["limited"])] == waiting
+
+
+async def test_a_claim_with_many_full_keys_takes_nothing_before_a_better_task(client, conn):
+    """At 100 keys it stops. It must not go on with the tasks behind them."""
+    definitions = [task(name, input=In, limit=name)(_nothing) for name in ("x", "y")]
+    await client.store.publish_types(conn, [d.spec for d in (*definitions, sleep_task)])
+    for definition in definitions:
+        await client.set_limit(definition.limit, running_per_key=1)
+        for priority in (9, 8):
+            for i in range(100):
+                await client.store.enqueue(
+                    conn,
+                    NewTask(definition.name, "{}", limit_key=str(i), priority=priority),
+                )
+            if priority == 9:
+                started = await batch_claims(client, conn, count=100, types=[definition.name])
+                assert len(started) == 100
+    best = await client.enqueue(definitions[0], In(), limit_key="free", priority=1)
+    await client.enqueue(sleep_task, In())
+    args = {"types": ["x", "y", "sleep"], "worker": "w", "lease_s": 30, "count": 1}
+    assert await client.store.claim(conn, **args) == Claim([], again=True)
+    cur = await conn.execute("SELECT count(*) FROM fronta.tasks WHERE parked")
+    assert 1 <= (await cur.fetchone())[0] <= 100  # fewer if its time was over first
+    claim = Claim([], again=True)
+    while claim.again and not claim.tasks:
+        claim = await client.store.claim(conn, **args)
+    assert [r.id for r in claim.tasks] == [best]
+
+
+async def test_a_claim_locks_no_more_limits_than_it_wants_tasks(client, conn, dsn):
+    """Also if the best task of each limit cannot start, because its key is full."""
+    names = ["x", "y", "z"]
+    for name in names:
+        definition = task(name, input=In, limit=name)(_nothing)
+        await client.set_limit(name, running_per_key=1)
+        await client.store.publish_types(conn, [definition.spec])
+        for key in ("full", "full", "free"):
+            await client.enqueue(definition, In(), limit_key=key)
+        assert len(await batch_claims(client, conn, count=1, types=[name])) == 1
+    args = {"types": names, "worker": "w", "lease_s": 30, "count": 1}
+    async with await psycopg.AsyncConnection.connect(dsn) as busy:
+        assert len((await client.store.claim(busy, **args)).tasks) == 1
+        for _ in range(2):
+            assert len((await client.store.claim(conn, **args)).tasks) == 1
+
+
 async def test_a_claim_under_one_limit_does_not_delay_the_others(client, conn, dsn):
     definitions = [task(f"of {name}", input=In, limit=name)(_nothing) for name in ("x", "y")]
     ids = []
@@ -688,6 +766,53 @@ async def test_an_attempt_that_never_started_gives_its_start_back(client, conn):
     assert await _claim(client, conn) is None  # this one did start
 
 
+async def _days_pass(conn, days):
+    async with conn.transaction():
+        for change in (
+            "UPDATE fronta.limits SET empty_at = empty_at - %s, updated_at = updated_at - %s",
+            "UPDATE fronta.tasks SET started_at = started_at - %s, lease_until = lease_until + %s",
+        ):
+            await conn.execute(change, [timedelta(days=days)] * 2)
+
+
+async def _unstarted(client, conn, *, burst):
+    """One claimed task of a limit with one start per day, and many that wait."""
+    await client.set_limit("service", rate=1, per=timedelta(days=1), burst=burst)
+    await client.store.publish_types(conn, [limited_task.spec])
+    for _ in range(20):
+        await client.enqueue(limited_task, In())
+    return await _claim(client, conn)
+
+
+async def test_a_late_return_of_a_start_gives_no_second_one(client, conn):
+    unstarted = await _unstarted(client, conn, burst=1)
+    await _days_pass(conn, 1.1)
+    assert len(await batch_claims(client, conn, types=["limited"])) == 1
+    assert await settle(client, conn, unstarted, "release") is State.QUEUED
+    assert await batch_claims(client, conn, types=["limited"]) == []
+
+
+async def test_a_returned_start_is_worth_less_after_the_bucket_was_nearly_full(client, conn):
+    """Without it, the full bucket would have lost the half day until the next claims."""
+    unstarted = await _unstarted(client, conn, burst=5)
+    await _days_pass(conn, 0.5)
+    assert len(await batch_claims(client, conn, types=["limited"])) == 4
+    assert await settle(client, conn, unstarted, "release") is State.QUEUED
+    started = []
+    for days in (0.001, 0.5, 0.5):
+        await _days_pass(conn, days)
+        started.append(len(await batch_claims(client, conn, types=["limited"])))
+    assert started == [1, 0, 1]  # at most 5 + rate * t from the first four on
+
+
+async def test_a_start_from_before_set_limit_does_not_come_back(client, conn):
+    unstarted = await _unstarted(client, conn, burst=1)
+    await client.set_limit("service", rate=1, per=timedelta(days=10))  # a start is worth more now
+    assert await settle(client, conn, unstarted, "release") is State.QUEUED
+    await _days_pass(conn, 1)
+    assert await batch_claims(client, conn, types=["limited"]) == []
+
+
 @pytest.mark.parametrize(
     "values",
     [
@@ -718,3 +843,26 @@ async def test_limits_shows_what_was_set(client):
     assert (a.name, a.rate, a.burst, a.running, a.running_per_key) == ("a", None, None, None, None)
     assert (b.name, b.rate, b.per, b.burst) == ("b", 600, timedelta(minutes=1), 1)
     assert (b.running, b.running_per_key) == (None, 2)  # the second call replaced all values
+
+
+async def test_limits_shows_the_use_now_and_the_limits_that_nobody_has_set(client, conn):
+    @task("call", input=In, limit="website")
+    async def call(ctx, inp):
+        del ctx, inp
+
+    await client.set_limit("service", rate=1, per=timedelta(hours=1), burst=3, running_per_key=2)
+    await client.set_limit("unused", running=1)
+    await client.store.publish_types(conn, [limited_task.spec, call.spec])
+    service, unused, website = await client.limits()
+    assert (service.types, service.running_now, service.full_keys) == (["limited"], 0, 0)
+    assert service.next_start_s <= 0
+    assert (unused.is_set, unused.types, unused.next_start_s) == (True, [], None)
+    assert (website.is_set, website.types, website.updated_at) == (False, ["call"], None)
+    for key in ("a", "a", "b"):
+        await client.enqueue(limited_task, In(), limit_key=key)
+        assert await _claim(client, conn) is not None
+    [service, *_] = await client.limits()
+    assert (service.running_now, service.full_keys) == (3, 1)  # only `a` has two
+    assert 3500 < service.next_start_s <= 3600  # the burst of 3 is used, so one hour for the next
+    await client.enqueue(limited_task, In(), limit_key="c")
+    assert await _claim(client, conn) is None

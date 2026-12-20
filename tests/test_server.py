@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import subprocess
+import sys
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
@@ -14,12 +18,12 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import BaseModel
 
-from fronta import Client, Reason, Settings, State, Worker, task
+from fronta import Client, Reason, Settings, State, Worker, __version__, task
 from fronta.model import NewTask
 from fronta.server import create_app
 from fronta.server.service import Service
 from tests.conftest import FAST, free_port, serve, wait_until
-from tests.workers import sleep_task, timed_task
+from tests.workers import limited_task, sleep_task, timed_task
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -91,6 +95,11 @@ async def test_requests_without_a_valid_token_get_401(server):
             ("GET", "/api/v1/tasks"),
             ("GET", "/api/v1/tasks/1"),
             ("POST", "/api/v1/tasks/1/cancel"),
+            ("POST", "/api/v1/pause"),
+            ("POST", "/api/v1/resume"),
+            ("GET", "/api/v1/limits"),
+            ("POST", "/api/v1/limits"),
+            ("GET", "/api/v1/stats"),
         ]:
             response = await anon.request(method, path, json={})
             assert response.status_code == 401, path
@@ -99,8 +108,11 @@ async def test_requests_without_a_valid_token_get_401(server):
         assert wrong.status_code == 401
         basic = await anon.get("/api/v1/task-types", headers={"Authorization": f"Basic {TOKEN}"})
         assert basic.status_code == 401
-        # The dashboard and its assets stay public.
-        assert (await anon.get("/")).status_code == 200
+        # The dashboard and its assets stay public. They tell nothing about the system.
+        page = await anon.get("/")
+        assert page.status_code == 200
+        assert "sleep" not in page.text
+        assert __version__ not in page.text
         assert (await anon.get("/static/alpine.min.js")).status_code == 200
 
 
@@ -294,8 +306,11 @@ async def test_mcp_tools_mirror_the_rest_operations(client, server):
             "pause",
             "resume",
             "requeue",
+            "limits",
+            "set_limit",
             "stats",
         ]
+        assert all(t.input_schema["additionalProperties"] is False for t in tools.tools)
         types = await session.call_tool("list_task_types", {})
         assert not types.is_error
         assert types.structured_content["result"][0]["name"] == "sleep"
@@ -342,6 +357,11 @@ async def test_mcp_tools_mirror_the_rest_operations(client, server):
                 "timezone",
             ),
             ("list_tasks", {"state": "bogus"}, "invalid state"),
+            ("list_tasks", {"key": "a\x00b"}, "InvalidInput"),
+            # A wrong name is never ignored: this task would start without its limit.
+            ("enqueue", {"type": "sleep", "input": {}, "limitkey": "customer"}, "limitkey"),
+            ("list_tasks", {"status": "queued"}, "status"),
+            ("stats", {"type": "sleep"}, "type"),
         ]:
             result = await session.call_tool(name, args)
             assert result.is_error, name
@@ -368,8 +388,7 @@ async def test_dashboard_serves_the_shell_and_alpine(server):
         assert "text/html" in page.headers["content-type"]
         assert 'x-data="dashboard()"' in page.text
         assert 'data-testid="token-input"' in page.text
-        assert "authRequired" not in page.text
-        assert "/api/v1/tasks" in page.text
+        assert "x-html" not in page.text  # the data of tasks is untrusted
         alpine = await anon.get("/static/alpine.min.js")
         assert alpine.status_code == 200
         assert "javascript" in alpine.headers["content-type"]
@@ -541,7 +560,7 @@ async def test_mcp_behind_a_reverse_proxy_accepts_the_configured_names_only(prox
 
 @pytest.mark.usefixtures("published")
 async def test_operator_rest_operations_and_metadata(api):
-    assert (await api.post("/task-types/sleep/pause")).json() == {"paused": True}
+    assert (await api.post("/pause", json={"task": "sleep"})).json() == {"paused_types": ["sleep"]}
     assert (await api.get("/task-types")).json()[0]["paused"]
     created = await api.post(
         "/tasks", json={"type": "sleep", "input": {}, "metadata": {"trace": "rest"}}
@@ -552,10 +571,14 @@ async def test_operator_rest_operations_and_metadata(api):
     assert (await api.post(f"/tasks/{task_id}/requeue")).status_code == 409
     await api.post(f"/tasks/{task_id}/cancel")
     assert (await api.post(f"/tasks/{task_id}/requeue")).json()["state"] == "queued"
-    assert (await api.post("/task-types/sleep/resume")).json() == {"paused": False}
-    counts = (await api.get("/stats")).json()
-    assert counts["types"][0]["queued_due"] == 1
-    assert (await api.post("/task-types/absent/pause")).status_code == 404
+    now = (await api.get("/stats")).json()
+    assert (now["types"][0]["queued_due"], now["types"][0]["waiting"]) == (1, "paused")
+    assert [(p["task"], p["tag"]) for p in now["pauses"]] == [("sleep", None)]
+    assert (await api.post("/resume", json={"task": "sleep"})).json() == {"paused_types": []}
+    assert (await api.get("/stats")).json()["pauses"] == []
+    assert (await api.post("/pause", json={"task": "absent"})).status_code == 404
+    for wrong in ({}, {"task": "sleep", "tag": "external"}, {"type": "sleep"}, {"task": 1}):
+        assert (await api.post("/pause", json=wrong)).status_code == 422, wrong
     assert (await api.post("/tasks/999999/requeue")).status_code == 404
     huge = await api.post(
         "/tasks", json={"type": "sleep", "input": {}, "metadata": "x" * (64 * 1024)}
@@ -566,9 +589,44 @@ async def test_operator_rest_operations_and_metadata(api):
 async def test_a_resume_tells_that_a_tag_still_holds_the_type(client, conn, api):
     await client.store.publish_types(conn, [replace(sleep_task.spec, tags=("external",))])
     await client.pause(tag="external")
-    assert (await api.post("/task-types/sleep/resume")).json() == {"paused": True}
-    await client.resume(tag="external")
-    assert (await api.post("/task-types/sleep/resume")).json() == {"paused": False}
+    still = await api.post("/resume", json={"task": "sleep"})
+    assert still.json() == {"paused_types": ["sleep"]}
+    over = await api.post("/resume", json={"tag": "external"})
+    assert over.json() == {"paused_types": []}
+
+
+async def test_limits_through_rest(client, conn, api):
+    await client.store.publish_types(conn, [limited_task.spec])
+    [service] = (await api.get("/limits")).json()
+    assert (service["name"], service["is_set"], service["types"]) == ("service", False, ["limited"])
+    values = {"rate": 600, "per": 60, "running_per_key": 2}
+    service = (await api.post("/limits", json={"name": "service", **values})).json()
+    assert service.items() >= {**values, "is_set": True, "burst": 1, "running": None}.items()
+    assert (await api.get("/limits")).json()[0].items() >= values.items()
+    for wrong in (
+        {"running": 1},
+        {"name": "service", "parallel": 1},
+        {"name": "service", "running": "1"},
+        {"name": "service", "running": True},
+        {"name": "service", "running": 0},
+        {"name": "service", "burst": 5},
+        {"name": "service", "rate": 1, "per": 0},
+        {"name": "service", "rate": 1, "per": 1e300},
+        {"name": "a\x00b", "running": 1},
+    ):
+        response = await api.post("/limits", json=wrong)
+        assert response.status_code == 422, (wrong, response.text)
+    assert (await api.get("/limits")).json()[0].items() >= values.items()
+
+
+@pytest.mark.usefixtures("published")
+async def test_an_unknown_or_wrong_filter_is_422(api):
+    response = await api.get("/tasks", params={"status": "failed"})
+    assert response.status_code == 422
+    assert response.json()["detail"] == "unknown query parameters: status"
+    assert (await api.get("/stats", params={"type": "sleep"})).status_code == 422
+    assert (await api.get("/tasks", params={"key": "a\x00b"})).status_code == 422
+    assert (await api.get("/tasks", params={"key": "a", "limit": 1})).status_code == 200
 
 
 @pytest.mark.usefixtures("published")
@@ -581,7 +639,16 @@ async def test_operator_mcp_operations_and_metadata(server):
         await session.initialize()
         names = {t.name for t in (await session.list_tools()).tools}
         assert {"pause", "resume", "requeue", "stats"} <= names
-        assert not (await session.call_tool("pause", {"type": "sleep"})).is_error
+        paused = await session.call_tool("pause", {"task": "sleep"})
+        assert paused.structured_content == {"paused_types": ["sleep"]}
+        assert (await session.call_tool("pause", {"type": "sleep"})).is_error
+        values = {"name": "service", "running": 3}
+        limit = await session.call_tool("set_limit", values)
+        assert limit.structured_content.items() >= values.items()
+        assert (await session.call_tool("set_limit", {**values, "parallel": 3})).is_error
+        assert (await session.call_tool("set_limit", {**values, "running": 0})).is_error
+        shown = await session.call_tool("limits", {})
+        assert shown.structured_content["result"][0].items() >= values.items()
         created = await session.call_tool(
             "enqueue", {"type": "sleep", "input": {}, "metadata": {"trace": "mcp"}}
         )
@@ -591,10 +658,54 @@ async def test_operator_mcp_operations_and_metadata(server):
         assert (await session.call_tool("requeue", {"id": task_id})).is_error
         await session.call_tool("cancel", {"id": task_id})
         assert not (await session.call_tool("requeue", {"id": task_id})).is_error
-        assert not (await session.call_tool("resume", {"type": "sleep"})).is_error
+        assert not (await session.call_tool("resume", {"task": "sleep"})).is_error
         assert not (await session.call_tool("stats", {})).is_error
         assert (
             await session.call_tool(
                 "enqueue", {"type": "sleep", "input": {}, "metadata": "x" * (64 * 1024)}
             )
         ).is_error
+
+
+def _fronta_without(package: str, *args: str) -> list[str]:
+    """`fronta` in an environment where `package` is not installed."""
+    program = f"import sys; sys.modules[{package!r}] = None; from fronta.cli import main; main()"
+    return [sys.executable, "-c", program, *args]
+
+
+@pytest.mark.parametrize("package", ["fastapi", "uvicorn"])
+def test_without_its_packages_the_server_names_the_extra(package):
+    done = subprocess.run(  # noqa: S603  # our own command
+        _fronta_without(package, "server"), capture_output=True, text=True, timeout=60, check=False
+    )
+    message = "Error: the Fronta server needs pip install 'fronta[server]'\n"
+    assert (done.returncode, done.stderr) == (1, message)
+
+
+@pytest.mark.usefixtures("client")
+async def test_a_server_without_the_extra_mcp_serves_the_rest(dsn):
+    port = free_port()
+    env = {**os.environ, "FRONTA_DSN": dsn, "FRONTA_SERVER_TOKEN": TOKEN}
+    command = _fronta_without("mcp", "server", "--port", str(port))
+    process = subprocess.Popen(command, env=env, stderr=subprocess.PIPE)  # noqa: S603
+    try:
+        bearer = {"Authorization": f"Bearer {TOKEN}"}
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", headers=bearer) as http:
+
+            async def answers():
+                try:
+                    return (await http.get("/")).status_code == 200
+                except httpx.HTTPError:
+                    return False
+
+            await wait_until(answers, timeout=30)
+            assert (await http.get("/api/v1/stats")).status_code == 200
+            response = await http.post("/mcp", json=INITIALIZE)
+            assert response.status_code == 404
+            assert "pip install 'fronta[mcp]'" in response.json()["detail"]
+            anonymous = await http.post("/mcp", json=INITIALIZE, headers={"Authorization": ""})
+            assert anonymous.status_code == 401
+    finally:
+        process.terminate()
+        _, log = await asyncio.to_thread(process.communicate, timeout=30)
+    assert b"pip install 'fronta[mcp]'" in log

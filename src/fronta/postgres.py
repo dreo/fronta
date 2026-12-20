@@ -36,12 +36,14 @@ from fronta.errors import (
 )
 from fronta.hints import CHANNEL, FEED_CHANNEL, Hints, parse
 from fronta.model import (
+    MIB,
     Applied,
     Claim,
     Completion,
     Executor,
     Hint,
     LimitRow,
+    PauseRow,
     Published,
     Reason,
     State,
@@ -51,10 +53,10 @@ from fronta.model import (
     TaskTypeRow,
     Waiting,
 )
-from fronta.silence import AnswerLimit
+from fronta.silence import Connection
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterable
+    from collections.abc import AsyncIterator, Callable, Iterable, Iterator
     from uuid import UUID
 
     from fronta.config import Settings
@@ -77,6 +79,10 @@ _OTHER_SCHEMA = (
 
 _CLAIM_DEADLINE_S = 1.0
 """Then a claim returns what it has and asks for another look."""
+_INSERT_ROWS = 1_000
+_INSERT_CHARS = 4 * MIB
+"""Of the inputs in one statement; a larger input has its own."""
+
 _LISTEN_RETRY_S = 1.0
 _LISTEN_CHECK_S = 10.0
 """A connection that fell silent hears nothing more, so the listener asks for an answer."""
@@ -154,6 +160,40 @@ _ENQUEUE = _with_events(_INSERT, "id")
 _FIND_ACTIVE_BY_KEY = sql.SQL("""
 SELECT id FROM fronta.tasks
 WHERE type = %(type)s AND key = %(key)s AND state IN ('queued', 'running')
+""")
+
+# Tasks that differ only in input, key and limit key. The ids follow the list, so the tasks also
+# start in its order; the inserts follow the keys, as in every other call. A task that is missing in
+# `applied` has a taken key: the subquery finds the owner at the begin of the statement, or NULL if
+# the owner is newer, for example a task of the same insert.
+_ENQUEUE_MANY = sql.SQL("""
+WITH new AS MATERIALIZED (
+    SELECT n, coalesce(id, nextval('fronta.tasks_id_seq')) AS id, key, limit_key, input
+    FROM ROWS FROM (
+        jsonb_array_elements(%(inputs)s::jsonb),
+        unnest(%(keys)s::text[], %(limit_keys)s::text[], %(ids)s::bigint[])
+    ) WITH ORDINALITY AS i(input, key, limit_key, id, n)
+), applied AS (
+    INSERT INTO fronta.tasks (id, type, state, priority, key, limit_key, input, max_attempts,
+        run_at, metadata)
+    OVERRIDING SYSTEM VALUE
+    SELECT id, %(type)s, 'queued', %(priority)s, key, limit_key, input, %(max_attempts)s,
+        coalesce(%(run_at)s, now()), %(metadata)s::jsonb
+    FROM new ORDER BY key COLLATE "C", n
+    ON CONFLICT (type, key) WHERE key IS NOT NULL AND state IN ('queued', 'running') DO NOTHING
+    RETURNING id, type, state, attempt, reason
+), published AS ({published})
+SELECT coalesce(a.id, (SELECT t.id FROM fronta.tasks t
+    WHERE t.type = %(type)s AND t.key = new.key AND t.state IN ('queued', 'running')))
+FROM new LEFT JOIN applied a ON a.id = new.id ORDER BY new.n
+""").format(published=sql.SQL(_PUBLISHED))
+_NEW_IDS = "SELECT nextval('fronta.tasks_id_seq') FROM generate_series(1, %s)"
+
+# The active task, or else the last one that finished: it was active when the insert met its key.
+_FIND_BY_KEYS = sql.SQL("""
+SELECT DISTINCT ON (key) key, id FROM fronta.tasks
+WHERE type = %(type)s AND key = ANY(%(keys)s)
+ORDER BY key, state IN ('queued', 'running') DESC, finished_at DESC
 """)
 
 _CLAIM = sql.SQL("""
@@ -244,7 +284,9 @@ SELECT jsonb_build_object(
             count(t.id) FILTER (WHERE t.parked AND t.state='queued') AS queued_parked,
             count(t.id) FILTER (WHERE t.state='running') AS running,
             extract(epoch FROM now() - min(t.run_at) FILTER (
-                WHERE t.state='queued' AND t.run_at <= now())) AS oldest_due_age_s
+                WHERE t.state='queued' AND t.run_at <= now())) AS oldest_due_age_s,
+            extract(epoch FROM now() - min(t.lease_until) FILTER (
+                WHERE t.state='running' AND t.lease_until < now())) AS lease_ended_s
         FROM fronta.task_types ty LEFT JOIN fronta.tasks t
             ON t.type=ty.name AND t.state IN ('queued','running') GROUP BY ty.name
     ) x), '[]'::jsonb),
@@ -309,12 +351,33 @@ INSERT INTO fronta.limits (name, rate, per_s, burst, running, running_per_key)
 VALUES (%(name)s, %(rate)s, %(per_s)s, %(burst)s, %(running)s, %(running_per_key)s)
 ON CONFLICT (name) DO UPDATE SET rate = EXCLUDED.rate, per_s = EXCLUDED.per_s,
     burst = EXCLUDED.burst, running = EXCLUDED.running,
-    running_per_key = EXCLUDED.running_per_key, updated_at = now()
+    running_per_key = EXCLUDED.running_per_key, updated_at = clock_timestamp()
 """)
+# The bucket was empty at `empty_at`, so it has its first token `per_s / rate` later. The bucket of
+# a new limit was never empty.
 _LIMITS = sql.SQL("""
-SELECT name, rate, per_s, burst, running, running_per_key, updated_at FROM fronta.limits
-ORDER BY name
+WITH named AS (
+    SELECT limit_name AS name, array_agg(name ORDER BY name) AS types
+    FROM fronta.task_types WHERE limit_name IS NOT NULL GROUP BY limit_name
+), busy AS MATERIALIZED (
+    SELECT ty.limit_name, t.limit_key, count(*) AS n
+    FROM fronta.tasks t JOIN fronta.task_types ty ON ty.name = t.type
+    WHERE t.state = 'running' AND ty.limit_name IS NOT NULL GROUP BY ty.limit_name, t.limit_key
+)
+SELECT name, l.rate, coalesce(l.per_s, 1), l.burst, l.running, l.running_per_key, l.updated_at,
+    l.per_s IS NOT NULL, coalesce(n.types, '{}'),
+    (SELECT coalesce(sum(b.n), 0)::bigint FROM busy b WHERE b.limit_name = name),
+    (SELECT count(*) FROM busy b WHERE b.limit_name = name AND b.limit_key IS NOT NULL
+        AND b.n >= l.running_per_key),
+    CASE WHEN l.rate IS NOT NULL THEN greatest(extract(epoch FROM l.updated_at),
+        extract(epoch FROM l.empty_at) + l.per_s / l.rate)::float8
+        - extract(epoch FROM clock_timestamp())::float8 END
+FROM fronta.limits l FULL JOIN named n USING (name) ORDER BY name
 """)
+_PAUSES = """
+SELECT CASE kind WHEN 'task' THEN name END, CASE kind WHEN 'tag' THEN name END, created_at
+FROM fronta.pauses ORDER BY kind, name
+"""
 
 _UNPARK_UNLIMITED = sql.SQL("""
 WITH returned AS (
@@ -426,6 +489,33 @@ def _task_type(rec: dict[str, Any]) -> TaskTypeRow:
     return TaskTypeRow(**{**rec, "executor": Executor(rec["executor"])})
 
 
+def _shared_params(task: NewTask) -> dict[str, Any]:
+    """What the tasks of one insert have in common."""
+    return {
+        "type": task.type,
+        "priority": task.priority,
+        "max_attempts": 1 + task.retries,
+        "run_at": task.run_at,
+        "metadata": task.metadata_json,
+    }
+
+
+def _chunks(tasks: list[NewTask], places: list[int]) -> Iterator[list[int]]:
+    """Cut the places into inserts of a limited size, each one in the order of the list."""
+    chunk: list[int] = []
+    size, shared = 0, None
+    for n in places:
+        length, params = len(tasks[n].input_json), _shared_params(tasks[n])
+        size += length
+        if len(chunk) == _INSERT_ROWS or size > _INSERT_CHARS or params != shared:
+            if chunk:
+                yield sorted(chunk)
+            chunk, size, shared = [], length, params
+        chunk.append(n)
+    if chunk:
+        yield sorted(chunk)
+
+
 def _applied(records: list[tuple[int, str, str, str | None]]) -> list[Applied]:
     return [Applied(id, type, State(state), limit) for id, type, state, limit in records]
 
@@ -521,9 +611,9 @@ async def init_schema(conn: Conn) -> None:
 
 
 class _Connections(NamedTuple):
-    short: AsyncConnectionPool[Any]
-    long: AsyncConnectionPool[Any]
-    reserved: AsyncConnectionPool[Any]
+    short: AsyncConnectionPool[Connection]
+    long: AsyncConnectionPool[Connection]
+    reserved: AsyncConnectionPool[Connection]
     hints: Hints
 
 
@@ -569,7 +659,7 @@ class PostgresStore:
 
     def _pool(
         self, name: str, max_size: int, timeout_s: float | None = None
-    ) -> AsyncConnectionPool[Any]:
+    ) -> AsyncConnectionPool[Connection]:
         kwargs = self._connection_kwargs(name, timeout_s)
         if name != "fronta-transaction":  # there, the application runs its own SQL
             # Every statement of Fronta reads a short part of an index. A plan made while the table
@@ -578,6 +668,7 @@ class PostgresStore:
             kwargs["options"] += " -c enable_seqscan=off -c jit=off"
         return AsyncConnectionPool(
             self._dsn,
+            connection_class=Connection,
             min_size=1,
             max_size=max_size,
             open=False,
@@ -588,8 +679,10 @@ class PostgresStore:
             kwargs=kwargs,
         )
 
-    async def _connect(self, name: str) -> Conn:
-        return await psycopg.AsyncConnection.connect(self._dsn, **self._connection_kwargs(name))
+    async def _connect(self, name: str) -> Connection:
+        conn = await Connection.connect(self._dsn, **self._connection_kwargs(name))
+        conn.answer_limit_s = self._answer_limit_s
+        return conn
 
     @property
     def _connections(self) -> _Connections:
@@ -658,8 +751,8 @@ class PostgresStore:
     @contextlib.asynccontextmanager
     async def short(self) -> AsyncIterator[Conn]:
         async with self._connections.short.connection() as conn:
-            with AnswerLimit(conn, self._answer_limit_s):
-                yield conn
+            conn.answer_limit_s = self._answer_limit_s
+            yield conn
 
     @contextlib.asynccontextmanager
     async def reserved(self, limit_s: float) -> AsyncIterator[Conn]:
@@ -667,9 +760,9 @@ class PostgresStore:
         pool = self._connections.reserved
         await pool.open()
         async with pool.connection(limit_s) as conn:
-            with AnswerLimit(conn, ends - time.monotonic()):
-                conn.prepare_threshold = None  # PREPARE is a second round trip in the same limit
-                yield conn
+            conn.prepare_threshold = None  # PREPARE is a second round trip in the same limit
+            conn.answer_limit_s = ends - time.monotonic()
+            yield conn
 
     @contextlib.asynccontextmanager
     async def long(self) -> AsyncIterator[Conn]:
@@ -677,14 +770,14 @@ class PostgresStore:
         pool = self._connections.long
         await pool.open()
         async with pool.connection() as conn:
-            with AnswerLimit(conn, self._answer_limit_s) as limit:
-                async with conn.transaction():
-                    limit.stop()
-                    try:
-                        yield conn
-                    finally:
-                        limit.start()
-                    await _require_transaction(conn)
+            conn.answer_limit_s = self._answer_limit_s
+            async with conn.transaction():
+                conn.answer_limit_s = None
+                try:
+                    yield conn
+                finally:
+                    conn.answer_limit_s = self._answer_limit_s
+                await _require_transaction(conn)
 
     def join(self, conn: Any) -> Conn:  # noqa: ANN401  # the driver connection of the application
         if not isinstance(conn, psycopg.AsyncConnection):
@@ -713,15 +806,14 @@ class PostgresStore:
         while True:
             try:
                 async with await self._connect("fronta-listener") as conn:
-                    with AnswerLimit(conn, self.settings.connect_timeout_s):
-                        await conn.execute(listen)
+                    conn.answer_limit_s = self.settings.connect_timeout_s
+                    await conn.execute(listen)
                     log.info("listening for notifications")
                     on_hint(Hint("missed", ""))
                     while True:
                         async for notice in conn.notifies(timeout=_LISTEN_CHECK_S):
                             on_hint(parse(notice.payload))
-                        with AnswerLimit(conn, self.settings.connect_timeout_s):
-                            await conn.execute("SELECT 1")
+                        await conn.execute("SELECT 1")
             except (psycopg.Error, OSError) as exc:
                 log.warning("listener lost the connection (%s); reconnecting", exc)
                 await asyncio.sleep(_LISTEN_RETRY_S)
@@ -730,14 +822,10 @@ class PostgresStore:
 
     async def enqueue(self, conn: Conn, task: NewTask) -> int:
         params = {
-            "type": task.type,
-            "priority": task.priority,
+            **_shared_params(task),
             "key": task.key,
             "limit_key": task.limit_key,
             "input": task.input_json,
-            "max_attempts": 1 + task.retries,
-            "run_at": task.run_at,
-            "metadata": task.metadata_json,
         }
         deadline = time.monotonic() + self.settings.statement_timeout_s
         cur = conn.cursor(row_factory=tuple_row)  # not the caller's: it may fail on our columns
@@ -759,6 +847,53 @@ class PostgresStore:
             if time.monotonic() > deadline:
                 msg = f"enqueue of {task.type!r} with key {task.key!r} kept losing the dedupe race"
                 raise TimeoutError(msg)
+
+    async def enqueue_many(self, conn: Conn, tasks: list[NewTask]) -> list[int]:
+        names = [f"{task.type}\0{task.key or ''}" for task in tasks]  # no type contains NUL
+        chunks = list(_chunks(tasks, sorted(range(len(tasks)), key=names.__getitem__)))
+        new_ids: list[int | None] = [None] * len(tasks)
+        ids: dict[int, int] = {}
+        if len(chunks) > 1:  # with keys, each insert has tasks from everywhere in the list
+            # Not in the block below: on a connection of the application without autocommit, this
+            # begins its transaction. A block that begins one also commits it.
+            cur = conn.cursor(row_factory=tuple_row)
+            await cur.execute(_NEW_IDS, (len(tasks),))
+            new_ids = [id for (id,) in await cur.fetchall()]
+        async with conn.transaction() if len(chunks) > 1 else contextlib.nullcontext():
+            for chunk in chunks:
+                some, some_ids = [tasks[n] for n in chunk], [new_ids[n] for n in chunk]
+                found = await self._insert_many(conn, some, some_ids)
+                ids.update(zip(chunk, found, strict=True))
+        return [ids[n] for n in range(len(tasks))]
+
+    async def _insert_many(
+        self, conn: Conn, tasks: list[NewTask], ids: list[int | None]
+    ) -> list[int]:
+        params = {
+            **_shared_params(tasks[0]),
+            "inputs": f"[{','.join(task.input_json for task in tasks)}]",
+            "keys": [task.key for task in tasks],
+            "limit_keys": [task.limit_key for task in tasks],
+            "ids": ids,
+        }
+        cur = conn.cursor(row_factory=tuple_row)  # not the caller's: it may fail on our columns
+        try:  # planned each time: a plan for an empty table would read all of a large one
+            await cur.execute(_ENQUEUE_MANY, params, prepare=False)
+        except psycopg.DataError as exc:  # backstop: the codec lets only known values pass
+            msg = f"the database refused a value of {tasks[0].type!r}: {exc}"
+            raise InvalidInput(msg) from exc
+        found = [rec[0] for rec in await cur.fetchall()]
+        newer = [n for n, id in enumerate(found) if id is None]
+        if newer:  # a second insert would break the order of the keys
+            keys = [tasks[n].key for n in newer]
+            await cur.execute(_FIND_BY_KEYS, {"type": tasks[0].type, "keys": keys}, prepare=False)
+            owners: dict[str | None, int] = dict(await cur.fetchall())
+            for n, key in zip(newer, keys, strict=True):
+                if key not in owners:
+                    msg = f"the task of {tasks[n].type!r} with key {key!r} was deleted meanwhile"
+                    raise TaskNotFound(msg)
+                found[n] = owners[key]
+        return found
 
     async def claim(  # noqa: PLR0913  # every argument is a distinct input of the claim
         self,
@@ -956,9 +1091,12 @@ class PostgresStore:
 
     async def limits(self, conn: Conn) -> list[LimitRow]:
         return [
-            LimitRow(name, rate, timedelta(seconds=per_s), *numbers)
-            for name, rate, per_s, *numbers in await (await conn.execute(_LIMITS)).fetchall()
+            LimitRow(name, rate, timedelta(seconds=per_s), *values)
+            for name, rate, per_s, *values in await (await conn.execute(_LIMITS)).fetchall()
         ]
+
+    async def pauses(self, conn: Conn) -> list[PauseRow]:
+        return [PauseRow(*rec) for rec in await (await conn.execute(_PAUSES)).fetchall()]
 
     async def unpark_unlimited(self, conn: Conn) -> dict[str, int]:
         return dict(await (await conn.execute(_UNPARK_UNLIMITED)).fetchall())
@@ -969,7 +1107,7 @@ class PostgresStore:
 
     async def unpark(self, conn: Conn, keys: list[tuple[str, str]]) -> dict[str, int]:
         types, limit_keys = [type for type, _ in keys], [key for _, key in keys]
-        cur = await conn.execute("SELECT * FROM fronta.unpark(%s, %s)", (types, limit_keys))
+        cur = await conn.execute("SELECT * FROM fronta.unpark(%s, %s, true)", (types, limit_keys))
         return dict(await cur.fetchall())
 
     async def stats(self, conn: Conn) -> dict[str, Any]:
@@ -1166,13 +1304,7 @@ class PostgresStore:
             return count, bool(pending)
 
     async def next_events(
-        self, conn: Conn, name: str, generation: UUID, limit: int
-    ) -> list[TaskEvent] | None:
-        with AnswerLimit(conn, self._answer_limit_s):
-            return await self._next_events(conn, name, generation, limit)
-
-    async def _next_events(
-        self, conn: Conn, name: str, generation: UUID, limit: int
+        self, conn: Connection, name: str, generation: UUID, limit: int
     ) -> list[TaskEvent] | None:
         if conn.autocommit:
             await conn.set_autocommit(False)  # from here on, each delivery is one transaction
@@ -1194,7 +1326,9 @@ class PostgresStore:
                 (name, limit),
             )
         ).fetchall()
-        if not rows:
+        if rows:
+            conn.answer_limit_s = None  # until the application ends this batch
+        else:
             await conn.rollback()
         return [
             TaskEvent(seq, task_id, typ, State(state), attempt, _reason(reason))
@@ -1206,18 +1340,18 @@ class PostgresStore:
             async for _ in notices:
                 break
 
-    async def ack(self, conn: Conn, name: str, events: list[TaskEvent]) -> None:
-        with AnswerLimit(conn, self._answer_limit_s):
-            await _require_transaction(conn)
-            await conn.execute(
-                "DELETE FROM fronta.events WHERE subscription = %s AND seq = ANY(%s)",
-                (name, [e.seq for e in events]),
-            )
-            await conn.commit()
+    async def ack(self, conn: Connection, name: str, events: list[TaskEvent]) -> None:
+        conn.answer_limit_s = self._answer_limit_s
+        await _require_transaction(conn)
+        await conn.execute(
+            "DELETE FROM fronta.events WHERE subscription = %s AND seq = ANY(%s)",
+            (name, [e.seq for e in events]),
+        )
+        await conn.commit()
 
-    async def rollback(self, conn: Conn) -> None:
-        with AnswerLimit(conn, self._answer_limit_s):
-            await conn.rollback()
+    async def rollback(self, conn: Connection) -> None:
+        conn.answer_limit_s = self._answer_limit_s
+        await conn.rollback()
 
     async def unregister(self, conn: Conn, name: str) -> None:
         async with conn.transaction():

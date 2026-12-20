@@ -62,9 +62,9 @@ def test_sandbox_rejects_reserved_env_relative_binds_and_non_positive_limits():
     with pytest.raises(ValueError, match="reserved"):
         Sandbox(env={"FRONTA_X": "1"})
     with pytest.raises(ValueError, match="absolute"):
-        Sandbox(ro_binds=("usr",))
+        Sandbox(files=("usr",))
     with pytest.raises(ValueError, match="positive"):
-        Sandbox(memory_bytes=0)
+        Sandbox(memory=0)
 
 
 def test_fingerprint_is_stable_and_changes_with_the_published_fields():

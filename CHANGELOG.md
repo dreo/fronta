@@ -21,6 +21,9 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - `client.transaction()` commits tasks and your own SQL together without a connection of your own. It
   commits or raises: also when your code has caught the error of a failed statement.
 - `batch.enqueue()` adds tasks to the transaction of a feed batch.
+- `enqueue_many()` of the client, a transaction, `bind` and a feed batch: one task for each input in
+  one commit, all or none, with the ids in the order of the inputs. `key` and `limit_key` can have one
+  value for each input.
 - `list_tasks` and `cancel` in Python; before, only the server had them.
 - `retries=` on every enqueue call (Python, REST, MCP, dashboard). A task starts at most `1 + retries`
   times, plus once for each `requeue`. The default is 0: a task never starts twice, also not after a
@@ -40,9 +43,36 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - The settings `FRONTA_ATTEMPT_TIMEOUT_S` (3600) and `FRONTA_BACKOFF_S` (1) of the worker.
 - Scheduled tasks, retries and the tasks of a rate start on time: a worker sleeps exactly until the next
   of them. Before, it looked once per second. Several workers use all of a slow rate.
+- `Sandbox(network=["api.example.com:443", "*.example.org:443"])` opens single hosts for a process,
+  through a proxy in the worker. It refuses all others, and private addresses that are not on the
+  list. [Network list](REFERENCE.md#network-list).
+- `Sandbox(max_seconds=)` replaces the attempt timeout for one process task.
+- The limits for memory, CPU time and processes count for the whole sandbox if the worker has its own
+  cgroup (systemd: `Delegate=yes`). The worker logs at its start which limits apply.
+- The error of a process task says what the sandbox refused or stopped, for example
+  `exit code 137; it needed more memory than memory=134217728 bytes`.
+- The extras `fronta[mcp]`, `fronta[dashboard]` (the same packages as `fronta[server]`) and
+  `fronta[bubblewrap]`. [What each one is for](REFERENCE.md#server).
+- Limits in REST (`GET` and `POST /api/v1/limits`), MCP (`limits`, `set_limit`) and the dashboard.
+- `limits()` also returns the use of each limit now and the limits that nobody has set.
+- `stats()` also returns all pauses, and for each task type how long the worker of a running task is gone.
+- `fronta stats`, `fronta task list` and `fronta task get`.
+- The first view of the dashboard says if the system is healthy, and if not, what blocks. Each view and each
+  task has its own address.
 
 ### Fixed
 
+- Holes in the sandbox of a process task. Without any network, a program could connect to services of
+  the host and to the hypervisor through `AF_VSOCK`, and read keys from the session keyring of the
+  worker. It could fill half of the memory of the host with files in `/`, `/dev` and `/dev/shm`. It
+  could read the `PATH` of the worker, and each user of the host could read the values of
+  `Sandbox.env` in the process list.
+- If an attempt was cut off while its sandbox started, the worker could wait for ever for the start,
+  and a `bwrap` process could stay. The program of the task did not run.
+- The log no longer says `heartbeat rejected: lease lost` for an attempt whose outcome is stored.
+- MCP refuses an argument that it does not know, and REST an unknown query parameter. Before, they ignored
+  it: a task with a misspelled `limit_key` started without its limit.
+- A filter of `list_tasks` with a NUL character is an error (422) and no longer a database error (500).
 - An error in the settings does not print their values any more: they include the DSN with its password.
 - A worker that lost a lease and claimed the same task again no longer loses track of the new
   attempt when the old one ends. Before, the new attempt was not renewed or counted: its lease
@@ -70,9 +100,9 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   its task had already failed, when another handler had blocked the event loop.
 - A task whose claim was answered late no longer ends as `worker_lost` without a start.
 - A database connection that falls silent without an end no longer hangs a worker, which then claimed
-  nothing more, a call of the client, the begin or the end of a `client.transaction()` block, or the
-  consumer of a subscription. After `FRONTA_CONNECT_TIMEOUT_S` plus `FRONTA_STATEMENT_TIMEOUT_S` the
-  operation fails like one on a broken connection, also when it was cancelled.
+  nothing more, a call of the client, the begin or the end of a `client.transaction()` block,
+  `subscribe()` or its consumer. After `FRONTA_CONNECT_TIMEOUT_S` plus `FRONTA_STATEMENT_TIMEOUT_S`
+  without an answer the operation fails like one on a broken connection, also when it was cancelled.
 - After a database outage, clients and workers connect again within seconds. Before, the pause
   between two tries grew with the outage, up to minutes, so an outage of 20 s could cost a lease of
   30 s.
@@ -106,11 +136,24 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   of `policy`, and the task types of `stats()` have also `tags`, `limit`, `waiting` and `queued_parked`.
 - `pause` and `resume` accept a name that no worker has published yet, with a warning in the log.
 - `POST /api/v1/tasks` refuses unknown fields with 422. Before, it ignored them.
+- `fronta[server]` no longer installs the package `mcp`: `/mcp` needs `fronta[mcp]`.
+- `stats()` returns a `Stats` object in place of a dict: `stats.types[0].running`.
+- `POST /api/v1/pause` and `/resume` with `{task}` or `{tag}` replace
+  `/api/v1/task-types/{type}/pause` and `/resume`. They return `{paused_types}`. The MCP tools `pause` and
+  `resume` take `task` or `tag` in place of `type`.
 - A list by type, or of succeeded tasks, stays fast with a million tasks in other states.
 - `Worker(client, tasks, *, lifespan=None)` and `fronta.server.create_app(client)` take a client in
   place of `settings`. In a handler, `ctx.client` replaces `ctx.enqueue`.
 - `application_name` is `fronta-client` in place of `fronta-worker`, `fronta-server` and `fronta-sdk`.
   Connections of `client.transaction()` are `fronta-transaction`.
+- A process task has limits without any setting: 2 GiB of memory, one hour of CPU time, 256 processes
+  and threads. `None` takes a limit away. Before, only disk and output had a limit.
+- Where `memory` counts for each process, it counts the private memory of the process
+  (`RLIMIT_DATA`), not its address space: programs with many threads reserve much more than they use.
+- The fields of `Sandbox` have new names: `memory` (`memory_bytes`), `cpu_seconds` (`cpu_time_s`),
+  `disk` (`tmpfs_bytes`), `max_output` (`max_output_bytes`) and `files` (`ro_binds`).
+- The program of a process task starts only when all limits are set, and never after a stop that came
+  before its start. The command `prlimit` (util-linux) is not needed any more.
 
 ### Removed
 

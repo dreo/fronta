@@ -33,6 +33,7 @@ class Waiting:
     priority: int
     place: int
     row: Any = None
+    started: int = 0
 
 
 @dataclass
@@ -43,6 +44,7 @@ class Model:
     specs: dict = field(default_factory=dict)
     limits: dict = field(default_factory=dict)  # name -> its numbers
     tokens: dict = field(default_factory=dict)  # one start per day: none comes back during the test
+    changed: dict = field(default_factory=dict)  # name -> the place of the last `set_limit`
     paused: set = field(default_factory=set)
     queued: list = field(default_factory=list)
     running: list = field(default_factory=list)
@@ -73,6 +75,7 @@ class Model:
                 started.append(one)
                 self.queued.remove(one)
                 self.running.append(one)
+                one.started = next(self.place)
                 name = self.limit(one.type)
                 if name and "rate" in self.limits[name]:
                     self.tokens[name] = min(self.tokens[name], self.limits[name]["burst"]) - 1
@@ -90,7 +93,10 @@ class Model:
         types = self.rnd.sample("abcd", self.rnd.randint(1, 4))
         count = self.rnd.choice([1, 2, 5, 50])
         expected = self.start(types, count)
-        rows = (await self.client.store.claim(self.conn, types, "w", 60, count)).tasks
+        rows, again = [], True
+        while again and len(rows) < count:  # it locks at most `count` limits at once
+            claim = await self.client.store.claim(self.conn, types, "w", 60, count - len(rows))
+            rows, again = rows + claim.tasks, claim.again
         assert [row.id for row in rows] == [one.id for one in expected]
         for one, row in zip(expected, rows, strict=True):
             one.row = row
@@ -108,8 +114,11 @@ class Model:
             name = self.limit(one.type)
             if outcome is Reason.SHUTDOWN:
                 one.place = next(self.place)
-            elif "rate" in self.limits.get(name, ()):
+            elif "rate" in self.limits.get(name, ()) and one.started > self.changed[name]:
                 self.tokens[name] += 1
+                await self.conn.execute(  # a token comes back without the time since its claim
+                    "UPDATE fronta.limits SET empty_at = empty_at - interval '1 second'"
+                )
 
     async def set_limit(self, name=None):
         name = name or self.rnd.choice("xy")
@@ -123,6 +132,7 @@ class Model:
             numbers["rate"] = 1
         await self.client.set_limit(name, **numbers, per=timedelta(days=1))
         self.limits[name] = numbers
+        self.changed[name] = next(self.place)
         self.tokens.setdefault(name, math.inf)
 
     async def move(self):
