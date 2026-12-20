@@ -428,8 +428,8 @@ async def test_a_cancel_after_a_pause_while_it_decides(client, run_worker):
 
 async def test_until_idle_names_the_pause_of_a_task_that_was_decided(client):
     gate = Slow()
-    working = asyncio.create_task(Worker(client, [job_task], workflows=[gate]).run(until_idle=True))
     await add(client, gate, "a", Job(n=0))
+    working = asyncio.create_task(Worker(client, [job_task], workflows=[gate]).run(until_idle=True))
     await asyncio.wait_for(gate.begun.wait(), 10)
     await client.pause(task="job")
     gate.go.set()
@@ -459,6 +459,28 @@ async def test_a_decided_start_and_a_pause_wait_for_each_other(client, conn, dsn
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(asyncio.shield(starting), 0.1)
         await other.commit()
+        assert await asyncio.wait_for(starting, 5) == set()
+
+
+@pytest.mark.postgres
+async def test_a_decided_start_that_waits_for_its_task_stops_no_other(client, conn, dsn):
+    """An open transaction has cancelled the task. The start must not stop all claims meanwhile."""
+    store, gate = client.store, Gate()
+    await store.publish_types(conn, [job_task.spec, limited_task.spec])
+    await client.set_limit("service", running=5)
+    (one,) = await add(client, gate, "a", Job(n=0))
+    await client.enqueue(limited_task, Job(n=1))
+    await store.claim(conn, ["job"], "w", 30, 1, workflows=["Gate"], token=CLAIM_TOKEN)
+    async with await psycopg.AsyncConnection.connect(dsn) as user, store.short() as starter:
+        async with client.bind(user).run(gate, "a") as run:
+            assert await run.cancel_task(one)
+        starting = asyncio.create_task(store.mark_started(starter, [(one, CLAIM_TOKEN)], 30))
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(starting), 0.1)
+        await asyncio.wait_for(client.pause(task="job"), 2)
+        claim = await asyncio.wait_for(store.claim(conn, ["limited"], "w", 30, 1), 2)
+        assert len(claim.tasks) == 1
+        await user.commit()
         assert await asyncio.wait_for(starting, 5) == set()
 
 
