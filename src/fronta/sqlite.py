@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import weakref
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import cached_property, partial
 from importlib import resources
@@ -135,18 +136,18 @@ def _begin_immediate(db: sqlite3.Connection) -> None:
     db.execute("BEGIN IMMEDIATE")
 
 
-def _commit(db: sqlite3.Connection) -> None:
-    if not db.in_transaction:
-        msg = "the transaction did not commit: a statement in it ended it"
-        raise sqlite3.OperationalError(msg)
-    db.execute("COMMIT")
-
-
-class _Connections(NamedTuple):
+@dataclass
+class _Connections:
     writer: Writer
     reader: Connection
-    long: asyncio.LifoQueue[Connection]
+    long: asyncio.LifoQueue[Connection | None]  # None: the client is closed
     all: list[Connection]
+    users: int = 0
+    closed: bool = False
+
+    async def close(self) -> None:
+        for connection in self.all:
+            await connection.close()
 
 
 class SqliteStore:
@@ -189,7 +190,7 @@ class SqliteStore:
         limit_s = self.settings.connect_timeout_s
         writer, reader = Writer(self._file, limit_s), Connection(self._file, limit_s)
         more = [Connection(self._file, limit_s) for _ in range(_OPEN_TRANSACTIONS)]
-        free: asyncio.LifoQueue[Connection] = asyncio.LifoQueue()
+        free: asyncio.LifoQueue[Connection | None] = asyncio.LifoQueue()
         for connection in more:
             free.put_nowait(connection)  # it connects on first use
         connections = _Connections(writer, reader, free, [*more, reader, writer])
@@ -197,19 +198,31 @@ class SqliteStore:
             for connection in (writer, reader):
                 await connection.call(lambda _: None)
         except BaseException:
-            await finish_cleanup(self._close(connections))
+            await finish_cleanup(connections.close())
             raise
         self._open = connections
 
     async def close(self, *, immediate: bool = False) -> None:
+        """If operations or transactions are in flight, the last of them closes the connections."""
         del immediate  # no hints wait here
         connections, self._open = self._open, None
-        if connections is not None:
-            await self._close(connections)
+        if connections is None:
+            return
+        connections.closed = True
+        connections.long.put_nowait(None)
+        if not connections.users:
+            await connections.close()
 
-    async def _close(self, connections: _Connections) -> None:
-        for connection in connections.all:
-            await connection.close()
+    @contextlib.asynccontextmanager
+    async def _used(self) -> AsyncIterator[_Connections]:
+        connections = self._connections
+        connections.users += 1
+        try:
+            yield connections
+        finally:
+            connections.users -= 1
+            if connections.closed and not connections.users:
+                await finish_cleanup(connections.close())
 
     async def init(self) -> None:
         await asyncio.to_thread(self._init)
@@ -270,41 +283,60 @@ class SqliteStore:
             raise RuntimeError(msg)
 
     @contextlib.asynccontextmanager
-    async def short(self) -> AsyncIterator[Short]:
-        yield self._short(self.settings.statement_timeout_s)
+    async def short(self, *, fresh: bool = False) -> AsyncIterator[Short]:  # noqa: ARG002 - a file does not go silent
+        async with self._used() as connections:
+            yield self._short(connections, self.settings.statement_timeout_s)
 
     @contextlib.asynccontextmanager
     async def reserved(self, limit_s: float) -> AsyncIterator[Short]:
-        yield self._short(limit_s, urgent=True)
+        async with self._used() as connections:
+            yield self._short(connections, limit_s, urgent=True)
 
-    def _short(self, limit_s: float, *, urgent: bool = False) -> Short:
-        writer, reader, *_ = self._connections
-        return Short(writer, reader, limit_s, urgent=urgent, check=self._refuse_in_transaction)
+    def _short(self, connections: _Connections, limit_s: float, *, urgent: bool = False) -> Short:
+        return Short(
+            connections.writer,
+            connections.reader,
+            limit_s,
+            urgent=urgent,
+            check=self._refuse_in_transaction,
+        )
 
     @contextlib.asynccontextmanager
     async def long(self, *, workflow: bool = False) -> AsyncIterator[Open]:
         if workflow:
             self.atomic()
         self._refuse_in_transaction()
-        free = self._connections.long
-        task, limit_s = asyncio.current_task(), self.settings.statement_timeout_s
+        task = asyncio.current_task()
+        async with self._used() as connections, self._borrowed(connections.long) as connection:
+            await self._begin(connection, self.settings.statement_timeout_s)
+            tx = Open(connection)
+            self._in_transaction.add(task)
+            try:
+                yield tx
+            finally:
+                self._in_transaction.discard(task)
+            await finish_cleanup(tx.commit())
+
+    @contextlib.asynccontextmanager
+    async def _borrowed(
+        self, free: asyncio.LifoQueue[Connection | None]
+    ) -> AsyncIterator[Connection]:
+        limit_s = self.settings.statement_timeout_s
         try:
             async with asyncio.timeout(limit_s):
                 connection = await free.get()
         except TimeoutError:
             msg = f"{_OPEN_TRANSACTIONS} transactions of this client are open for {limit_s:g} s"
             raise Unavailable(msg) from None
+        if connection is None:
+            free.put_nowait(None)  # for the next one that waits
+            msg = "the client was closed"
+            raise Unavailable(msg)
         try:
-            await self._begin(connection, limit_s)
-            self._in_transaction.add(task)
-            try:
-                yield Open(connection)
-            finally:
-                self._in_transaction.discard(task)
-            await finish_cleanup(connection.call(_commit))
+            yield connection
         finally:
             try:
-                await finish_cleanup(connection.call(end))
+                await finish_cleanup(connection.end())
             finally:
                 free.put_nowait(connection)
 
@@ -726,11 +758,18 @@ def _json_list(tasks: list[NewTask]) -> str:
     return f"[{','.join(texts)}]"
 
 
-def _ids(tasks: list[NewTask], rows: list[tuple[int, bytes | None]]) -> list[int]:
-    """The ids in the order of `tasks`. That of RETURNING is not specified."""
-    of_key = {key: task_id for task_id, key in rows if key is not None}
+def _ids(tasks: list[NewTask], rows: list[tuple[int, str | bytes | None]]) -> list[int]:
+    """The ids in the order of `tasks`. That of RETURNING is not specified.
+
+    A connection of the application can give its texts as bytes: these are always UTF-8.
+    """
+    of_key = {
+        key if isinstance(key, str) else key.decode(): task_id
+        for task_id, key in rows
+        if key is not None
+    }
     without_key = iter(sorted(task_id for task_id, key in rows if key is None))
-    return [next(without_key) if task.key is None else of_key[task.key.encode()] for task in tasks]
+    return [next(without_key) if task.key is None else of_key[task.key] for task in tasks]
 
 
 def _is_paused(db: sqlite3.Connection, task_type: str, tags: Iterable[str]) -> bool:

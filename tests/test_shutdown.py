@@ -15,7 +15,7 @@ import pytest
 from fronta import Reason, Sandbox, State, Worker, process_task, sandbox, task
 from fronta import worker as worker_module
 from fronta.model import NewTask
-from fronta.worker import EXIT_FATAL
+from fronta.worker import EXIT_FATAL, EXIT_NOT_STORED
 from tests.conftest import leftover_sandboxes, wait_until
 from tests.workers import In, blocker_task, long_proc, sleep_task, stubborn_task
 
@@ -151,10 +151,10 @@ async def test_a_claim_that_lands_after_the_shutdown_signal_is_released_not_star
     assert entered == []
 
 
-async def test_graceful_shutdown_waits_for_an_unresolved_final_transition(
+async def test_graceful_shutdown_repeats_an_unresolved_final_transition(
     client, settings, monkeypatch
 ):
-    """The worker does not exit while a fenced transition still lacks a definitive answer."""
+    """Also after the grace period, the worker does not exit at once without a definitive answer."""
     original = client.store.complete
     gate = {"open": False, "calls": 0}
 
@@ -174,7 +174,7 @@ async def test_graceful_shutdown_waits_for_an_unresolved_final_transition(
     task_id = await client.enqueue(sleep_task, In(n=1, sleep_s=0.2))
     await wait_until(lambda: _calls_at_least(gate, 3), timeout=10)  # retrying against the outage
     worker.request_shutdown()
-    await asyncio.sleep(settings.grace_s + 2 * settings.kill_timeout_s + 1)
+    await asyncio.sleep(settings.grace_s + 2)
     assert not run.done()  # still waiting for the database, not exited
     assert (await client.get_task(task_id)).state is State.RUNNING
     gate["open"] = True
@@ -201,8 +201,8 @@ async def test_a_second_signal_abandons_an_unresolved_transition(client, monkeyp
     with caplog.at_level("ERROR", logger="fronta.worker"):
         worker.request_shutdown()
         worker.request_shutdown()
-        assert await asyncio.wait_for(run, 20) == 0
-    assert any("abandoned unsettled attempt" in r.message for r in caplog.records)
+        assert await asyncio.wait_for(run, 20) == EXIT_NOT_STORED
+    assert any("did not confirm" in r.message for r in caplog.records)
     assert (await client.get_task(task_id)).state is State.RUNNING  # left to the reaper
 
 
@@ -282,7 +282,7 @@ async def test_a_second_signal_during_phase_two_settles_every_controller_before_
         assert not run.done()
         started = time.monotonic()
         worker.request_shutdown()  # the second signal lands during phase 2
-        assert await asyncio.wait_for(run, 60) == 0
+        assert await asyncio.wait_for(run, 60) == EXIT_NOT_STORED
     assert time.monotonic() - started < worker._stop_budget_s() * 2 + 5
     assert worker.attempts == {}
     live = [
@@ -291,7 +291,7 @@ async def test_a_second_signal_during_phase_two_settles_every_controller_before_
         if t.get_name().startswith(("attempt-", "renewals", "run-"))
     ]
     assert live == []
-    assert any("abandoned unsettled attempt" in r.message for r in caplog.records)
+    assert any("did not confirm" in r.message for r in caplog.records)
 
 
 async def test_the_release_of_an_unstarted_claim_retries_through_an_outage(
@@ -380,7 +380,7 @@ async def test_a_second_signal_during_phase_two_settles_a_process_runner_and_its
         await asyncio.sleep(settings.grace_s + 0.5)  # phase 1 over, phase 2 stops the sandbox
         started = time.monotonic()
         worker.request_shutdown()
-        assert await asyncio.wait_for(run, 90) == 0
+        assert await asyncio.wait_for(run, 90) == EXIT_NOT_STORED
     assert time.monotonic() - started < worker._stop_budget_s() * 2 + 5
     assert worker.attempts == {}
     live = [
@@ -391,7 +391,7 @@ async def test_a_second_signal_during_phase_two_settles_a_process_runner_and_its
     assert live == []
     assert sandbox.find_marked("FRONTA_TASK_ID", str(task_id)) == []
     assert leftover_sandboxes() == []
-    assert any("abandoned unsettled attempt" in r.message for r in caplog.records)
+    assert any("did not confirm" in r.message for r in caplog.records)
 
 
 async def test_an_immediate_shutdown_cuts_a_stuck_unstarted_release_short(
@@ -422,9 +422,9 @@ async def test_an_immediate_shutdown_cuts_a_stuck_unstarted_release_short(
     started = time.monotonic()
     task_id = await client.enqueue(sleep_task, In(sleep_s=60))
     with caplog.at_level("ERROR", logger="fronta.worker"):
-        assert await asyncio.wait_for(run, 30) == 0
-    assert time.monotonic() - started < 10  # no 5 s retry sleep, no second connection timeout
-    assert any("abandoned by an immediate shutdown" in r.message for r in caplog.records)
+        assert await asyncio.wait_for(run, 30) == EXIT_NOT_STORED
+    assert time.monotonic() - started < 15  # 5 s for the last tries, and not for ever
+    assert any("did not confirm" in r.message for r in caplog.records)
     assert (await client.get_task(task_id)).state is State.RUNNING  # left to the reaper
 
 
