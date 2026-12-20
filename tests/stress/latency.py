@@ -42,10 +42,10 @@ async def idle_polling(definition, dsn):
     clients, count = [Client(dsn) for _ in range(8)], 0
 
     def counted(original):
-        async def claim(*args):
+        async def claim(*args, **kwargs):
             nonlocal count
-            result = await original(*args)
-            assert not result
+            result = await original(*args, **kwargs)
+            assert not result.tasks
             count += 1
             return result
 
@@ -78,9 +78,9 @@ async def measure(_conn, dsn, repetitions):  # noqa: PLR0915  # linear measureme
         before = time.monotonic()
         result = await completion(conn, outcomes)
         after = time.monotonic()
-        for task_id, _type, _state in result:
-            completed[task_id] = (before, after)
-            if task_id in last_ids:
+        for applied in result:
+            completed[applied.id] = (before, after)
+            if applied.id in last_ids:
                 finished.set()
         return result
 
