@@ -286,10 +286,10 @@ RETURNING id
 
 _REQUEST_CANCEL: sql.SQL | sql.Composed = sql.SQL("""
 UPDATE fronta.tasks
-SET cancel_requested_at = coalesce(cancel_requested_at, now()),
+SET cancel_requested_at = coalesce(cancel_requested_at, clock_timestamp()),
     state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END,
     reason = CASE WHEN state = 'queued' THEN 'cancelled' ELSE reason END,
-    finished_at = CASE WHEN state = 'queued' THEN now() ELSE finished_at END
+    finished_at = CASE WHEN state = 'queued' THEN clock_timestamp() ELSE finished_at END
 WHERE id = %(id)s AND state IN ('queued', 'running')
 RETURNING id, type, state, attempt, reason, run_id, workflow
 """)
@@ -394,9 +394,9 @@ DELETE FROM fronta.tasks WHERE id IN (
     SELECT id FROM fronta.tasks t
     WHERE state IN ('succeeded', 'failed', 'cancelled')
       AND finished_at < now() - make_interval(secs => %(retention_s)s)
-      -- The events of a run bring the results of its tasks.
-      AND (run_id IS NULL OR NOT EXISTS (SELECT 1 FROM fronta.run_events e
-          WHERE e.workflow = t.workflow AND e.run_id = t.run_id))
+      -- The event of a run brings the result of its task.
+      AND (run_id IS NULL OR NOT EXISTS (
+          SELECT 1 FROM fronta.run_events e WHERE e.task_id = t.id))
     ORDER BY finished_at LIMIT %(batch)s FOR UPDATE SKIP LOCKED)
 """)
 

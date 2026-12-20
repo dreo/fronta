@@ -542,24 +542,24 @@ class Bound:
         cursor = await _awaited(self._conn.execute(sql, params))
         return Rows(cursor) if isinstance(cursor, sqlite3.Cursor) else cursor
 
-    async def begin(self) -> bool:
-        """Whether a transaction is open now. If not, each statement commits by itself.
+    async def begin(self) -> None:
+        """Raise if no transaction is open, because then each statement commits by itself.
 
         In the default mode of `sqlite3`, the first write opens the transaction. This one changes
         nothing.
         """
         if not self._conn.in_transaction:
             await self.execute("DELETE FROM fronta_meta WHERE false")
-        return bool(self._conn.in_transaction)
-
-    async def rows(self, sql: str, params: Params) -> list[Any]:
-        """One statement of Fronta in the transaction of the application."""
-        if not await self.begin():
+        if not self._conn.in_transaction:
             msg = (
                 "client.bind(conn) needs an open transaction, and this connection commits each"
                 " statement by itself: execute BEGIN IMMEDIATE first"
             )
             raise ConfigurationError(msg)
+
+    async def rows(self, sql: str, params: Params) -> list[Any]:
+        """One statement of Fronta in the transaction of the application."""
+        await self.begin()
         cursor = await _awaited(self._conn.cursor())
         try:
             cursor.row_factory = None  # not the one of the application

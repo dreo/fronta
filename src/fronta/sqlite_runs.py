@@ -267,23 +267,20 @@ class SqliteRuns:
 
     @contextlib.asynccontextmanager
     async def atomic(self, tx: Open | Bound) -> AsyncIterator[None]:
-        begin, commit = "SAVEPOINT fronta_run", ["RELEASE fronta_run"]
-        rollback = ["ROLLBACK TO fronta_run", *commit]
-        if isinstance(tx, Bound) and not await tx.begin():
-            begin, commit, rollback = "BEGIN IMMEDIATE", ["COMMIT"], ["ROLLBACK"]
-
-        async def end(statements: list[str]) -> None:
+        async def end(*statements: str) -> None:
             for statement in statements:
                 await tx.execute(statement)
 
-        await tx.execute(begin)
+        if isinstance(tx, Bound):
+            await tx.begin()
+        await tx.execute("SAVEPOINT fronta_run")
         try:
             yield
         except BaseException:
             with contextlib.suppress(sqlite3.Error):  # the first error has ended the transaction
-                await finish_cleanup(end(rollback))
+                await finish_cleanup(end("ROLLBACK TO fronta_run", "RELEASE fronta_run"))
             raise
-        await finish_cleanup(end(commit))
+        await finish_cleanup(end("RELEASE fronta_run"))
 
     async def open_run(self, tx: Open | Bound, workflow: str, key: str) -> RunRow:
         values = {"workflow": workflow, "key": key, "now": time.time()}
@@ -380,6 +377,8 @@ class SqliteRuns:
         return pause if await tx.write(lambda db: db.execute(_FAIL, values).rowcount) else 0
 
     async def cancel_run(self, tx: Open | Bound, run: RunRow) -> list[int]:
+        if isinstance(tx, CodeTransaction):
+            await tx.begin()  # it can wait for the lock: not between the time and the write
         values = {"run": run.id, "workflow": run.workflow, "now": time.time()}
         tasks = await tx.rows(_CANCEL_TASKS, values)
         await tx.rows(
@@ -401,7 +400,7 @@ class SqliteRuns:
         finished_at: datetime | None,
         delay_s: float,
     ) -> str | None:
-        values = {"id": task_id, "run": run.id, "workflow": run.workflow}
+        values = {"id": task_id, "run": run.id}
         # Bytes: the application can have its own type for a text.
         rows = await tx.rows(
             """
@@ -427,11 +426,7 @@ class SqliteRuns:
                 " finished_at = NULL WHERE id = :id",
                 {**values, "run_at": time.time() + delay_s},
             )
-            await tx.rows(
-                "DELETE FROM fronta_run_events"
-                " WHERE workflow = :workflow AND run_id = :run AND task_id = :id",
-                values,
-            )
+            await tx.rows("DELETE FROM fronta_run_events WHERE task_id = :id", {"id": task_id})
         return retried(run, task_id, outcome, name)
 
     async def list_runs(

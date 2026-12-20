@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -127,6 +127,22 @@ async def test_the_three_answers(client, run_worker):
     )
 
 
+async def test_a_stop_after_a_long_decision_has_its_own_time(client, run_worker):
+    ends = []
+
+    async def stop(run) -> Stop:
+        await run.conn.execute("SELECT 1")
+        await asyncio.sleep(0.5)
+        ends.append(datetime.now(UTC))
+        return Stop("no")
+
+    gate = Gate({1: [stop]})
+    (task_id,) = await add(client, gate, "a", Job(n=1))
+    async with run_worker(Worker(client, [job_task], workflows=[gate])):
+        await ended(client, [task_id])
+    assert (await client.get_task(task_id)).finished_at >= ends[0]
+
+
 async def test_run_at_permits_the_start_after_its_time(client, run_worker):
     """The end of a maintenance window, which the class returns also after the window."""
     end = later(0.5)
@@ -242,6 +258,11 @@ async def _naive(_run) -> RunAt:
     return RunAt(datetime.now())  # noqa: DTZ005  # the mistake
 
 
+async def _too_far(_run) -> RunAt:
+    """The year 10000 in UTC, which no list could read again."""
+    return RunAt(datetime(9999, 12, 31, 23, tzinfo=timezone(timedelta(hours=-5))))
+
+
 @pytest.mark.parametrize(
     ("answer", "error"),
     [
@@ -249,6 +270,7 @@ async def _naive(_run) -> RunAt:
         (_hang, "TimeoutError"),
         (_large, "StateTooLarge"),
         (_naive, "InvalidInput"),
+        (_too_far, "InvalidInput"),
         ("yes", "TypeError"),
     ],
 )

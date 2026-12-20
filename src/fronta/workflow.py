@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Protocol, Self
 
 from fronta import codec
 from fronta.errors import InvalidInput, RunClosed, StateTooLarge
-from fronta.model import Hint, State, check_key, check_name
+from fronta.model import Hint, State, check_key, check_name, check_run_at
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -36,9 +36,7 @@ class RunAt:
     time: datetime
 
     def __post_init__(self) -> None:
-        if not isinstance(self.time, datetime) or self.time.tzinfo is None:
-            msg = f"RunAt needs a timezone-aware datetime, got {self.time!r}"
-            raise InvalidInput(msg)
+        check_run_at(self.time)
 
 
 @dataclass(frozen=True, slots=True)

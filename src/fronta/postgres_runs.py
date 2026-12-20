@@ -27,7 +27,7 @@ _COLUMNS = sql.SQL(
 # One statement creates the run or locks it, waits for its last holder and sees what that one wrote.
 _OPEN = sql.SQL("""
 INSERT INTO fronta.runs (workflow, key) VALUES (%(workflow)s, %(key)s)
-ON CONFLICT (workflow, key) DO UPDATE SET updated_at = now() RETURNING {columns}
+ON CONFLICT (workflow, key) DO UPDATE SET updated_at = clock_timestamp() RETURNING {columns}
 """).format(columns=_COLUMNS)
 _LOCK = sql.SQL("""
 WITH locked AS (SELECT {columns} FROM fronta.runs WHERE id = %(id)s FOR UPDATE)

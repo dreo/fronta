@@ -31,7 +31,8 @@ UPDATE fronta.tasks t SET
             ELSE interval '1 second' END
         WHEN c.reason IN ('shutdown', 'worker_lost') THEN now()
         ELSE clock_timestamp() + make_interval(secs => {backoff}) END,
-    finished_at = CASE WHEN c.state <> 'queued' THEN now() END,
+    -- The answer of decide_start commits in the transaction of this code, which can be old.
+    finished_at = CASE WHEN c.state <> 'queued' THEN clock_timestamp() END,
     token = NULL, lease_until = NULL
 FROM locked c WHERE t.id = c.id AND t.token = c.token
 RETURNING t.id, t.type, t.limit_key, t.state, t.attempt, t.reason, t.workflow, t.run_id, c.unstarted, c.undecided

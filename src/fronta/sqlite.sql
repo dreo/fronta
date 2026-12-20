@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS fronta_run_events (
     task_id  INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS fronta_run_events_idx ON fronta_run_events (workflow, run_id, seq);
+CREATE INDEX IF NOT EXISTS fronta_run_events_task_idx ON fronta_run_events (task_id);  -- the purge of tasks
 CREATE TRIGGER IF NOT EXISTS fronta_tasks_finished AFTER UPDATE OF state ON fronta_tasks
     WHEN NEW.run_id IS NOT NULL AND OLD.state IN ('queued', 'running') AND NEW.state NOT IN ('queued', 'running')
 BEGIN

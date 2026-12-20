@@ -850,6 +850,66 @@ async def test_an_open_transaction_with_a_cancelled_run_costs_no_other_lease(cli
 # ------------------------------------------------------------------ retention
 
 
+async def test_times_in_a_long_transaction_are_those_of_the_change(client, dsn, run_worker):
+    """PostgreSQL has also the begin of the transaction: a purge could delete the news at once."""
+    workflow = Recorder()
+    async with client.subscribe("audit"):
+        pass
+    async with client.transaction() as tx:
+        await tx.enqueue(total_task, Job())  # PostgreSQL begins with the first statement
+        await asyncio.sleep(1.2)
+        before = datetime.now(UTC)
+        async with tx.run(workflow, "a") as run:
+            task_id = await run.enqueue(job_task, Job())
+            await run.cancel()
+    row, (closed,) = await client.get_task(task_id), await client.list_runs()
+    assert min(row.finished_at, row.cancel_requested_at) >= before
+    assert min(closed.created_at, closed.updated_at, closed.cancelled_at) >= before
+    tidy = Client(settings=Settings(dsn=dsn, **FAST | {"retention_s": 1, "purge_interval_s": 0.05}))
+    async with run_worker(Worker(tidy, [job_task], workflows=[workflow])):
+        await asyncio.sleep(0.3)
+    assert (await client.get_task(task_id)).state == "cancelled"
+    assert [s.backlog for s in (await client.stats()).subscriptions] == [1]
+    with pytest.raises(RunClosed):
+        async with client.run(workflow, "a") as run:
+            await run.enqueue(job_task, Job())
+
+
+async def test_the_end_of_a_slow_delivery_is_a_sign_of_life(client, run_worker):
+    class Slow(Recorder):
+        async def on_events(self, run, events) -> None:
+            await run.conn.execute("SELECT 1")
+            await asyncio.sleep(0.5)
+            self.end = datetime.now(UTC)
+            await super().on_events(run, events)
+
+    workflow = Slow()
+    async with run_worker(Worker(client, [job_task], workflows=[workflow])):
+        async with client.run(workflow, "a") as run:
+            await run.enqueue(job_task, Job())
+        await until_seen(workflow, "a", 1)
+    (row,) = await client.list_runs()
+    assert row.updated_at >= workflow.end
+
+
+async def test_the_purge_leaves_only_the_tasks_whose_event_waits(client, conn, run_worker):
+    """A run that always has news must not keep its whole history."""
+    workflow = Recorder()
+    async with client.run(workflow, "a") as run:
+        await run.enqueue_many(job_task, [Job(n=n) for n in range(5)])
+    async with run_worker(Worker(client, [job_task], workflows=[workflow])):
+        await until_seen(workflow, "a", 5)
+    async with client.run(workflow, "a") as run:
+        waiting = await run.enqueue(job_task, Job(n=5))
+    await Worker(client, [job_task]).run(until_idle=True)
+    await conn.execute("UPDATE fronta.tasks SET finished_at = now() - interval '9000 hour'")
+    assert await client.store.purge_tasks(conn, 60, 10) == 5
+    assert [t.id for t in await client.list_tasks()] == [waiting]
+    async with run_worker(Worker(client, [], workflows=[workflow])):
+        await until_seen(workflow, "a", 6)
+    assert await client.store.purge_tasks(conn, 60, 10) == 1
+
+
 async def test_the_purge_deletes_closed_and_idle_runs(client, conn):
     workflow = Recorder()
     ids = {}

@@ -749,12 +749,12 @@ class SqliteStore(SqliteFeeds, SqliteRuns):
         return await tx.read(_stats)
 
     async def purge_tasks(self, tx: Handle, retention_s: float, batch: int) -> int:
-        # The events of a run bring the results of its tasks.
+        # The event of a run brings the result of its task.
         old = """
             SELECT id FROM fronta_tasks t INDEXED BY fronta_tasks_finished_idx
             WHERE state IN ('succeeded', 'failed', 'cancelled') AND finished_at < ?
-                AND (run_id IS NULL OR NOT EXISTS (SELECT 1 FROM fronta_run_events e
-                    WHERE e.workflow = t.workflow AND e.run_id = t.run_id))
+                AND (run_id IS NULL OR NOT EXISTS (
+                    SELECT 1 FROM fronta_run_events e WHERE e.task_id = t.id))
             ORDER BY finished_at LIMIT ?
         """
         before = time.time() - retention_s
