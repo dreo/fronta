@@ -498,8 +498,10 @@ each retry. `task` is the row, as from `get_task`; `task.attempt` counts the sta
   it never starts without an answer.
 - While it decides, the task is `running` with `started_at` null, it uses a slot of the worker and its
   limits, and no event is written. Do not call other services in it: all work on this run waits.
-- Each run costs one transaction for each claim, and runs of the same workflow are asked at the same time
-  up to `workflow_concurrency`. For a longer break of many tasks use `pause`: a task with `RunAt` is
+- A worker asks in one transaction for all tasks of a run that it has claimed until then, and for up to
+  `workflow_concurrency` runs at once. So many small runs cost more than a large one: with
+  `FRONTA_CONCURRENCY=50`, a task needed 0.3 statements in one run and 1.2 in 100 runs (0.2 without
+  `decide_start`, 0.1 without a run). For a longer break of many tasks use `pause`: a task with `RunAt` is
   claimed and asked again each time.
 - `enqueue` writes into the task whether the class has the method. If a deployment adds the method, the
   tasks from before start without a question; if it removes the method, all tasks do.
