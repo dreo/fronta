@@ -48,7 +48,7 @@ async def feed_backfill_soak(conn, settings, seed_value, *, seconds=6):
         async def empty():
             row = await (
                 await conn.execute(
-                    "SELECT NOT EXISTS (SELECT FROM fronta.tasks "
+                    "SELECT NOT EXISTS (SELECT 1 FROM fronta.tasks "
                     "WHERE state IN ('queued','running'))"
                 )
             ).fetchone()

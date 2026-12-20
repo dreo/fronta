@@ -154,13 +154,6 @@ async def test_a_read_only_file_or_directory_is_refused(path, address):
         await client.stats()
 
 
-async def test_subscriptions_name_the_database_that_has_them(address):
-    async with Client(address) as client:
-        with pytest.raises(ConfigurationError, match="PostgreSQL"):
-            async with client.subscribe("orders"):
-                pass
-
-
 class Orders:
     """A workflow."""
 

@@ -38,7 +38,9 @@ from fronta.model import (
     TaskTypeRow,
     Waiting,
 )
+from fronta.sqlite_feed import Consumer, SqliteFeeds, subscriptions
 from fronta.sqlite_file import (
+    LOOK_S,
     Bound,
     Connection,
     File,
@@ -73,9 +75,6 @@ log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 4
 """The number of `fronta.postgres.SCHEMA_VERSION`: a release has one."""
-
-_LOOK_S = 0.05
-"""The interval of the looks for commits of other processes. One look costs some microseconds."""
 
 _LISTEN_RETRY_S = 1.0
 _OPEN_TRANSACTIONS = 2
@@ -151,7 +150,7 @@ class _Connections:
             await connection.close()
 
 
-class SqliteStore:
+class SqliteStore(SqliteFeeds):
     """`fronta.store.Store` on SQLite. `tx` is a handle of `fronta.sqlite_file`."""
 
     ERRORS: ClassVar[tuple[type[Exception], ...]] = (sqlite3.Error,)
@@ -161,6 +160,7 @@ class SqliteStore:
         self.settings = settings
         self._open: _Connections | None = None
         self._in_transaction: set[asyncio.Task[Any] | None] = set()
+        self._consumers: set[Consumer] = set()
 
     # ------------------------------------------------------------------ connections
 
@@ -206,6 +206,10 @@ class SqliteStore:
     async def close(self, *, immediate: bool = False) -> None:
         """If operations or transactions are in flight, the last of them closes the connections."""
         del immediate  # no hints wait here
+        consumers, self._consumers = self._consumers, set()  # from now on no new batch
+        for consumer in consumers:
+            with contextlib.suppress(*self.ERRORS):
+                await self.rollback(consumer)
         connections, self._open = self._open, None
         if connections is None:
             return
@@ -278,8 +282,9 @@ class SqliteStore:
     def _refuse_in_transaction(self) -> None:
         if asyncio.current_task() in self._in_transaction:
             msg = (
-                "SQLite has one writer: inside `client.transaction()`, this call would wait for its"
-                " own transaction. Use the transaction object, or call it after the block"
+                "SQLite has one writer: this call would wait for the open transaction of its own"
+                " code. Use the transaction object (in a feed batch: `batch.enqueue`), or call it"
+                " after the block"
             )
             raise RuntimeError(msg)
 
@@ -401,7 +406,7 @@ class SqliteStore:
                 for task_id in news.cancelled - cancelled:
                     on_hint(Hint("cancel", str(task_id)))
                 cancelled = news.cancelled
-            await asyncio.sleep(_LOOK_S)
+            await asyncio.sleep(LOOK_S)
 
     # ------------------------------------------------------------------ tasks
 
@@ -689,22 +694,6 @@ class SqliteStore:
         purge = f"DELETE FROM fronta_tasks WHERE id IN ({old})"  # noqa: S608  # constant text
         return await tx.write(lambda db: db.execute(purge, (before, batch)).rowcount)
 
-    async def purge_events(self, tx: Handle, retention_s: float, batch: int) -> dict[str, int]:
-        """There are no events without feeds."""
-        del tx, retention_s, batch
-        return {}
-
-    # ------------------------------------------------------------------ feeds
-
-    def feed(self) -> NoReturn:
-        msg = "client.subscribe() needs PostgreSQL: the SQLite store has no feeds"
-        raise ConfigurationError(msg)
-
-    async def register(self, *_: Any, **__: Any) -> NoReturn:  # noqa: ANN401  # never called
-        self.feed()
-
-    next_events = wait_for_events = ack = rollback = unregister = register
-
     # ------------------------------------------------------------------ runs
 
     def atomic(self, *_: Any, **__: Any) -> NoReturn:  # noqa: ANN401
@@ -981,7 +970,7 @@ def _stats(db: sqlite3.Connection) -> dict[str, Any]:
     return {
         "types": types,
         "pauses": _pauses(db),
-        "subscriptions": [],
+        "subscriptions": subscriptions(db, now),
         "workflows": [],
         "recent_failures": recent,
         "last_failures": [_record(columns, row) for row in last],

@@ -322,13 +322,12 @@ async def test_texts_and_the_largest_inputs_arrive_unchanged(client):
         assert (await client.get_task(id)).input == input.model_dump()
 
 
-@pytest.mark.postgres
-async def test_a_batch_of_a_feed_adds_many_tasks_and_the_feed_sees_each_new_one(client, conn):
+async def test_a_batch_of_a_feed_adds_many_tasks_and_the_feed_sees_each_new_one(client):
     async with client.subscribe("queued", states=["queued"]) as feed:
         await client.enqueue(sleep_task, In(), key="1")
         async for batch in feed:
             ids = await batch.enqueue_many(sleep_task, [In()] * 3, key=["1", "2", "3"])
-            assert await stored(conn) == 1
+            assert len(await client.list_tasks()) == 1
             await batch.ack()
             break
         assert ids[0] == batch.events[0].id

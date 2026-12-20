@@ -89,6 +89,7 @@ class Transaction:
         self._client = client
         self._owned = owned  # Fronta commits, so it knows when the hints can go out
         self._hints: set[Hint] = set()
+        self._open_runs = 0
         self._ended = False
 
     async def enqueue[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
@@ -123,7 +124,11 @@ class Transaction:
         The run stays locked until the transaction ends.
         """
         async with self._client.store.atomic(self.conn), self._run(workflow, id) as run:
-            yield run
+            self._open_runs += 1
+            try:
+                yield run
+            finally:
+                self._open_runs -= 1
 
     @contextlib.asynccontextmanager
     async def _run(self, workflow: Workflow, id: str) -> AsyncIterator[Run]:
@@ -224,6 +229,9 @@ class Batch(Transaction):
         """Delete the events and commit, together with the tasks and writes of this batch."""
         if self._ended:
             msg = "batch is no longer active"
+            raise RuntimeError(msg)
+        if self._open_runs:
+            msg = "call ack() after the block of batch.run(): the end of the block saves the run"
             raise RuntimeError(msg)
         await self._client.store.ack(self.conn, self.name, self.events)
         self._ended = True

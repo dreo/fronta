@@ -178,7 +178,6 @@ async def test_retry_delay_doubles_up_to_an_hour(client, conn, attempt, nominal)
     assert len({round(d, 3) for d in delays}) > 1  # jitter is real
 
 
-@pytest.mark.postgres
 async def test_only_applied_transitions_publish_feed_rows(client, conn):
     async with client.subscribe("ordering", states=list(State)):
         (row,) = await setup(client, conn)
