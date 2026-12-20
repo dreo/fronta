@@ -251,8 +251,9 @@ async def test_a_run_in_a_transaction_of_the_application(client, dsn, autocommit
 @pytest.mark.postgres
 async def test_own_sql_commits_with_the_run(client, conn, run_worker, subprocess_worker):
     """`run.conn`: one row for each event, also after a kill and an error behind the write."""
-    await conn.execute("DROP TABLE IF EXISTS ledger")
-    await conn.execute("CREATE TABLE ledger (run text, task bigint)")
+    # Not in the schema `fronta`, which comes first for the role of this name.
+    await conn.execute("DROP TABLE IF EXISTS public.ledger")
+    await conn.execute("CREATE TABLE public.ledger (run text, task bigint)")
     ids = []
     async with client.run(Ledger(), "a") as run:
         for n in range(3):
