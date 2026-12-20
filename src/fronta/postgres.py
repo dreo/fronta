@@ -293,15 +293,21 @@ RETURNING generation, backfill
 _PUBLISH = sql.SQL("""
 INSERT INTO fronta.task_types (name, executor, input_schema, output_schema,
     max_concurrency, max_concurrency_per_key, fingerprint, updated_at)
-SELECT %(name)s, %(executor)s, %(input_schema)s::jsonb, %(output_schema)s::jsonb,
-    %(max_concurrency)s, %(max_concurrency_per_key)s, %(fingerprint)s, now()
+SELECT t.name, t.executor, t.input_schema::jsonb, t.output_schema::jsonb,
+    t.max_concurrency, t.max_concurrency_per_key, t.fingerprint, now()
+FROM unnest(%(name)s::text[], %(executor)s::text[], %(input_schema)s::text[],
+    %(output_schema)s::text[], %(max_concurrency)s::integer[],
+    %(max_concurrency_per_key)s::integer[], %(fingerprint)s::text[])
+    AS t(name, executor, input_schema, output_schema, max_concurrency, max_concurrency_per_key,
+        fingerprint)
+ORDER BY t.name  -- one order of the row locks for all workers
 ON CONFLICT (name) DO UPDATE SET
     executor = EXCLUDED.executor, input_schema = EXCLUDED.input_schema,
     output_schema = EXCLUDED.output_schema, max_concurrency = EXCLUDED.max_concurrency,
     max_concurrency_per_key = EXCLUDED.max_concurrency_per_key,
     fingerprint = EXCLUDED.fingerprint, updated_at = now()
-RETURNING (SELECT t.fingerprint FROM fronta.task_types t WHERE t.name = fronta.task_types.name)
-    AS previous_fingerprint
+RETURNING name,
+    (SELECT t.fingerprint FROM fronta.task_types t WHERE t.name = fronta.task_types.name)
 """)
 
 _GET_TASK_TYPES = sql.SQL("SELECT {cols} FROM fronta.task_types ORDER BY name").format(
@@ -755,24 +761,19 @@ class PostgresStore:
     # ------------------------------------------------------------------ operation
 
     async def publish_types(self, conn: Conn, specs: list[TaskTypeSpec]) -> dict[str, str]:
-        replaced = {}
-        async with conn.transaction():
-            for spec in specs:
-                params = {
-                    "name": spec.name,
-                    "executor": spec.executor.value,
-                    "input_schema": json.dumps(spec.input_schema),
-                    "output_schema": (
-                        None if spec.output_schema is None else json.dumps(spec.output_schema)
-                    ),
-                    "max_concurrency": spec.max_concurrency,
-                    "max_concurrency_per_key": spec.max_concurrency_per_key,
-                    "fingerprint": spec.fingerprint,
-                }
-                rec = await (await conn.execute(_PUBLISH, params)).fetchone()
-                if rec is not None and rec[0] is not None:
-                    replaced[spec.name] = str(rec[0])
-        return replaced
+        params = {
+            "name": [s.name for s in specs],
+            "executor": [s.executor.value for s in specs],
+            "input_schema": [json.dumps(s.input_schema) for s in specs],
+            "output_schema": [
+                None if s.output_schema is None else json.dumps(s.output_schema) for s in specs
+            ],
+            "max_concurrency": [s.max_concurrency for s in specs],
+            "max_concurrency_per_key": [s.max_concurrency_per_key for s in specs],
+            "fingerprint": [s.fingerprint for s in specs],
+        }
+        published = await (await conn.execute(_PUBLISH, params)).fetchall()
+        return {name: previous for name, previous in published if previous is not None}
 
     async def get_task_types(self, conn: Conn) -> list[TaskTypeRow]:
         async with conn.cursor(row_factory=dict_row) as cur:

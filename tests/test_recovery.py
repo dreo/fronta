@@ -486,6 +486,27 @@ async def test_a_feed_reports_a_silent_connection(client):
             await asyncio.wait_for(consume(remote, links), 10)
 
 
+async def test_all_types_are_published_in_one_round_trip(client):
+    """With one round trip for each type, the start of a worker depends on their number."""
+    answers = []
+
+    async def hold(_request, answer):
+        if b"INSERT 0 " in answer:
+            answers.append(answer)
+
+    async def handler(_ctx, _inp):
+        pass
+
+    definitions = [task(f"type{i}", input=In)(handler) for i in range(20)]
+    async with _relay(client.settings.dsn, hold) as (relayed, _links):
+        worker = Worker(Client(relayed), definitions)
+        worker.request_shutdown()  # after the checks of the start
+        assert await worker.run() == 0
+    assert len(answers) == 1
+    async with client.store.short() as conn:
+        assert len(await client.store.get_task_types(conn)) == 20
+
+
 async def test_hints_come_again_after_their_connection_fell_silent(client, conn, monkeypatch):
     monkeypatch.setattr(hints, "_SEND_LIMIT_S", 0.5)
     await conn.execute("LISTEN fronta_wake")
