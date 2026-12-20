@@ -50,7 +50,6 @@ from fronta.model import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable
-    from contextlib import AbstractAsyncContextManager
     from datetime import timedelta
     from uuid import UUID
 
@@ -519,8 +518,19 @@ class PostgresStore:
         )
         raise ConfigurationError(msg)
 
-    def short(self) -> AbstractAsyncContextManager[Conn]:
-        return self._connections.short.connection()
+    @contextlib.asynccontextmanager
+    async def short(self) -> AsyncIterator[Conn]:
+        """The server limits its statements. A connection that falls silent needs a limit here."""
+        limit_s = self.settings.connect_timeout_s + self.settings.statement_timeout_s
+        limit = asyncio.timeout(limit_s)
+        try:
+            async with limit, self._connections.short.connection() as conn:
+                yield conn
+        except TimeoutError as exc:
+            if not limit.expired():  # an error of the operation itself
+                raise
+            msg = f"no answer from PostgreSQL within {limit_s:g} s"
+            raise psycopg.OperationalError(msg) from exc
 
     @contextlib.asynccontextmanager
     async def reserved(self) -> AsyncIterator[Conn]:

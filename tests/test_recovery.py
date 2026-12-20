@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from fronta import Client, Reason, Settings, State, Worker, task
 from fronta.model import NewTask
@@ -344,6 +345,53 @@ async def test_a_claim_that_commits_after_its_connection_was_lost_goes_back(
 
 async def _over(client, task_id):
     return (await client.get_task(task_id)).finished_at is not None
+
+
+@contextlib.asynccontextmanager
+async def _relay(dsn):
+    """A TCP relay before PostgreSQL. An open connection can fall silent without an end."""
+    target = conninfo_to_dict(dsn)
+    links = {}  # the task of each connection -> whether its data passes
+
+    async def pump(reader, writer, passing):
+        while data := await reader.read(65536):
+            await passing.wait()
+            writer.write(data)
+
+    async def link(reader, writer):
+        passing = links[asyncio.current_task()] = asyncio.Event()
+        passing.set()
+        upstream, server = await asyncio.open_connection(target["host"], target["port"])
+        try:
+            async with asyncio.TaskGroup() as group:
+                group.create_task(pump(reader, server, passing)).add_done_callback(
+                    lambda _: server.close()
+                )
+                await pump(upstream, writer, passing)
+        finally:
+            writer.close()
+            server.close()
+
+    async with await asyncio.start_server(link, "127.0.0.1", 0) as listener:
+        port = listener.sockets[0].getsockname()[1]
+        yield make_conninfo(dsn, host="127.0.0.1", port=port), links
+        for connection in links:
+            connection.cancel()
+
+
+async def test_a_worker_gives_up_connections_that_fall_silent(client, dsn, run_worker):
+    async with _relay(dsn) as (relayed, links):
+        limits = {"statement_timeout_s": 0.5, "connect_timeout_s": 1.0, "pool_size": 1}
+        async with run_worker(
+            Worker(Client(settings=Settings(dsn=relayed, **{**FAST, **limits})), [sleep_task])
+        ):
+            first = await client.enqueue(sleep_task, In())
+            await wait_until(lambda: _state(client, first, State.SUCCEEDED))
+            for passing in links.values():
+                passing.clear()
+            second = await client.enqueue(sleep_task, In())
+            await wait_until(lambda: _state(client, second, State.SUCCEEDED), timeout=20)
+    assert (await client.get_task(second)).attempt == 1
 
 
 async def test_workers_forked_from_one_application_have_their_own_identity(client, conn, settings):

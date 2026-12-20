@@ -55,7 +55,7 @@ class Store[TxT](Protocol):
         """Raise `ConfigurationError` unless the schema is exactly the one of this release."""
 
     def short(self) -> AbstractAsyncContextManager[TxT]:
-        """One operation, one commit."""
+        """One operation, one commit. Without an answer in time, it raises a temporary error."""
 
     def reserved(self) -> AbstractAsyncContextManager[TxT]:
         """For lease renewals: never waits for `short()` or `long()` work."""

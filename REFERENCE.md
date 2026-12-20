@@ -582,7 +582,7 @@ at startup. Durations are seconds and must be finite; caps are bytes.
 | `FRONTA_DSN` | — | PostgreSQL connection string; required wherever Fronta opens its own connections |
 | `FRONTA_CONCURRENCY` | 10 | attempts a worker runs at once (both executors) |
 | `FRONTA_POOL_SIZE` | 4 | ordinary connections of a client, and the most that its open `transaction()` blocks use in addition; renewals have a reserved connection |
-| `FRONTA_CONNECT_TIMEOUT_S` / `FRONTA_STATEMENT_TIMEOUT_S` | 10 / 30 | connection/readiness and statement deadlines |
+| `FRONTA_CONNECT_TIMEOUT_S` / `FRONTA_STATEMENT_TIMEOUT_S` | 10 / 30 | connection/readiness and statement deadlines; an operation without any answer ends after the sum of both, so a connection that falls silent cannot hang a worker or a client |
 | `FRONTA_LEASE_S` / `FRONTA_HEARTBEAT_S` | 30 / 10 | lease length and heartbeat interval (at most half the lease) |
 | `FRONTA_ATTEMPT_TIMEOUT_S` | 3600 | an attempt that takes longer is stopped |
 | `FRONTA_BACKOFF_S` | 1 | delay before the first retry after an error or a timeout, 0 to 3600; it doubles with each attempt, at most one hour |

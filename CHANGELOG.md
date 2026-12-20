@@ -54,6 +54,9 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - A handler never starts with an old lease or after a shutdown signal. Before, it could start after
   its task had already failed, when another handler had blocked the event loop.
 - A task whose claim was answered late no longer ends as `worker_lost` without a start.
+- A database connection that falls silent without an end no longer hangs a worker, which then claimed
+  nothing more, or a call of the client. After `FRONTA_CONNECT_TIMEOUT_S` plus
+  `FRONTA_STATEMENT_TIMEOUT_S` the operation fails like one on a broken connection.
 - A second signal or the cancellation of `Worker.run()` during a claim gives the claimed tasks back;
   before, they waited for the end of their leases.
 - A claim no longer locks queued rows of published types that its worker does not accept. Such
