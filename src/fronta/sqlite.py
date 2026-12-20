@@ -161,10 +161,15 @@ class _Connections(NamedTuple):
 
 
 class _Block:
-    """Application code that has the write lock, or will need it. Its own tasks see this too."""
+    """Application code that has the write lock, or will need it."""
 
-    def __init__(self, path: Path, outside: _Block | None) -> None:
+    def __init__(self, path: Path, task: asyncio.Task[Any] | None, outside: _Block | None) -> None:
         self.path, self.outside, self.is_open = path, outside, True
+        self.task = task  # None: also in all tasks that it creates, such as that of workflow code
+
+    def refuses(self, path: Path) -> bool:
+        here = self.task is None or self.task is asyncio.current_task()
+        return self.is_open and self.path == path and here
 
 
 _BLOCK: ContextVar[_Block | None] = ContextVar("fronta_sqlite_block", default=None)
@@ -286,11 +291,11 @@ class SqliteStore(SqliteRuns):
     def _refuse_in_transaction(self) -> None:
         block = _BLOCK.get()
         while block is not None:
-            if block.is_open and block.path == self._file.path:
+            if block.refuses(self._file.path):
                 msg = (
-                    "SQLite has one writer: inside `client.transaction()`, `client.run()` or the"
-                    " code of a workflow, this call would wait for its own transaction. Use the"
-                    " transaction or the run, or call it after the block"
+                    "SQLite has one writer: inside `client.transaction()`, `client.run()` or"
+                    " workflow code, this call would wait for its own transaction. Use the"
+                    " transaction object or the run, or call it after the block"
                 )
                 raise RuntimeError(msg)
             block = block.outside
@@ -313,7 +318,8 @@ class SqliteStore(SqliteRuns):
     ) -> AsyncIterator[Open]:
         self._refuse_in_transaction()
         _, reader, long, code, _ = self._connections
-        block = _Block(self._file.path, _BLOCK.get())
+        task = None if workflow else asyncio.current_task()
+        block = _Block(self._file.path, task, _BLOCK.get())
         _BLOCK.set(block)
         try:
             if workflow:

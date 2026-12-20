@@ -56,6 +56,9 @@ class SqliteConn:
     async def read(self, run: Any) -> Any:
         return await self._tx.read(run)
 
+    async def rows(self, sql: str, params: Any) -> Any:
+        return await self._tx.rows(sql, params)
+
     async def execute(self, sql: str, params: Any = ()) -> Any:
         for pattern, text in _DIALECT.items():
             sql = re.sub(pattern, text, sql)

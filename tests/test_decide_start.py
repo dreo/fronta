@@ -380,6 +380,8 @@ async def test_a_lost_answer_of_the_commit_costs_no_task(client, run_worker, mon
         if not cut:
             cut.append(1)
             await tx.execute("COMMIT")
+            if client.settings.dsn.startswith("sqlite"):
+                raise store.TEMPORARY_ERRORS[0]
             tx.pgconn.finish()
         return started
 
@@ -427,6 +429,7 @@ async def test_a_missing_class_holds_up_only_its_tasks(client, run_worker, caplo
     assert sorted(STARTED) == [(1, 1), (2, 1), (3, 1)]
 
 
+@pytest.mark.postgres  # tests/test_sqlite.py has the same for SQLite
 async def test_tasks_of_a_missing_class_cost_a_claim_nothing(client, conn):
     await client.store.publish_types(conn, [job_task.spec])
     await client.enqueue(job_task, Job(n=1))
