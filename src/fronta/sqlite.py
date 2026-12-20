@@ -270,7 +270,7 @@ class SqliteStore:
             raise RuntimeError(msg)
 
     @contextlib.asynccontextmanager
-    async def short(self) -> AsyncIterator[Short]:
+    async def short(self, *, fresh: bool = False) -> AsyncIterator[Short]:  # noqa: ARG002 - a file does not go silent
         yield self._short(self.settings.statement_timeout_s)
 
     @contextlib.asynccontextmanager

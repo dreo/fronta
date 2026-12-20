@@ -163,6 +163,9 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - A shutdown uses an attempt of each task that it stops after the grace period: without an attempt
   left, the task is `failed` with the reason `shutdown`. Before, it always went back to the queue. A
   task that was claimed but not started still goes back, and no longer counts as an attempt.
+- A worker that is stopped while its database is gone ends by itself soon after the grace period. One
+  error line names the tasks whose outcome it did not store, and the exit status is 72. Before, it
+  waited for the database without a limit. [Longest stop](REFERENCE.md#lifecycle).
 - A retry after `shutdown` or `worker_lost` starts at once, without the backoff.
 - `requeue` permits exactly one more start, without retries.
 - The task types of `GET /api/v1/task-types` and `list_task_types` have `tags` and `limit_name` in place

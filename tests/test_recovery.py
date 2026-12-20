@@ -18,6 +18,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from fronta import Client, Reason, Settings, State, Worker, hints, postgres, task
 from fronta.model import Applied, NewTask
+from fronta.worker import EXIT_NOT_STORED
 from tests.conftest import FAST, REPO, wait_until, worker_env
 from tests.workers import In, sleep_task
 
@@ -384,10 +385,11 @@ async def test_a_claim_that_commits_after_its_connection_was_lost_goes_back(
 
 
 @contextlib.asynccontextmanager
-async def _relay(dsn, hold=None):
+async def _relay(dsn, hold=None, outage=()):
     """A TCP relay before PostgreSQL. An open connection can fall silent without an end.
 
-    `hold(request, answer)` runs before an answer passes.
+    `hold(request, answer)` runs before an answer passes. With "refused" or "silent" in `outage`,
+    a new connection does not reach the database.
     """
     target = conninfo_to_dict(dsn)
     links = {}  # the task of each connection -> whether its data passes
@@ -399,6 +401,14 @@ async def _relay(dsn, hold=None):
             writer.write(data)
 
     async def link(reader, writer):
+        passing = links[asyncio.current_task()] = asyncio.Event()
+        if outage:
+            try:
+                if "silent" in outage:
+                    await passing.wait()
+            finally:
+                writer.close()
+            return
         request = b""
 
         async def asked(data):
@@ -409,7 +419,6 @@ async def _relay(dsn, hold=None):
             if hold is not None:
                 await hold(request, data)
 
-        passing = links[asyncio.current_task()] = asyncio.Event()
         passing.set()
         upstream, server = await asyncio.open_connection(target["host"], target["port"])
         try:
@@ -446,6 +455,126 @@ async def test_a_worker_gives_up_connections_that_fall_silent(client, dsn, run_w
             second = await client.enqueue(sleep_task, In())
             await wait_until(lambda: _state(client, second, State.SUCCEEDED), timeout=20)
     assert (await client.get_task(second)).attempt == 1
+
+
+@contextlib.asynccontextmanager
+async def _worker_behind_a_relay(dsn, *args, **limits):
+    """A running worker, and `cut()`, which takes its database away."""
+    outage = []
+    async with _relay(dsn, outage=outage) as (relayed, links):
+        settings = Settings(dsn=relayed, **{**FAST, **limits})
+        worker = Worker(Client(settings=settings), *args[:1], workflows=args[1:])
+        run = asyncio.create_task(worker.run())
+        await asyncio.wait_for(worker.started.wait(), 15)
+
+        def cut(kind):
+            outage.append(kind)
+            for connection, passing in links.items():
+                if kind == "refused":
+                    connection.cancel()
+                passing.clear()
+
+        yield worker, run, cut, outage
+        run.cancel()
+        await asyncio.wait({run})
+
+
+def _not_stored(caplog):
+    return [r.getMessage() for r in caplog.records if "did not confirm" in r.getMessage()]
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("signals", [1, 2])
+@pytest.mark.parametrize("kind", ["refused", "silent"])
+async def test_a_shutdown_without_a_database_ends(client, dsn, caplog, kind, signals):
+    """With a result that is not stored, and with a claim whose answer got lost."""
+    async with _worker_behind_a_relay(dsn, [sleep_task]) as (worker, run, cut, _):
+        task_id = await client.enqueue(sleep_task, In(sleep_s=0.5))
+        await wait_until(lambda: _state(client, task_id, State.RUNNING))
+        cut(kind)
+        await asyncio.sleep(1)
+        for _ in range(signals):
+            worker.request_shutdown()
+        assert await asyncio.wait_for(run, 15) == EXIT_NOT_STORED
+    (line,) = _not_stored(caplog)
+    assert f"the outcome of task(s) {task_id}" in line
+    assert "a claim whose answer got lost" in line
+    assert (await client.get_task(task_id)).state is State.RUNNING  # until a reaper finds it
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("signals", [1, 2])
+@pytest.mark.parametrize("kind", ["refused", "silent"])
+async def test_a_database_that_returns_in_a_shutdown_gets_the_result(
+    client, dsn, caplog, kind, signals
+):
+    """The connections from before the outage stay dead."""
+    async with _worker_behind_a_relay(dsn, [sleep_task]) as (worker, run, cut, outage):
+        task_id = await client.enqueue(sleep_task, In(sleep_s=0.5))
+        await wait_until(lambda: _state(client, task_id, State.RUNNING))
+        cut(kind)
+        await asyncio.sleep(1)
+        for _ in range(signals):
+            worker.request_shutdown()
+        await asyncio.sleep(1)
+        outage.clear()
+        assert await asyncio.wait_for(run, 15) == 0
+    assert _not_stored(caplog) == []
+    assert (await client.get_task(task_id)).state is State.SUCCEEDED
+
+
+@pytest.mark.postgres
+async def test_a_handler_that_loses_its_lease_in_a_shutdown_is_reported(client, dsn, caplog):
+    async with _worker_behind_a_relay(dsn, [sleep_task], grace_s=6.0) as (worker, run, cut, _):
+        task_id = await client.enqueue(sleep_task, In(sleep_s=60))
+        await wait_until(lambda: _state(client, task_id, State.RUNNING))
+        cut("refused")
+        worker.request_shutdown()
+        # 13 s if the outage also hit a claim, else 4 s. REFERENCE.md promises `grace_s` + 15 s.
+        assert await asyncio.wait_for(run, 6 + 15) == EXIT_NOT_STORED
+    (line,) = _not_stored(caplog)
+    assert f"the outcome of task(s) {task_id}, whose lease is lost" in line
+
+
+@pytest.mark.postgres
+async def test_an_idle_worker_ends_while_its_question_for_the_next_task_gets_no_answer(dsn):
+    """Nothing is lost then, so this is a clean end."""
+    asked = asyncio.Event()
+
+    async def hold(request, _answer):
+        if b"fronta.next_wake(" in request:
+            asked.set()
+            await asyncio.sleep(60)
+
+    async with _relay(dsn, hold) as (relayed, _):
+        limits = {"statement_timeout_s": 60.0}
+        worker = Worker(Client(settings=Settings(dsn=relayed, **{**FAST, **limits})), [sleep_task])
+        run = asyncio.create_task(worker.run())
+        await asyncio.wait_for(asked.wait(), 15)
+        worker.request_shutdown()
+        assert await asyncio.wait_for(run, 12) == 0
+
+
+@pytest.mark.postgres
+async def test_workflow_code_does_not_hold_up_a_shutdown_without_a_database(client, dsn):
+    """The rollback of its transaction gets no answer."""
+    entered = asyncio.Event()
+
+    class Slow:
+        name = "slow"
+
+        async def on_events(self, _run, _events):
+            entered.set()
+            await asyncio.sleep(60)
+
+    limits = {"statement_timeout_s": 60.0}
+    async with _worker_behind_a_relay(dsn, [sleep_task], Slow(), **limits) as (worker, run, cut, _):
+        async with client.run(Slow(), "one") as opened:
+            await opened.enqueue(sleep_task, In())
+        await asyncio.wait_for(entered.wait(), 15)
+        cut("silent")
+        worker.request_shutdown()
+        await asyncio.wait_for(run, 15)
 
 
 @pytest.mark.postgres
