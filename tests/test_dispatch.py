@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from psycopg import sql
 
 from fronta import Client, Reason, Settings, State, Worker, task
 from fronta import worker as worker_module
@@ -84,7 +85,9 @@ async def test_a_renewal_does_not_wait_for_a_locked_row(client, conn, dsn):
 
 @pytest.mark.postgres
 @pytest.mark.parametrize("operation", ["complete", "release_claim"])
-async def test_completion_locks_follow_renewal_id_order(client, conn, dsn, operation):
+async def test_a_completion_settles_the_row_of_a_renewal_after_its_commit(
+    client, conn, dsn, operation
+):
     await client.store.publish_types(conn, [sleep_task.spec])
     for _ in range(2):
         await client.store.enqueue(conn, NewTask("sleep", "{}"))
@@ -98,8 +101,8 @@ async def test_completion_locks_follow_renewal_id_order(client, conn, dsn, opera
     )
     low, high = rows
     async with await psycopg.AsyncConnection.connect(dsn) as holder:
-        # Renewal creates a new row version before the completion's snapshot. The completion
-        # must follow that version after waiting; targeting the new ctid would silently miss it.
+        # The renewal holds low until its commit, with a new row version. The write does not wait
+        # for it: it settles high now, and low after the commit.
         lease = (low.id, CLAIM_TOKEN)
         assert await client.store.renew(holder, [lease], 30) == {lease: False}
         write = asyncio.create_task(
@@ -109,21 +112,14 @@ async def test_completion_locks_follow_renewal_id_order(client, conn, dsn, opera
         )
         try:
 
-            async def waiting():
+            async def high_settled():
                 row = await (
-                    await holder.execute(
-                        "SELECT wait_event_type = 'Lock' FROM pg_stat_activity WHERE pid = %s",
-                        (conn.info.backend_pid,),
-                    )
+                    await holder.execute("SELECT token FROM fronta.tasks WHERE id = %s", (high.id,))
                 ).fetchone()
-                return row[0]
+                return row[0] is None
 
-            await wait_until(waiting)
-            # A reverse-order writer already owns high here and would deadlock against a
-            # renewal that owns low. The ordered writer waits for low before touching high.
-            await holder.execute(
-                "SELECT 1 FROM fronta.tasks WHERE id = %s FOR UPDATE NOWAIT", (high.id,)
-            )
+            await wait_until(high_settled)
+            assert not write.done()
         finally:
             await holder.commit()
             await asyncio.wait_for(write, 5)
@@ -486,28 +482,43 @@ async def test_a_connection_lost_while_a_refused_batch_is_split_loses_no_outcome
     rows = await batch_claims(client, conn)
     data = ["1" + "0" * 140_000, "1", "1"]  # the first is refused: the batch is split
     batch = [completion(r, "succeed", d) for r, d in zip(rows, data, strict=True)]
-    async with (
-        await psycopg.AsyncConnection.connect(dsn) as holder,
-        await psycopg.AsyncConnection.connect(dsn, autocommit=True) as doomed,
-    ):
-        await holder.execute("SELECT 1 FROM fronta.tasks WHERE id = %s FOR UPDATE", (ids[1],))
-        write = asyncio.create_task(client.store.complete(doomed, batch))
+    # The second row waits for a lock of the holder. A lock of the row would not do: a completion
+    # skips the rows that others hold.
+    await conn.execute(
+        "CREATE FUNCTION public.wait_for_holder() RETURNS trigger LANGUAGE plpgsql"
+        " AS 'BEGIN PERFORM pg_advisory_xact_lock_shared(7); RETURN NEW; END'"
+    )
+    await conn.execute(
+        sql.SQL(
+            "CREATE TRIGGER wait_for_holder BEFORE UPDATE ON fronta.tasks FOR EACH ROW"
+            " WHEN (OLD.id = {}) EXECUTE FUNCTION public.wait_for_holder()"
+        ).format(ids[1])
+    )
+    try:
+        async with (  # the holder ends first: else a failure waits for the end of `doomed`
+            await psycopg.AsyncConnection.connect(dsn, autocommit=True) as doomed,
+            await psycopg.AsyncConnection.connect(dsn) as holder,
+        ):
+            await holder.execute("SELECT pg_advisory_xact_lock(7)")
+            write = asyncio.create_task(client.store.complete(doomed, batch))
 
-        async def first_row_written():
-            row = await (
-                await conn.execute(
-                    "SELECT count(*) FROM fronta.tasks t WHERE id = %s AND NOT EXISTS (SELECT FROM"
-                    " fronta.tasks s WHERE s.id = t.id FOR UPDATE SKIP LOCKED)",
-                    (ids[0],),
-                )
-            ).fetchone()
-            return row[0] == 1
+            async def first_row_written():
+                row = await (
+                    await conn.execute(
+                        "SELECT count(*) FROM fronta.tasks t WHERE id = %s AND NOT EXISTS (SELECT"
+                        " FROM fronta.tasks s WHERE s.id = t.id FOR UPDATE SKIP LOCKED)",
+                        (ids[0],),
+                    )
+                ).fetchone()
+                return row[0] == 1
 
-        await wait_until(first_row_written)
-        await conn.execute("SELECT pg_terminate_backend(%s)", (doomed.info.backend_pid,))
-        with pytest.raises(client.store.TEMPORARY_ERRORS):
-            await write
-    applied = await client.store.complete(conn, batch)
+            await wait_until(first_row_written)
+            await conn.execute("SELECT pg_terminate_backend(%s)", (doomed.info.backend_pid,))
+            with pytest.raises(client.store.TEMPORARY_ERRORS):
+                await write
+        applied = await client.store.complete(conn, batch)
+    finally:
+        await conn.execute("DROP FUNCTION public.wait_for_holder() CASCADE")
     assert [(task.id, task.state) for task in applied] == [
         (ids[0], State.FAILED),
         (ids[1], State.SUCCEEDED),
