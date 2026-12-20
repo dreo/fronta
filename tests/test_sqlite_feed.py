@@ -6,6 +6,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -245,12 +246,48 @@ async def test_a_batch_that_lost_its_transaction_cannot_be_acknowledged(client, 
         task_id = await client.enqueue(sleep_task, In())
         batch = await pull(feed)
         await batch.conn.execute(statement)
-        with pytest.raises(sqlite3.OperationalError, match="did not commit"):
+        with pytest.raises(sqlite3.OperationalError, match="nothing of this transaction is stored"):
             await batch.enqueue(sleep_task, In())
-        with pytest.raises(sqlite3.OperationalError, match="did not commit"):
+        with pytest.raises(sqlite3.OperationalError, match="nothing of this transaction is stored"):
             await batch.ack()
         assert [event.id for event in (await pull(feed)).events] == [task_id]
     assert [task.id for task in await client.list_tasks()] == [task_id]
+
+
+async def test_a_cancelled_call_ends_only_its_batch(client):
+    """Nobody knows if its statement has run. But the next batch does not care."""
+
+    def slow(db):
+        db.execute("DELETE FROM fronta_tasks")
+        time.sleep(0.3)
+
+    async with subscribe(client) as feed:
+        task_id = await client.enqueue(sleep_task, In())
+        batch = await pull(feed)
+        await batch.conn.execute("SELECT 1")
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(batch.conn.write(slow), 0.1)
+        with pytest.raises(sqlite3.OperationalError, match="a call in it was cancelled"):
+            await batch.ack()
+        batch = await pull(feed)
+        assert [event.id for event in batch.events] == [task_id]
+        child = await batch.enqueue(sleep_task, In())
+        await batch.ack()
+        assert [task.id for task in await client.list_tasks()] == [child, task_id]
+
+
+async def test_a_first_use_can_be_tried_again_after_a_timeout(client, sqlite_dsn):
+    """Another writer holds the lock for longer than the application wants to wait."""
+    async with subscribe(client) as feed, Client(sqlite_dsn) as other:
+        await client.enqueue(sleep_task, In())
+        batch = await pull(feed)
+        async with other.transaction():
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(batch.enqueue(sleep_task, In()), 0.2)
+        await asyncio.wait_for(other.enqueue(sleep_task, In()), 1)  # the lock is free
+        child = await batch.enqueue(sleep_task, In())
+        await batch.ack()
+        assert (await client.get_task(child)).state is State.QUEUED
 
 
 async def test_unsubscribe_waits_for_the_open_batches_of_a_busy_subscription(client):

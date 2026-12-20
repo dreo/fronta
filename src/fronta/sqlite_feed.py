@@ -17,16 +17,16 @@ import logging
 import sqlite3
 import time
 from collections import Counter
-from functools import partial
 from typing import TYPE_CHECKING, Any, TypedDict
 from uuid import UUID, uuid4
 
 from fronta.cleanup import finish_cleanup
 from fronta.model import Reason, State, TaskEvent
-from fronta.sqlite_file import LOOK_S, Connection, Open, Unavailable, commit, end
+from fronta.sqlite_file import LOOK_S, Connection, Open, Unavailable
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
+    from contextlib import AbstractAsyncContextManager
 
     from fronta.config import Settings
     from fronta.sqlite_file import File, Handle, Run, Short
@@ -233,18 +233,16 @@ class SqliteFeeds:
 
         @property
         def _file(self) -> File: ...
-        def _short(self, limit_s: float, *, urgent: bool = False) -> Short: ...
+        def short(self) -> AbstractAsyncContextManager[Short]: ...
+        def reserved(self, limit_s: float) -> AbstractAsyncContextManager[Short]: ...
         async def _begin(self, connection: Connection, limit_s: float) -> None: ...
         def _refuse_in_transaction(self) -> None: ...
         async def check_schema(self, tx: Handle) -> None: ...
 
-    def _commits(self) -> Short:
-        """Marks, registrations and backfills commit by themselves."""
-        return self._short(self.settings.statement_timeout_s)
-
     @contextlib.asynccontextmanager
     async def feed(self) -> AsyncIterator[Consumer]:
-        await self.check_schema(self._commits())
+        async with self.short() as tx:
+            await self.check_schema(tx)
         connection = Connection(self._file, self.settings.connect_timeout_s)
         consumer = Consumer(connection, self._begin_batch)
         self._consumers.add(consumer)
@@ -292,9 +290,10 @@ class SqliteFeeds:
             "generation": str(uuid4()),
             "now": now,
         }
-        [(generation, pending)] = await self._commits().write(
-            lambda db: db.execute(_REGISTER, values).fetchall()
-        )
+        async with self.short() as short:
+            [(generation, pending)] = await short.write(
+                lambda db: db.execute(_REGISTER, values).fetchall()
+            )
         return UUID(generation), None if pending is None else json.loads(pending)
 
     async def _backfill(self, tx: Consumer, name: str, generation: UUID, marker: Backfill) -> bool:
@@ -323,7 +322,8 @@ class SqliteFeeds:
         part = await tx._connection.read(
             lambda db: _next_part(db, name, of, limit), self.settings.statement_timeout_s
         )
-        return await self._commits().write(lambda db: _project(db, name, of, part, limit))
+        async with self.short() as short:
+            return await short.write(lambda db: _project(db, name, of, part, limit))
 
     async def unregister(self, tx: Handle, name: str) -> None:
         """Consumers get no new batch while this waits for the open ones."""
@@ -372,7 +372,8 @@ class SqliteFeeds:
             "lease_s": self.settings.lease_s,
             "limit": limit,
         }
-        rows = await self._commits().write(lambda db: _take(db, take))
+        async with self.short() as short:
+            rows = await short.write(lambda db: _take(db, take))
         if not rows or tx.batch != batch:  # the client was closed meanwhile
             tx.batch = None
             return []
@@ -398,18 +399,18 @@ class SqliteFeeds:
             await asyncio.sleep(LOOK_S)
 
     async def _renew(self, batch: str) -> None:
-        short = self._short(self.settings.renew_timeout_s, urgent=True)
         pause_s = self.settings.heartbeat_s
         while True:
             await asyncio.sleep(pause_s)
             pause_s = self.settings.heartbeat_s
             try:
-                await short.write(
-                    lambda db: db.execute(
-                        "UPDATE fronta_events SET held_until = ? WHERE batch = ?",
-                        (time.time() + self.settings.lease_s, batch),
+                async with self.reserved(self.settings.renew_timeout_s) as short:
+                    await short.write(
+                        lambda db: db.execute(
+                            "UPDATE fronta_events SET held_until = ? WHERE batch = ?",
+                            (time.time() + self.settings.lease_s, batch),
+                        )
                     )
-                )
             except sqlite3.Error as exc:
                 log.warning("cannot renew the batch of a feed (%s); trying again", exc)
                 pause_s = min(pause_s, _RENEW_RETRY_S)
@@ -422,26 +423,31 @@ class SqliteFeeds:
                 msg = "batch is no longer active"
                 raise RuntimeError(msg)
             self._refuse_in_transaction()
-            await self._begin(tx._connection, self.settings.statement_timeout_s)
-            [(events,)] = await tx._connection.call(
-                lambda db: db.execute(
-                    "SELECT count(*) FROM fronta_events WHERE batch = ?", (tx.batch,)
-                ).fetchall()
-            )
-            if events != tx.events:
-                await finish_cleanup(tx._connection.call(end))
-                msg = "batch is no longer active"
-                if tx.batch is not None:  # else the client was closed
-                    await self.rollback(tx)
-                    msg += (
-                        f": this process did not renew it for {self.settings.lease_s:g} s, so its"
-                        " events went to another consumer. Nothing of it was stored"
-                    )
-                raise RuntimeError(msg)
+            try:
+                await self._begin(tx._connection, self.settings.statement_timeout_s)
+                await self._check_events(tx)
+            except BaseException:  # also a timeout of the application, which can try again
+                await finish_cleanup(tx._connection.end())
+                raise
             tx.begun = True
             tx.tasks.add(asyncio.current_task())
             self._in_transaction |= tx.tasks
             await self._stop_renewal(tx)
+
+    async def _check_events(self, tx: Consumer) -> None:
+        [(events,)] = await tx._connection.call(
+            lambda db: db.execute(
+                "SELECT count(*) FROM fronta_events WHERE batch = ?", (tx.batch,)
+            ).fetchall()
+        )
+        if events != tx.events:
+            msg = "batch is no longer active"
+            if tx.batch is not None:  # else the client was closed
+                msg += (
+                    f": this process did not renew it for {self.settings.lease_s:g} s, so its"
+                    " events went to another consumer. Nothing of it was stored"
+                )
+            raise RuntimeError(msg)
 
     async def _stop_renewal(self, tx: Consumer) -> None:
         renewal, tx.renewal = tx.renewal, None
@@ -451,14 +457,14 @@ class SqliteFeeds:
 
     async def ack(self, tx: Consumer, name: str, events: list[TaskEvent]) -> None:
         del name, events  # the batch has them
-        await self._begin_batch(tx)
-        delete = partial(_delete_batch, tx.batch)
-        await finish_cleanup(tx._connection.call(lambda db: commit(db, delete)))
+        await tx.execute("DELETE FROM fronta_events WHERE batch = ?", (tx.batch,))
+        await finish_cleanup(tx.commit())
         self._forget(tx)
 
     def _forget(self, tx: Consumer) -> None:
         self._in_transaction -= tx.tasks
         tx.batch, tx.begun = None, False
+        tx._cancelled = False  # it was about this batch only
 
     async def rollback(self, tx: Consumer) -> None:
         async with tx.ending:
@@ -468,13 +474,7 @@ class SqliteFeeds:
     async def _give_back(self, tx: Consumer, batch: str) -> None:
         self._forget(tx)
         await self._stop_renewal(tx)
-        await tx._connection.call(end)
-        await self._commits().write(
-            lambda db: db.execute(
-                "UPDATE fronta_events SET batch = NULL, held_until = NULL WHERE batch = ?", (batch,)
-            )
-        )
-
-
-def _delete_batch(batch: str | None, db: sqlite3.Connection) -> None:
-    db.execute("DELETE FROM fronta_events WHERE batch = ?", (batch,))
+        await tx._connection.end()
+        free = "UPDATE fronta_events SET batch = NULL, held_until = NULL WHERE batch = ?"
+        async with self.short() as short:
+            await short.execute(free, (batch,))

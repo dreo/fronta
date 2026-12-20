@@ -19,11 +19,22 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from fronta import Client, ConfigurationError, Settings, State, Worker, sqlite
+from fronta import (
+    Client,
+    ConfigurationError,
+    RunNotFound,
+    Settings,
+    State,
+    Worker,
+    sqlite,
+    sqlite_file,
+)
 from fronta import worker as worker_module
+from fronta.model import TaskFilter
 from fronta.server import create_app
 from fronta.sqlite_file import File, Unavailable
 from fronta.sqlite_queue import claim as claim_tasks
+from fronta.worker import EXIT_NOT_STORED
 from tests.conftest import FAST, REPO, free_port, running, serve, wait_until
 from tests.workers import In, limited_task, sleep_task
 
@@ -63,6 +74,10 @@ def address(path) -> str:
 
 async def _succeeded(client, task_id):
     return (await client.get_task(task_id)).state is State.SUCCEEDED
+
+
+async def _is_running(client, task_id):
+    return (await client.get_task(task_id)).state is State.RUNNING
 
 
 # ---------------------------------------------------------------------- addresses and the file
@@ -184,6 +199,9 @@ async def test_workflow_runs_name_the_database_that_has_them(address):
             await Worker(client, [sleep_task], workflows=[Orders()]).run()
         assert await client.list_runs() == (await client.stats()).workflows == []
         await client.enqueue(sleep_task, In())  # nothing holds the lock
+        assert await client.list_tasks(run_id=1) == []  # the task belongs to no run
+        with pytest.raises(RunNotFound):
+            await client._get_run(1)
 
 
 async def test_many_processes_can_create_the_tables_at_the_same_time(tmp_path):
@@ -193,23 +211,29 @@ async def test_many_processes_can_create_the_tables_at_the_same_time(tmp_path):
         await client.enqueue(sleep_task, In())
 
 
+def _left(path: Path) -> list[str]:
+    """The threads of clients and the descriptors of the file."""
+    found = [t.name for t in threading.enumerate() if t.name.startswith("fronta-sqlite")]
+    for fd in Path("/proc/self/fd").iterdir():
+        with contextlib.suppress(FileNotFoundError):  # the one that has listed the others
+            found.append(str(fd.readlink()))
+    return [name for name in found if name.startswith(("fronta", str(path)))]
+
+
+async def _nothing_left(path: Path) -> None:
+    async def nothing() -> bool:
+        return not _left(path)
+
+    await wait_until(nothing)
+
+
 async def test_a_closed_client_leaves_no_thread_and_no_open_file(address, path, monkeypatch):
-    def left() -> list[str]:
-        found = [t.name for t in threading.enumerate() if t.name.startswith("fronta-sqlite")]
-        for fd in Path("/proc/self/fd").iterdir():
-            with contextlib.suppress(FileNotFoundError):  # the one that has listed the others
-                found.append(str(fd.readlink()))
-        return [name for name in found if name.startswith(("fronta", str(path)))]
-
-    async def nothing_left() -> bool:
-        return not left()
-
     client = Client(address)
     async with client:
         async with client.transaction() as tx:
             await tx.enqueue(sleep_task, In())
-        assert left()
-    await wait_until(nothing_left)
+        assert _left(path)
+    await _nothing_left(path)
     connect = File.connect
 
     def slowly(self, limit_s):
@@ -223,7 +247,155 @@ async def test_a_closed_client_leaves_no_thread_and_no_open_file(address, path, 
         opening.cancel()
     with pytest.raises(asyncio.CancelledError):
         await opening
-    await wait_until(nothing_left)
+    await _nothing_left(path)
+
+
+async def test_close_lets_a_transaction_and_an_operation_end(address, path, monkeypatch):
+    monkeypatch.setattr(sqlite, "_OPEN_TRANSACTIONS", 1)
+    client = Client(address)
+    await client.open()
+    async with client.transaction() as tx, client.store.short() as short:
+        waits = asyncio.create_task(client.transaction().__aenter__())
+        await asyncio.sleep(0.05)
+        await client.close()
+        with pytest.raises(Unavailable, match="the client was closed"):
+            await waits
+        with pytest.raises(RuntimeError, match="not open"):
+            await client.enqueue(sleep_task, In())
+        async with client:  # open again, with other connections
+            assert await client.list_tasks() == []
+        await tx.enqueue(sleep_task, In(n=1))
+        assert await client.store.list_tasks(short, TaskFilter()) == []
+    await _nothing_left(path)
+    async with client:
+        assert len(await client.list_tasks()) == 1
+
+
+@pytest.mark.parametrize("encoding", ["UTF-16le", "UTF-16be"])
+async def test_the_application_can_have_chosen_another_encoding(tmp_path, encoding):
+    with contextlib.closing(sqlite3.connect(tmp_path / "app.db")) as db:
+        db.execute(f"PRAGMA encoding = '{encoding}'")
+        db.execute("CREATE TABLE orders (id INTEGER)")
+    async with Client(f"sqlite:///{tmp_path}/app.db") as client:
+        await client.init()
+        inputs, keys = [In(n=n) for n in range(3)], ["a", "\U0001f6f6é", "a"]
+        ids = await client.enqueue_many(sleep_task, inputs, key=keys)
+        assert ids == [1, 2, 1]
+        async with _aiosqlite(tmp_path / "app.db") as (conn, _execute, _commit):
+            conn.text_factory = bytes
+            assert await client.bind(conn).enqueue_many(sleep_task, inputs, key=keys) == ids
+        await Worker(client, [sleep_task]).run(until_idle=True)
+        assert [(await client.get_task(i)).result["n"] for i in ids[:2]] == [0, 1]
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_nothing_is_stored_in_a_file_that_nobody_can_open_any_more(address, path, replaced):
+    gone = pytest.raises(Unavailable, match="deleted or replaced while it was open")
+    async with Client(address) as client:
+        async with client.transaction() as tx:
+            await tx.enqueue(sleep_task, In())
+        away = path.rename(path.with_name("away.db"))
+        if replaced:
+            path.write_bytes(away.read_bytes())
+        with gone:
+            await client.enqueue(sleep_task, In())
+        with gone:
+            await client.list_tasks()
+        with gone:
+            async with client.transaction():
+                pass
+        away.rename(path)
+        await client.enqueue(sleep_task, In())
+        assert len(await client.list_tasks()) == 2
+
+
+async def test_a_claim_takes_not_more_bytes_than_its_limit(address):
+    inputs = [In(key="é" * 150_000) for _ in range(4)]  # 300,000 bytes each
+    async with Client(address) as client, client.store.short() as tx:
+        await client.store.publish_types(tx, [sleep_task.spec])
+        await client.enqueue_many(sleep_task, inputs)
+        assert len((await client.store.claim(tx, ["sleep"], "w", 30, 10)).tasks) == 1
+
+
+# ---------------------------------------------------------------------- one answer for each write
+
+
+async def _stored(client) -> tuple[int, int]:
+    """The rows of the application and the tasks."""
+    return await _orders(client), len(await client.list_tasks())
+
+
+@pytest.mark.parametrize("ends", ["limit", "cancelled"])
+async def test_a_write_that_ends_too_late_is_not_stored(address, ends):
+    def late(db):
+        db.execute("INSERT INTO orders VALUES (1)")
+        time.sleep(0.4)
+
+    async def write():
+        async with asyncio.timeout(None if ends == "limit" else 0.2):
+            await writer.write(late, 0.2 if ends == "limit" else 30)
+
+    async with Client(address) as client:
+        writer = client.store._connections.writer
+        writer._thread.submit(time.sleep, 0.05)  # so that both are in one commit
+        task_id, error = await asyncio.gather(
+            client.enqueue(sleep_task, In()), write(), return_exceptions=True
+        )
+        assert isinstance(error, Unavailable if ends == "limit" else TimeoutError)
+        assert [t.id for t in await client.list_tasks()] == [task_id]
+        await client.enqueue(sleep_task, In())
+        assert await _stored(client) == (0, 2)
+
+
+async def test_a_commit_that_has_begun_gives_its_answer_or_says_that_nobody_knows(
+    address, monkeypatch
+):
+    commit = sqlite_file._commit
+
+    def slowly(db):
+        time.sleep(0.6)
+        commit(db)
+
+    monkeypatch.setattr(sqlite_file, "_commit", slowly)
+    for limit_s, answers in ((0.4, True), (0.2, False)):
+        settings = Settings(dsn=address, **{**FAST, "statement_timeout_s": limit_s})
+        async with Client(settings=settings) as client:
+            unknown = pytest.raises(Unavailable, match="nobody knows")
+            with contextlib.nullcontext() if answers else unknown:
+                await client.enqueue(sleep_task, In())
+    async with Client(address) as client:
+        assert await _stored(client) == (0, 2)
+
+
+async def _end_by_a_conflict(tx):
+    with pytest.raises(sqlite3.IntegrityError):
+        await tx.conn.execute("INSERT OR ROLLBACK INTO orders VALUES (1)")
+
+
+async def _end_by_a_cancelled_call(tx):
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.05):
+            await tx.conn.write(lambda _: time.sleep(0.2))
+
+
+@pytest.mark.parametrize("end", [_end_by_a_conflict, _end_by_a_cancelled_call])
+async def test_nothing_follows_the_end_of_a_transaction(address, end):
+    async def goes_on(client):
+        async with client.transaction() as tx:
+            await tx.conn.execute("INSERT INTO orders VALUES (2)")
+            await end(tx)
+            with pytest.raises(sqlite3.OperationalError, match="Leave the block"):
+                await tx.enqueue(sleep_task, In())
+            with pytest.raises(sqlite3.OperationalError, match="Leave the block"):
+                await tx.conn.execute("INSERT INTO orders VALUES (3)")
+
+    async with Client(address) as client:
+        async with client.transaction() as tx:
+            await tx.conn.execute("CREATE UNIQUE INDEX one ON orders (n)")
+            await tx.conn.execute("INSERT INTO orders VALUES (1)")
+        with pytest.raises(sqlite3.OperationalError, match="nothing of this transaction is stored"):
+            await goes_on(client)
+        assert await _stored(client) == (1, 0)
 
 
 # ---------------------------------------------------------------------- the write lock
@@ -298,6 +470,24 @@ async def test_a_lock_that_stays_is_an_error_with_a_reason_and_later_all_works(a
             db.execute("COMMIT")
         task_id = await client.enqueue(sleep_task, In(n=2))
         assert [t.id for t in await client.list_tasks()] == [task_id]  # the first was given up
+
+
+@pytest.mark.parametrize("returns", [False, True])
+async def test_a_stopped_worker_does_not_wait_for_ever_for_the_lock(address, path, returns):
+    async with Client(settings=Settings(dsn=address, **FAST)) as client:
+        worker = Worker(client, [sleep_task])
+        run = asyncio.create_task(worker.run())
+        task_id = await client.enqueue(sleep_task, In(sleep_s=0.5))
+        await wait_until(lambda: _is_running(client, task_id))
+        with contextlib.closing(sqlite3.connect(path, autocommit=True)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            await asyncio.sleep(1)
+            worker.request_shutdown()
+            if returns:
+                await asyncio.sleep(2)
+                db.execute("COMMIT")
+            assert await asyncio.wait_for(run, 15) == (0 if returns else EXIT_NOT_STORED)
+        assert await _succeeded(client, task_id) == returns
 
 
 async def test_the_server_says_try_again_while_the_file_is_locked(address, path):

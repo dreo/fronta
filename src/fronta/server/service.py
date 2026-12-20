@@ -21,7 +21,7 @@ _VALIDATOR_CACHE_SIZE = 128
 
 if TYPE_CHECKING:
     from fronta.client import Client
-    from fronta.model import LimitRow, State, TaskRow, TaskTypeRow
+    from fronta.model import LimitRow, RunRow, State, TaskRow, TaskTypeRow
 
 
 def task_to_dict(row: TaskRow) -> dict[str, Any]:
@@ -30,6 +30,18 @@ def task_to_dict(row: TaskRow) -> dict[str, Any]:
 
 def _limit_to_dict(row: LimitRow) -> dict[str, Any]:
     return {**asdict(row), "per": row.per.total_seconds()}
+
+
+def _run_summary(run: RunRow) -> dict[str, Any]:
+    """Without the two values that can be large: the state and the traceback."""
+    error = run.error and {k: v for k, v in run.error.items() if k != "traceback"}
+    row = {**asdict(run), "error": error}
+    del row["state"]
+    return row
+
+
+def _listing(items: list[dict[str, Any]], page: int) -> dict[str, Any]:
+    return {"items": items, "next": items[-1]["id"] if len(items) == page else None}
 
 
 def first_line(exc: Exception) -> str:
@@ -183,20 +195,33 @@ class Service:
             msg = f"input does not match the schema of {row.name!r}: {details}"
             raise InvalidInput(msg)
 
-    async def list_tasks(
+    async def list_tasks(  # noqa: PLR0913  # the operation's parameters, as specified
         self,
+        *,
         type: str | None,
         state: State | None,
         key: str | None,
+        run_id: int | None,
         before: int | None,
         limit: int | None,
     ) -> dict[str, Any]:
-        page = self.settings.list_page_size if limit is None else limit
-        page = min(max(page, 1), self.settings.list_page_max)
+        page = self._page(limit)
         items = await self.client.list_tasks(
-            type=type, state=state, key=key, before=before, limit=page
+            type=type, state=state, key=key, run_id=run_id, before=before, limit=page
         )
-        return {
-            "items": [asdict(row) for row in items],
-            "next": items[-1].id if len(items) == page else None,
-        }
+        return _listing([asdict(row) for row in items], page)
+
+    async def list_runs(
+        self, workflow: str | None, key: str | None, before: int | None, limit: int | None
+    ) -> dict[str, Any]:
+        page = self._page(limit)
+        runs = await self.client.list_runs(workflow=workflow, id=key, before=before, limit=page)
+        return _listing([_run_summary(run) for run in runs], page)
+
+    async def get_run(self, run_id: int) -> dict[str, Any]:
+        detail = await self.client._get_run(run_id)
+        return {**asdict(detail.run), "events": detail.events, "tasks": detail.tasks}
+
+    def _page(self, limit: int | None) -> int:
+        page = self.settings.list_page_size if limit is None else limit
+        return min(max(page, 1), self.settings.list_page_max)

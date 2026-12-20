@@ -23,6 +23,7 @@ from fronta.errors import (
     InvalidInput,
     NotCancellable,
     PayloadTooLarge,
+    RunNotFound,
     TaskNotFound,
 )
 from fronta.model import (
@@ -46,7 +47,16 @@ if TYPE_CHECKING:
     from pydantic import BaseModel
 
     from fronta.definitions import TaskDefinition
-    from fronta.model import JSON, Applied, LimitRow, RunRow, TaskEvent, TaskRow, TaskSummary
+    from fronta.model import (
+        JSON,
+        Applied,
+        LimitRow,
+        RunDetail,
+        RunRow,
+        TaskEvent,
+        TaskRow,
+        TaskSummary,
+    )
     from fronta.store import Store
     from fronta.workflow import Workflow
 
@@ -523,17 +533,19 @@ class Client:
             raise TaskNotFound(msg)
         return row
 
-    async def list_tasks(
+    async def list_tasks(  # noqa: PLR0913  # one parameter for each filter
         self,
         *,
         type: str | None = None,
         state: State | str | None = None,
         key: str | None = None,
+        run_id: int | None = None,
         before: int | None = None,
         limit: int = 50,
     ) -> list[TaskSummary]:
-        """Newest first. `before`: the last id of the previous page."""
-        flt = TaskFilter(type, None if state is None else State(state), key, before, limit)
+        """Newest first. `run_id`: a `RunRow.id`. `before`: the last id of the previous page."""
+        known = None if state is None else State(state)
+        flt = TaskFilter(type, known, key, before, limit, run_id)
         async with self.store.short() as conn:
             return await self.store.list_tasks(conn, flt)
 
@@ -651,8 +663,21 @@ class Client:
         `workflow`: its stored name. `id`: the one of `run`, so there is at most one run for each
         workflow. `before`: the last `RunRow.id` of the page before.
         """
+        if workflow is not None:
+            check_name(workflow, "workflow name")
+        if id is not None:
+            check_run_id(id)
         async with self.store.short() as conn:
             return await self.store.list_runs(conn, workflow, id, before, limit)
+
+    async def _get_run(self, id: int) -> RunDetail:
+        """For the server and the CLI: the run with this `RunRow.id`, without a lock."""
+        async with self.store.short() as conn:
+            run = await self.store.get_run(conn, id)
+        if run is None:
+            msg = f"no run {id}"
+            raise RunNotFound(msg)
+        return run
 
     async def stats(self) -> Stats:
         """The active tasks of each type, why they wait, and what else may need an operator."""

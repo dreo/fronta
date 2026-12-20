@@ -120,8 +120,7 @@ CREATE INDEX IF NOT EXISTS tasks_limit_key_idx ON fronta.tasks (type, limit_key,
 CREATE INDEX IF NOT EXISTS tasks_parked_idx ON fronta.tasks (type, limit_key, gate, priority DESC, run_at, id)
     WHERE state = 'queued' AND parked;
 CREATE INDEX IF NOT EXISTS tasks_running_key_idx ON fronta.tasks (type, limit_key) WHERE state = 'running';
-CREATE INDEX IF NOT EXISTS tasks_run_idx ON fronta.tasks (run_id)
-    WHERE run_id IS NOT NULL AND state IN ('queued', 'running');
+CREATE INDEX IF NOT EXISTS tasks_run_idx ON fronta.tasks (run_id, state, id) WHERE run_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS tasks_finished_idx ON fronta.tasks (finished_at)
     WHERE state IN ('succeeded', 'failed', 'cancelled');
 -- The last failures. A task that succeeds costs it nothing.

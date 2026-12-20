@@ -29,6 +29,7 @@ if TYPE_CHECKING:
         NewTask,
         PauseRow,
         Published,
+        RunDetail,
         RunEvent,
         RunRow,
         State,
@@ -63,8 +64,11 @@ class Store[TxT](Protocol):
     async def check_schema(self, tx: TxT) -> None:
         """Raise `ConfigurationError` unless the schema is exactly the one of this release."""
 
-    def short(self) -> AbstractAsyncContextManager[TxT]:
-        """One operation, one commit. Without an answer in time, it raises a temporary error."""
+    def short(self, *, fresh: bool = False) -> AbstractAsyncContextManager[TxT]:
+        """One operation, one commit. Without an answer in time, it raises a temporary error.
+
+        `fresh`: on a new connection, because the open ones do not answer.
+        """
 
     def reserved(self, limit_s: float) -> AbstractAsyncContextManager[TxT]:
         """For lease renewals: never waits for `short()` or `long()` work, ends at the limit."""
@@ -326,6 +330,9 @@ class Store[TxT](Protocol):
         self, tx: TxT, workflow: str | None, key: str | None, before: int | None, limit: int
     ) -> list[RunRow]:
         """Newest first, keyset by id."""
+
+    async def get_run(self, tx: TxT, run_id: int) -> RunDetail | None:
+        """One run, known by its `RunRow.id`, with its events and tasks. It locks nothing."""
 
     async def workflow_backlog(self, tx: TxT, types: list[str]) -> list[WorkflowStats]:
         """Undelivered events, failing runs and tasks with a gate that wait for a worker.

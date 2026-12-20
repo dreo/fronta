@@ -89,7 +89,7 @@
   @media (max-width: 700px) {
     main { padding: 18px 12px 48px; } h2 { font-size: 21px; } .panel { padding: 14px 12px; }
     header { padding: 8px 12px 4px; justify-content: space-between; }
-    nav { order: 1; flex: 1 0 100%; margin: 0 -6px; justify-content: space-between; } nav a { padding: 8px 6px; font-size: 14px; }
+    nav { order: 1; flex: 1 0 100%; margin: 0 -6px; justify-content: space-between; } nav a { padding: 8px 4px; font-size: 14px; }
     .filters label { flex: 1 1 130px; }
     /* Each row of a table is a small card: the name and the button, then the rest with its labels. */
     table, tbody { display: block; } thead { display: none; }
@@ -115,7 +115,7 @@
 <header>
   <h1>Fronta</h1>
   <nav aria-label="Sections" x-show="token" x-cloak>
-    <template x-for="[name, title] in [['overview', 'Overview'], ['tasks', 'Tasks'], ['limits', 'Limits and pauses'], ['enqueue', 'Enqueue']]" :key="name">
+    <template x-for="[name, title] in [['overview', 'Overview'], ['tasks', 'Tasks'], ['runs', 'Runs'], ['limits', 'Limits and pauses'], ['enqueue', 'Enqueue']]" :key="name">
       <a :href="href(name)" :aria-current="view === name ? 'page' : null" x-text="title"></a>
     </template>
   </nav>
@@ -218,9 +218,10 @@
               <template x-for="s in ['queued', 'running', 'succeeded', 'failed', 'cancelled']" :key="s"><option :value="s" x-text="s" :selected="s === filters.state"></option></template>
             </select></label>
           <label for="filter-key"><span>Key</span><input id="filter-key" x-model.lazy="filters.key" @change="filter()"></label>
-          <button type="button" @click="loadTasks(true)">Refresh</button>
+          <button type="button" @click="loadList(true)">Refresh</button>
           <label class="check"><input type="checkbox" x-model="auto"> every 5 s</label>
         </div>
+        <p x-show="filters.run_id">Only the tasks of <a :href="href('runs', { run: filters.run_id })" x-text="'run ' + filters.run_id"></a>. <a :href="href('tasks', { ...filters, run_id: '' })">Show all tasks</a></p>
         <div class="panel">
           <table data-testid="tasks" x-show="tasks.length" :class="{ old: !isListed() }" :aria-busy="!isListed()">
             <thead><tr><th>Task</th><th>Type</th><th>State</th><th>Reason, or why it waits</th><th class="n">Attempts</th><th class="n">Created</th></tr></thead>
@@ -240,7 +241,7 @@
           <p class="muted" x-show="isListed() && !tasks.length">No task matches these filters.</p>
         </div>
         <div class="row">
-          <button type="button" x-show="next" :disabled="loadingCursor !== null" @click="loadTasks(false)">Load more</button>
+          <button type="button" x-show="next" :disabled="loadingCursor !== null" @click="loadList(false)">Load more</button>
           <span class="muted small" aria-live="polite" x-text="isListed() ? count(tasks.length) + ' shown' : ''"></span>
         </div>
       </div>
@@ -250,18 +251,20 @@
           <div class="stack close">
             <a class="small" :href="href('tasks', filters)">Back to the list</a>
             <div class="row"><h2 style="flex: 1" tabindex="-1" id="task-title">Task <span class="num" x-text="task.id"></span></h2>
-              <button type="button" @click="openTask(task.id)">Refresh</button>
+              <button type="button" @click="openOne(task.id)">Refresh</button>
               <button type="button" class="danger" x-show="['queued', 'running'].includes(task.state)" @click="cancelTask(task.id)">Cancel task</button></div>
             <p><span class="mono" x-text="task.type"></span> <span class="muted">is</span> <strong data-testid="task-state" :class="{ bad: task.state === 'failed' }" x-text="task.state"></strong></p>
             <p data-testid="task-why" x-text="why(task)"></p>
+            <p x-show="task.run_id !== null" data-testid="task-run">It belongs to <a :href="href('runs', { run: task.run_id })" x-text="'run ' + task.run_id"></a> of the workflow <span class="mono" x-text="plain(task.workflow || '')"></span>.
+              <span x-show="['failed', 'cancelled'].includes(task.state)">Only the workflow can start it again, with <code class="mono">run.retry</code>.</span></p>
           </div>
           <template x-if="task.error">
             <div class="stack close">
               <h3 x-text="task.state === 'succeeded' ? 'Error of an earlier attempt' : 'Error of the last attempt'"></h3>
               <p class="message" tabindex="0" :class="{ bad: task.state === 'failed' }" x-show="task.error.type || task.error.message"
-                 x-text="[task.error.type, task.error.message].filter(Boolean).join(': ')" data-testid="task-error"></p>
+                 x-text="plain([task.error.type, task.error.message].filter(Boolean).join(': '))" data-testid="task-error"></p>
               <template x-for="[name, value] in Object.entries(task.error).filter(([name]) => name !== 'type' && name !== 'message')" :key="name">
-                <div><span class="small muted" x-text="words(name)"></span><pre tabindex="0" x-text="typeof value === 'string' ? value : json(value)"></pre></div>
+                <div><span class="small muted" x-text="words(name)"></span><pre tabindex="0" x-text="typeof value === 'string' ? plain(value) : json(value)"></pre></div>
               </template>
             </div>
           </template>
@@ -271,6 +274,71 @@
           <table class="small">
             <tbody>
               <template x-for="[name, value] in facts(task)" :key="name"><tr><td class="muted" x-text="name"></td><td class="num" x-text="value"></td></tr></template>
+            </tbody>
+          </table>
+        </section>
+      </template>
+    </div>
+  </section>
+
+  <section x-show="token && view === 'runs'" x-cloak aria-label="Workflow runs">
+    <div class="split" :class="{ two: selected }">
+      <div class="stack list">
+        <div class="row filters" style="align-items: end">
+          <label for="filter-workflow"><span>Workflow</span><input id="filter-workflow" x-model.lazy="filters.workflow" @change="filter()"></label>
+          <label for="filter-run"><span>Run</span><input id="filter-run" x-model.lazy="filters.key" @change="filter()"></label>
+          <button type="button" @click="loadList(true)">Refresh</button>
+          <label class="check"><input type="checkbox" x-model="auto"> every 5 s</label>
+        </div>
+        <div class="panel">
+          <table data-testid="runs" x-show="runs.length" :class="{ old: !isListed() }" :aria-busy="!isListed()">
+            <thead><tr><th>Run</th><th>Workflow</th><th>Now</th><th class="n">Last change</th></tr></thead>
+            <tbody>
+              <template x-for="r in runs" :key="r.id">
+                <tr :class="{ open: selected === r.id }">
+                  <td><a :href="href('runs', { ...filters, run: r.id })" x-text="plain(r.key)"></a></td>
+                  <td class="mono" x-text="plain(r.workflow)"></td>
+                  <td :class="{ bad: r.error, muted: r.cancelled_at }" x-text="r.cancelled_at ? 'cancelled' : r.error ? 'its code fails: ' + errorText(r.error) : 'open'"></td>
+                  <td class="n" data-label="Last change" x-text="ago(r.updated_at)" :title="when(r.updated_at)"></td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+          <p class="muted" x-show="isListed() && !runs.length">No run matches these filters.</p>
+        </div>
+        <div class="row">
+          <button type="button" x-show="next" :disabled="loadingCursor !== null" @click="loadList(false)">Load more</button>
+          <span class="muted small" aria-live="polite" x-text="isListed() ? count(runs.length) + ' shown' : ''"></span>
+        </div>
+      </div>
+
+      <template x-if="selected && run">
+        <section class="panel stack" data-testid="run-detail" aria-label="Run detail">
+          <div class="stack close">
+            <a class="small" :href="href('runs', filters)">Back to the list</a>
+            <div class="row"><h2 style="flex: 1" tabindex="-1" id="run-title">Run <span x-text="plain(run.key)"></span></h2>
+              <button type="button" @click="openOne(run.id)">Refresh</button></div>
+            <p><span class="muted">of the workflow</span> <span class="mono" x-text="plain(run.workflow)"></span></p>
+            <p data-testid="run-why" x-text="whyRun(run)"></p>
+            <p class="small muted" x-show="!run.cancelled_at">To stop it, the application calls <code class="mono">run.cancel()</code>.</p>
+          </div>
+          <div class="stack close" data-testid="run-tasks">
+            <h3>Tasks</h3>
+            <p class="row"><template x-for="[state, n] in Object.entries(run.tasks)" :key="state"><a :class="{ bad: state === 'failed' }" :href="href('tasks', { run_id: run.id, state })" x-text="count(n) + ' ' + state"></a></template>
+              <a x-show="Object.keys(run.tasks).length > 1" :href="href('tasks', { run_id: run.id })">All tasks</a>
+              <span class="muted" x-show="!Object.keys(run.tasks).length">It has no tasks, or the finished ones were deleted after the retention time.</span></p>
+          </div>
+          <template x-if="run.error">
+            <div class="stack close">
+              <h3>Last error of its code</h3>
+              <p class="message bad" tabindex="0" x-text="plain(run.error.type + ': ' + run.error.message)" data-testid="run-error"></p>
+              <template x-if="run.error.traceback"><pre tabindex="0" x-text="plain(run.error.traceback)"></pre></template>
+            </div>
+          </template>
+          <div><h3>State</h3><pre tabindex="0" data-testid="run-state" x-text="json(run.state)"></pre></div>
+          <table class="small">
+            <tbody>
+              <template x-for="[name, value] in [['Number', run.id], ['Created', when(run.created_at)], ['Last change', when(run.updated_at)], ['Cancelled', when(run.cancelled_at)]].filter(([, value]) => value)" :key="name"><tr><td class="muted" x-text="name"></td><td class="num" x-text="value"></td></tr></template>
             </tbody>
           </table>
         </section>
@@ -373,6 +441,9 @@ const WAITS = {             // why a queued task cannot start now
   parallel_limit: 'enough tasks of its limit run now', rate_limit: 'its limit permits the next start later',
   workflow: 'its workflow must permit the start; it needs a free worker that has the class of this workflow',
 };
+const LISTS = {             // the views with a list: the filters, and the name of one row
+  tasks: { filters: ['type', 'state', 'key', 'run_id'], one: 'task' }, runs: { filters: ['workflow', 'key'], one: 'run' },
+};
 const EMPTY_LIMIT = { name: '', rate: '', per: 1, burst: '', running: '', running_per_key: '' };
 // A name can hold characters that turn the order of the text around them.
 const plain = text => text.replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
@@ -382,12 +453,12 @@ function dashboard() {
   return {
     token: '', tokenInput: '', error: '', notice: '', busy: false,
     view: 'overview', stats: null, limits: null, seen: null, silent: false,
-    filters: { type: '', state: '', key: '' }, tasks: [], asked: null, listed: null, next: null, auto: false,
-    selected: null, task: null,
+    filters: {}, tasks: [], runs: [], asked: null, listed: null, next: null, auto: false,
+    selected: null, task: null, run: null,
     types: [], form: { type: '', input: '{}', retries: 0, priority: 0, key: '', limit_key: '', run_at: '' }, enqueued: null,
     limitForm: { ...EMPTY_LIMIT }, pauseForm: '',
     // Generation counters: an answer that a newer request has overtaken is dropped.
-    nowGen: 0, listGen: 0, taskGen: 0, loadingCursor: null,
+    nowGen: 0, listGen: 0, oneGen: 0, loadingCursor: null,
 
     init() {  // Alpine calls init() itself for an x-data object: never also declare x-init.
       try { this.token = localStorage.getItem('fronta_token') || ''; } catch (e) {}
@@ -401,7 +472,7 @@ function dashboard() {
         if (document.hidden || !this.token) continue;
         const start = performance.now();
         if (this.view === 'overview' || this.view === 'limits') await this.loadNow();
-        if (this.view === 'tasks' && this.auto) await Promise.all([this.loadTasks(true), this.selected && this.openTask(this.selected)]);
+        if (LISTS[this.view] && this.auto) await Promise.all([this.loadList(true), this.selected && this.openOne(this.selected)]);
         pause = Math.max(5000, 20 * (performance.now() - start));
       }
     },
@@ -416,21 +487,21 @@ function dashboard() {
       const params = new URLSearchParams(query);
       this.error = this.notice = '';
       const before = this.view;
-      this.view = ['tasks', 'limits', 'enqueue'].includes(view) ? view : 'overview';
+      this.view = ['tasks', 'runs', 'limits', 'enqueue'].includes(view) ? view : 'overview';
       if (!this.token) return;
       if (this.view === 'overview' || this.view === 'limits') this.loadNow();
       if (this.view === 'limits' && params.get('set')) this.editLimit({ name: params.get('set') });
       if (this.view === 'enqueue') this.loadTypes();
-      if (this.view === 'tasks') {
-        const filters = Object.fromEntries(['type', 'state', 'key'].map(name => [name, params.get(name) || '']));
-        this.filters = filters;
-        // Not when only another task is opened: the list stays as it is.
-        if (before !== 'tasks' || this.asked !== JSON.stringify(filters)) this.loadTasks(true);
-        this.selected = Number(params.get('task')) || null;
-        if (this.selected) this.openTask(this.selected, true); else this.task = null;
+      const list = LISTS[this.view];
+      if (list) {
+        const filters = this.filters = Object.fromEntries(list.filters.map(name => [name, params.get(name) || '']));
+        // Not when only another row is opened: the list stays as it is.
+        if (before !== this.view || this.asked !== JSON.stringify(filters)) this.loadList(true);
+        this.selected = Number(params.get(list.one)) || null;
+        if (this.selected) this.openOne(this.selected, true); else this[list.one] = null;
       }
     },
-    filter() { location.hash = this.href('tasks', this.filters); },
+    filter() { location.hash = this.href(this.view, this.filters); },
     isListed() { return this.listed === JSON.stringify(this.filters); },  // the rows belong to these filters
 
     // ---------------------------------------------------------------- server
@@ -441,8 +512,8 @@ function dashboard() {
     },
     signOut(error = '') {
       try { localStorage.removeItem('fronta_token'); } catch (e) {}
-      this.nowGen++; this.listGen++; this.taskGen++;  // drop what is on its way
-      Object.assign(this, { token: '', stats: null, limits: null, tasks: [], asked: null, listed: null, next: null, task: null, types: [], notice: '', error });
+      this.nowGen++; this.listGen++; this.oneGen++;  // drop what is on its way
+      Object.assign(this, { token: '', stats: null, limits: null, tasks: [], runs: [], asked: null, listed: null, next: null, task: null, run: null, types: [], notice: '', error });
     },
     async api(method, path, body) {
       const headers = { Accept: 'application/json', Authorization: 'Bearer ' + this.token };
@@ -512,14 +583,16 @@ function dashboard() {
         if (t.waiting === null && t.limit === null && t.oldest_due_age_s > LATE_S) found.push({ id: 't' + t.type, kind: 'hold', but: 'tasks start late',
           title: 'Tasks of ' + t.type + ' start late.', text: due + ', and ' + this.count(t.running) + ' run. Start more workers, or raise FRONTA_CONCURRENCY.', ...link });
       }
-      const events = (what, name, count, age, why) => { if (age > LATE_S) found.push({ id: what + name, kind: 'hold', but: 'events wait', title: 'Events of the ' + what + ' ' + name + ' wait.',
-        text: this.count(count) + (count === 1 ? ' event' : ' events') + ', the oldest for ' + this.duration(age) + '. ' + why }); };
+      const events = (what, name, count, age, why, link) => { if (age > LATE_S) found.push({ id: what + name, kind: 'hold', but: 'events wait', title: 'Events of the ' + what + ' ' + name + ' wait.',
+        text: this.count(count) + (count === 1 ? ' event' : ' events') + ', the oldest for ' + this.duration(age) + '. ' + why, ...link }); };
       for (const w of this.stats.workflows) {
+        const runs = { link: this.href('runs', { workflow: w.workflow }), action: 'Show the runs' };
         if (this.stats.types.some(t => t.workflow === w.workflow) && !gone) found.push({ id: 'd' + w.workflow, kind: 'bad', title: 'No worker decides for the workflow ' + w.workflow + '.',
-          text: this.tasksDue(w.queued_due) + ', the oldest for ' + this.duration(w.oldest_due_age_s) + ', and none was decided in the last minute. Does a worker with the class ' + w.workflow + ' run?' });
-        events('workflow', w.workflow, w.events, w.oldest_event_age_s, w.failing_runs
-          ? this.count(w.failing_runs) + (w.failing_runs === 1 ? ' run fails' : ' runs fail') + ', the last one with ' + w.last_error.type + ': ' + w.last_error.message
-          : 'Its code is slow, or no worker with the class ' + w.workflow + ' runs.');
+          text: this.tasksDue(w.queued_due) + ', the oldest for ' + this.duration(w.oldest_due_age_s) + ', and none was decided in the last minute. Does a worker with the class ' + w.workflow + ' run?', ...runs });
+        if (w.failing_runs && w.oldest_event_age_s > LATE_S) found.push({ id: 'f' + w.workflow, kind: 'bad', title: 'The code of the workflow ' + w.workflow + ' fails.',
+          text: this.count(w.failing_runs) + (w.failing_runs === 1 ? ' run stands' : ' runs stand') + ' still, the oldest event waits for ' + this.duration(w.oldest_event_age_s) + '. The last error: ' + this.errorText(w.last_error),
+          link: this.href('runs', { workflow: w.workflow, run: w.last_error.run_id }), action: 'Show this run' });
+        else events('workflow', w.workflow, w.events, w.oldest_event_age_s, 'Its code is slow, or no worker with the class ' + w.workflow + ' runs.', runs);
       }
       for (const s of this.stats.subscriptions) if (!s.backfill_pending) events('subscription', s.name, s.backlog, s.oldest_event_age_s, 'Its consumer is slow, or it does not run.');
       for (const p of this.stats.pauses) {
@@ -588,18 +661,18 @@ function dashboard() {
     typeNames() { return this.stats ? this.stats.types.map(t => t.type) : []; },
     tags() { return this.stats ? [...new Set(this.stats.types.flatMap(t => t.tags))].sort() : []; },
 
-    // ---------------------------------------------------------------- tasks
-    async loadTasks(reset) {
+    // ---------------------------------------------------------------- tasks and runs
+    async loadList(reset) {
       const cursor = reset ? null : this.next;
       if (!reset && (cursor === null || this.loadingCursor === cursor)) return;  // nothing to load, or that page is on its way
-      const gen = ++this.listGen;
+      const gen = ++this.listGen, view = this.view;
       if (!reset) this.loadingCursor = cursor;
       const now = reset && this.loadNow();  // why the types of the new rows wait
       const asked = this.asked = JSON.stringify(this.filters), query = this.href('', { ...this.filters, before: cursor }).slice(2);
       try {
-        const page = await this.api('GET', '/tasks' + query);
+        const page = await this.api('GET', '/' + view + query);
         if (gen !== this.listGen) return;
-        this.tasks = reset ? page.items : this.tasks.concat(page.items);
+        this[view] = reset ? page.items : this[view].concat(page.items);
         this.next = page.next; this.listed = asked;
       } catch (e) {
         if (gen === this.listGen) { this.asked = null; this.fail(e); }
@@ -608,26 +681,27 @@ function dashboard() {
       }
       await now;
     },
-    async openTask(id, focus = false) {
-      const gen = ++this.taskGen;
+    async openOne(id, focus = false) {
+      const gen = ++this.oneGen, one = LISTS[this.view].one;
       try {
-        const task = await this.api('GET', '/tasks/' + id);
-        if (gen !== this.taskGen) return;  // another task was selected meanwhile
-        this.task = task;
-        if (focus) this.$nextTick(() => { const title = document.getElementById('task-title'); if (title) title.focus(); });
+        const row = await this.api('GET', '/' + this.view + '/' + id);
+        if (gen !== this.oneGen) return;  // another one was selected meanwhile
+        this[one] = row;
+        if (focus) this.$nextTick(() => { const title = document.getElementById(one + '-title'); if (title) title.focus(); });
       } catch (e) {
-        if (gen === this.taskGen) { this.task = null; this.fail(e); }
+        if (gen === this.oneGen) { this[one] = null; this.fail(e); }
       }
     },
     async cancelTask(id) {
       try { await this.api('POST', '/tasks/' + id + '/cancel'); } catch (e) { this.fail(e); return; }
       // The worker of a running task ends it within the grace time: follow it while it is selected.
-      for (let i = 0; i < 40 && this.selected === id; i++) {
-        await this.openTask(id);
-        if (this.selected !== id || !this.task || !['queued', 'running'].includes(this.task.state)) break;
+      const isOpen = () => this.view === 'tasks' && this.selected === id;
+      for (let i = 0; i < 40 && isOpen(); i++) {
+        await this.openOne(id);
+        if (!isOpen() || !this.task || !['queued', 'running'].includes(this.task.state)) break;
         await new Promise(resolve => setTimeout(resolve, 500));
       }
-      await this.loadTasks(true);
+      if (this.view === 'tasks') await this.loadList(true);
     },
     listReason(t) {  // what holds its type; its limit key or its workflow can hold it too: see the task itself
       if (t.state !== 'queued') return this.words(t.reason);
@@ -647,6 +721,16 @@ function dashboard() {
       if (t.state === 'running') return (t.cancel_requested_at ? 'Its worker is asked to stop it.' : !t.started_at ? 'Its workflow decides now if it may start.' : 'It started ' + this.ago(t.started_at) + '.') + (last ? ' The attempt before ended: ' + last + '.' : '');
       if (t.state === 'succeeded') return 'It took ' + this.duration((new Date(t.finished_at) - new Date(t.started_at)) / 1000) + '.';
       return last ? last[0].toUpperCase() + last.slice(1) + '.' : '';
+    },
+    whyRun(r) {
+      if (r.cancelled_at) return 'It was cancelled ' + this.ago(r.cancelled_at) + ': no new tasks and no events.';
+      const worker = 'a worker with the class ' + plain(r.workflow), wait = (new Date(r.not_before) - new Date()) / 1000;
+      if (r.failures) return 'Its code failed ' + (r.failures === 1 ? 'once' : this.count(r.failures) + ' times in a row') + '. The next try is '
+        + (wait > 0 ? 'in ' + this.duration(wait) : 'due, as soon as ' + worker + ' is free') + '. State and tasks are as before the error.';
+      if (this.stats && this.stats.types.some(t => t.workflow === r.workflow)) return 'Its tasks wait for ' + worker + ': none has decided about one in the last minute.';
+      if (r.events) return this.count(r.events) + (r.events === 1 ? ' finished task waits' : ' finished tasks wait') + ' for ' + worker + '.';
+      const open = (r.tasks.queued || 0) + (r.tasks.running || 0);
+      return open ? 'It waits for ' + (open === 1 ? '1 task.' : this.count(open) + ' tasks.') : 'Nothing is open. It continues when the application opens it.';
     },
     facts(t) {
       return [['Reason', t.reason], ['Waiting', t.waiting], ['Attempts', t.attempt + ' of ' + t.max_attempts], ['Priority', t.priority], ['Key', t.key], ['Limit key', t.limit_key],
@@ -680,9 +764,11 @@ function dashboard() {
 
     // ---------------------------------------------------------------- words
     tasksDue(n) { return n === 1 ? '1 task is due' : this.count(n) + ' tasks are due'; },
+    plain,
+    errorText(e) { return plain((e.type + ': ' + e.message).slice(0, 200)); },
     count(n) { return n.toLocaleString(); },
     words(name) { return name ? name.replaceAll('_', ' ') : ''; },
-    json(value) { return JSON.stringify(value, null, 2); },
+    json(value) { return plain(JSON.stringify(value, null, 2)); },
     when(time) { return time ? new Date(time).toLocaleString() : ''; },
     ago(time) { return this.duration(Math.max(0, (new Date() - new Date(time)) / 1000)) + ' ago'; },
     duration(s) {

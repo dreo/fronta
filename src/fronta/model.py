@@ -308,8 +308,7 @@ class LimitRow:
     full_keys: int
     """Keys that have `running_per_key` running tasks now."""
     next_start_s: float | None
-    """Seconds until the rate permits a start. Zero or less: it permits one now, but nobody knows
-    since when, because each start moves the value. None: the limit has no rate."""
+    """Seconds until the rate permits a start. Zero: it permits one now. None: there is no rate."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -504,6 +503,17 @@ class RunRow:
 
 
 @dataclass(frozen=True, slots=True)
+class RunDetail:
+    """One run, and what an operator asks about it."""
+
+    run: RunRow
+    events: int
+    """Finished tasks of which `on_events` has not heard."""
+    tasks: dict[State, int]
+    """The number of its tasks in each state that one has, until the purge of finished tasks."""
+
+
+@dataclass(frozen=True, slots=True)
 class RunEvent:
     """A task of the run has finished. It starts again only if the workflow calls `run.retry`."""
 
@@ -527,6 +537,7 @@ class TaskFilter:
     key: str | None = None
     before: int | None = None
     limit: int = 50
+    run_id: int | None = None
 
     def __post_init__(self) -> None:
         if self.type is not None:

@@ -14,6 +14,7 @@ CREATE OR REPLACE FUNCTION fronta.claim(
     p_count integer, p_token uuid
 ) RETURNS SETOF fronta.tasks
 LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, fronta SET plan_cache_mode = force_generic_plan
+    SET jit = off
 AS $fronta$
 DECLARE
     v_c record;
@@ -227,6 +228,7 @@ $fronta$;
 CREATE OR REPLACE FUNCTION fronta.next_wake(p_types text[], p_workflows text[], p_since double precision)
 RETURNS double precision
 LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, fronta SET plan_cache_mode = force_generic_plan
+    SET jit = off
 AS $fronta$
 DECLARE
     v_since timestamptz := now() - make_interval(secs => p_since);

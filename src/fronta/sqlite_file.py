@@ -26,6 +26,7 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from fronta.errors import ConfigurationError
@@ -71,6 +72,10 @@ _UNAVAILABLE = {
 
 class Unavailable(sqlite3.OperationalError):
     """The file cannot be used now: locked, full, read-only, broken disk. Later it can work."""
+
+
+class Locked(Unavailable):
+    """Another connection holds the write lock."""
 
 
 def _code(exc: BaseException) -> int:
@@ -128,6 +133,10 @@ def end(db: sqlite3.Connection) -> None:
         db.execute("ROLLBACK")
 
 
+def _commit(db: sqlite3.Connection) -> None:
+    db.execute("COMMIT")
+
+
 class File(NamedTuple):
     path: Path
     synchronous: Literal["FULL", "OFF"]
@@ -165,12 +174,21 @@ class File(NamedTuple):
             raise ConfigurationError(f"cannot open {self.path}: {exc}") from exc
         return db
 
+    def identity(self) -> tuple[int, int] | None:
+        """Of the file that has the path now. It costs a microsecond."""
+        try:
+            found = self.path.stat()
+        except FileNotFoundError:
+            return None
+        return found.st_dev, found.st_ino
+
     def explained(self, exc: Exception) -> Exception:
         """An error of the file gets its own type: the same call can work later."""
         if isinstance(exc, Unavailable) or _code(exc) not in _UNAVAILABLE:
             return exc
-        why = "another connection holds the write lock" if _is_busy(exc) else str(exc)
-        return Unavailable(f"{self.path}: {why}")
+        if _is_busy(exc):
+            return Locked(f"{self.path}: another connection holds the write lock")
+        return Unavailable(f"{self.path}: {exc}")
 
 
 class Connection:
@@ -180,10 +198,22 @@ class Connection:
         self._file, self._limit_s = file, limit_s
         self._thread = ThreadPoolExecutor(1, thread_name_prefix="fronta-sqlite")
         self._db: sqlite3.Connection | None = None
+        self._identity: tuple[int, int] | None = None
+
+    def _check_file(self) -> None:
+        """SQLite writes also to a file that nobody can open any more: the work would be lost."""
+        if self._file.identity() != self._identity:
+            msg = (
+                f"{self._file.path} was deleted or replaced while it was open; restart every"
+                " process that uses it"
+            )
+            raise Unavailable(msg)
 
     def _call[T](self, run: Run[T]) -> T:
         if self._db is None:
             self._db = self._file.connect(self._limit_s)
+            self._identity = self._file.identity()
+        self._check_file()
         try:
             return run(self._db)
         except sqlite3.Error as exc:
@@ -191,6 +221,14 @@ class Connection:
 
     async def call[T](self, run: Run[T]) -> T:
         return await asyncio.get_running_loop().run_in_executor(self._thread, self._call, run)
+
+    def _end(self) -> None:
+        if self._db is not None:
+            end(self._db)
+
+    async def end(self) -> None:
+        """Roll back what is open, also if the file is gone."""
+        await asyncio.get_running_loop().run_in_executor(self._thread, self._end)
 
     async def read[T](self, run: Run[T], limit_s: float) -> T:
         try:
@@ -214,9 +252,15 @@ class Connection:
         self._thread.shutdown(wait=False)
 
 
-class _Job(NamedTuple):
+@dataclass(slots=True)
+class _Job:
     run: Run[Any]
-    answer: asyncio.Future[Any]
+    answer: asyncio.Future[Any]  # cancelled: nobody waits for it any more
+    committing: bool = False
+
+
+class _Withdrawn(Exception):
+    """The caller of a job has given up before the commit."""
 
 
 class _Outcome(NamedTuple):
@@ -254,22 +298,45 @@ class Writer(Connection):
         self._version: int | None = None  # changes with the commits of other connections
 
     async def write[T](self, run: Run[T], limit_s: float, *, urgent: bool = False) -> T:
-        """Run and commit. After the limit, nobody can know if the write has happened."""
+        """Run and commit. Without an answer within the limit, nothing is stored.
+
+        If the commit itself has begun at this moment, nobody can stop it. Then the caller waits for
+        it, as long again. An urgent caller does not: it can repeat its write without harm.
+        """
         answer: asyncio.Future[T] = self._loop.create_future()
+        job = _Job(run, answer)
         with self._lock:
-            (self._urgent if urgent else self._jobs).append(_Job(run, answer))
+            (self._urgent if urgent else self._jobs).append(job)
             idle, self._active = not self._active, True
         if idle:
             self._thread.submit(self._work)
         try:
-            async with asyncio.timeout(limit_s):
-                return await answer
-        except TimeoutError:
-            msg = (
-                f"{self._file.path}: no commit within {limit_s:g} s; another connection holds the"
-                " write lock, or the disk does not answer"
-            )
-            raise Unavailable(msg) from None
+            for _ in range(1 if urgent else 2):
+                await asyncio.wait({answer}, timeout=limit_s)
+                if answer.done():
+                    return answer.result()
+                if self._withdraw(job):
+                    msg = (
+                        f"{self._file.path}: no commit within {limit_s:g} s; another connection"
+                        " holds the write lock, or the disk does not answer"
+                    )
+                    raise Unavailable(msg)
+        finally:
+            answer.cancel()  # also if the caller was cancelled
+        msg = f"{self._file.path}: the disk does not answer; nobody knows if the write is stored"
+        raise Unavailable(msg)
+
+    def _withdraw(self, job: _Job) -> bool:
+        with self._lock:
+            return not job.committing and job.answer.cancel()
+
+    def _decide(self, jobs: list[_Job]) -> None:
+        """From now on, nobody can withdraw these jobs. Raises if one of them is withdrawn."""
+        with self._lock:
+            if any(job.answer.cancelled() for job in jobs):
+                raise _Withdrawn
+            for job in jobs:
+                job.committing = True
 
     def _next(self) -> _Job | None:
         """The next job whose caller still waits."""
@@ -295,6 +362,7 @@ class Writer(Connection):
             self._leave_free()
             began = time.monotonic()
             try:
+                self._check_file()
                 db.execute("BEGIN IMMEDIATE")
             except sqlite3.Error as exc:
                 if _is_busy(exc):  # twenty times more tries let a lease renewal pass the others
@@ -342,12 +410,15 @@ class Writer(Connection):
                 if len(outcomes) >= most or time.monotonic() - began > _BATCH_HOLD_S:
                     break
                 job = self._next()
-            db.execute("COMMIT")
+            self._decide([outcome.job for outcome in outcomes])
+            _commit(db)
         except Exception as exc:  # nothing of this transaction is in the file
             with contextlib.suppress(sqlite3.Error):
                 end(db)
-            if len(outcomes) > 1:  # perhaps one large value has filled the disk
-                self._alone.extend(outcome.job for outcome in outcomes)
+            if len(outcomes) > 1:  # one was withdrawn, or perhaps one large value fills the disk
+                for outcome in outcomes:
+                    outcome.job.committing = False
+                    self._alone.append(outcome.job)
                 return []
             return [_Outcome(outcome.job, error=exc) for outcome in outcomes]
         return outcomes
@@ -408,39 +479,42 @@ class Short:
         return await self.write(lambda db: Rows(db.execute(sql, params)))
 
 
-def _check_open(db: sqlite3.Connection) -> None:
-    """Else the next write would commit by itself."""
-    if not db.in_transaction:
-        msg = "the transaction did not commit: a statement in it ended it"
-        raise sqlite3.OperationalError(msg)
-
-
-def commit(db: sqlite3.Connection, run: Run[Any] | None = None) -> None:
-    """Commit a transaction that was open over application code, with `run` as its last write."""
-    _check_open(db)
-    if run is not None:
-        run(db)
-    db.execute("COMMIT")
-
-
 class Open:
-    """A transaction that stays open over application code, on a connection of its own."""
+    """A transaction that stays open over application code, on a connection of its own.
+
+    An error can end it, for example with `INSERT OR ROLLBACK`. The next statement would begin a new
+    one, without the writes before it. So each operation first looks if it is still open.
+    """
 
     def __init__(self, connection: Connection) -> None:
         self._connection = connection
+        self._cancelled = False
+
+    async def read[T](self, run: Run[T]) -> T:
+        def checked(db: sqlite3.Connection) -> T:
+            if self._cancelled or not db.in_transaction:
+                msg = (
+                    "nothing of this transaction is stored: "
+                    + ("a call in it was cancelled" if self._cancelled else "an error ended it")
+                    + ". Leave the block and begin again"
+                )
+                raise sqlite3.OperationalError(msg)
+            return run(db)
+
+        try:
+            return await self._connection.call(checked)
+        except asyncio.CancelledError:
+            self._cancelled = True  # its thread goes on: nobody knows if the write has happened
+            raise
 
     async def write[T](self, run: Run[T]) -> T:
         return await self.read(lambda db: in_savepoint(db, run))
 
-    async def read[T](self, run: Run[T]) -> T:
-        def in_transaction(db: sqlite3.Connection) -> T:
-            _check_open(db)
-            return run(db)
-
-        return await self._connection.call(in_transaction)
-
     async def execute(self, sql: str, params: Params = ()) -> Rows:
         return await self.read(lambda db: Rows(db.execute(sql, params)))
+
+    async def commit(self) -> None:
+        await self.read(_commit)
 
 
 async def _awaited(value: Any) -> Any:  # noqa: ANN401  # sqlite3 answers at once, aiosqlite later
