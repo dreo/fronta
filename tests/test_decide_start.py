@@ -100,7 +100,7 @@ async def asked_in_state(client: Client) -> int:
 
 
 async def test_the_three_answers(client, run_worker):
-    gate = Gate({1: [later(0.4), later(0.2)], 2: [Stop("not needed")]})
+    gate = Gate({1: [later(0.4), later(0.8)], 2: [Stop("not needed")]})
     async with run_worker(Worker(client, [job_task], workflows=[gate])):
         begin = asyncio.get_running_loop().time()
         ids = await add(client, gate, "a", Job(n=0), Job(n=1), Job(n=2))
@@ -110,7 +110,7 @@ async def test_the_three_answers(client, run_worker):
             return len(gate.events) == 3
 
         await wait_until(told)
-    assert asyncio.get_running_loop().time() - begin > 0.4
+    assert asyncio.get_running_loop().time() - begin > 0.6
     assert sorted(STARTED) == [(0, 1), (1, 1)]  # waiting used no attempt
     assert sorted(gate.events) == [
         (0, "succeeded", None, 1, None),
@@ -125,6 +125,36 @@ async def test_the_three_answers(client, run_worker):
         Reason.STOPPED,
         None,
     )
+
+
+async def test_run_at_permits_the_start_after_its_time(client, run_worker):
+    """The end of a maintenance window, which the class returns also after the window."""
+    end = later(0.5)
+    gate = Gate({1: [end] * 100})
+    async with run_worker(Worker(client, [job_task], workflows=[gate])):
+        (one,) = await add(client, gate, "a", Job(n=1))
+        await ended(client, [one])
+    assert (await client.get_task(one)).started_at >= end.time
+    assert len(gate.asked) <= 3
+
+
+@pytest.mark.parametrize("ahead_s", [5.0, -2.0])
+async def test_run_at_with_a_wrong_clock(client, run_worker, monkeypatch, ahead_s):
+    class Wrong(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(seconds=ahead_s)
+
+    monkeypatch.setattr("fronta.delivery.datetime", Wrong)
+    end = later(0.5)
+    gate = Gate({1: [end] * 100})
+    async with run_worker(Worker(client, [job_task], workflows=[gate])):
+        (one,) = await add(client, gate, "a", Job(n=1))
+        await ended(client, [one])
+    started = (await client.get_task(one)).started_at
+    # A clock that is behind starts the task late, and asks once each second until then.
+    assert started >= end.time + timedelta(seconds=max(0, -ahead_s))
+    assert len(gate.asked) <= 6
 
 
 async def test_each_start_is_asked_also_after_a_retry(client, run_worker):
@@ -202,6 +232,10 @@ async def _hang(_run) -> None:
 
 async def _large(run) -> None:
     run.state["x"] = "y" * 70_000
+
+
+async def _soon(_run) -> RunAt:
+    return later(0.1)
 
 
 async def _naive(_run) -> RunAt:
@@ -455,7 +489,7 @@ async def test_a_held_back_task_gives_its_token_back(client, run_worker):
 
 
 async def test_feeds_hear_of_a_start_and_not_of_a_claim(client, run_worker):
-    gate = Gate({1: [later(0.1), _raise], 2: [Stop("no")]})
+    gate = Gate({1: [_soon, _raise], 2: [Stop("no")]})
     events = []
     async with client.subscribe("all", states=list(State)) as feed:
         async with run_worker(Worker(client, [job_task], workflows=[gate])):

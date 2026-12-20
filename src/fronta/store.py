@@ -250,8 +250,11 @@ class Store[TxT](Protocol):
     async def open_run(self, tx: TxT, workflow: str, key: str) -> RunRow:
         """Lock the run, or create it. Waits for its holder and returns what that one committed."""
 
-    async def lock_run(self, tx: TxT, run_id: int) -> RunRow | None:
-        """The same for a run that must exist, known by its `RunRow.id`. None: there is none."""
+    async def lock_run(self, tx: TxT, run_id: int) -> tuple[RunRow, datetime] | None:
+        """The same for a run that must exist, known by its `RunRow.id`. None: there is none.
+
+        With the time of the database after the wait.
+        """
 
     async def next_run(self, tx: TxT, workflow: str, after: int) -> RunRow | None:
         """Lock the next run with undelivered events, in a cycle over the ids after `after`.

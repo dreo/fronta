@@ -28,7 +28,10 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class RunAt:
-    """Answer of `decide_start`: not before this time. Then it is asked again."""
+    """Answer of `decide_start`: not before this time. Then it is asked again.
+
+    A time that has passed permits the start.
+    """
 
     time: datetime
 

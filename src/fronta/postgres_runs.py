@@ -29,9 +29,10 @@ _OPEN = sql.SQL("""
 INSERT INTO fronta.runs (workflow, key) VALUES (%(workflow)s, %(key)s)
 ON CONFLICT (workflow, key) DO UPDATE SET updated_at = now() RETURNING {columns}
 """).format(columns=_COLUMNS)
-_LOCK = sql.SQL("SELECT {columns} FROM fronta.runs WHERE id = %(id)s FOR UPDATE").format(
-    columns=_COLUMNS
-)
+_LOCK = sql.SQL("""
+WITH locked AS (SELECT {columns} FROM fronta.runs WHERE id = %(id)s FOR UPDATE)
+SELECT *, clock_timestamp() AS now FROM locked  -- the time after the wait
+""").format(columns=_COLUMNS)
 _NEXT = sql.SQL("SELECT {columns} FROM fronta.next_run(%(workflow)s, %(after)s)").format(
     columns=_COLUMNS
 )
@@ -61,9 +62,13 @@ class PostgresRuns:
         (run,) = await self._runs(conn, _OPEN, {"workflow": workflow, "key": key})
         return run
 
-    async def lock_run(self, conn: Conn, run_id: int) -> RunRow | None:
-        runs = await self._runs(conn, _LOCK, {"id": run_id})
-        return runs[0] if runs else None
+    async def lock_run(self, conn: Conn, run_id: int) -> tuple[RunRow, datetime] | None:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            rec = await (await cur.execute(_LOCK, {"id": run_id})).fetchone()
+        if rec is None:
+            return None
+        now = rec.pop("now")
+        return RunRow(**rec), now
 
     async def next_run(self, conn: Conn, workflow: str, after: int) -> RunRow | None:
         runs = await self._runs(conn, _NEXT, {"workflow": workflow, "after": after})

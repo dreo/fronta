@@ -25,7 +25,10 @@ UPDATE fronta.tasks t SET
     attempt = CASE WHEN c.kind = 'release' AND NOT c.undecided THEN t.attempt - 1 ELSE t.attempt END,
     started_at = CASE WHEN c.kind = 'release' THEN NULL ELSE t.started_at END,
     run_at = CASE WHEN c.state <> 'queued' OR c.kind = 'release' THEN t.run_at
-        WHEN c.kind = 'postpone' THEN coalesce(c.run_at, clock_timestamp() + interval '10 seconds')
+        WHEN c.run_at > clock_timestamp() THEN c.run_at
+        -- A time that has passed comes from a clock that is behind: it must not ask again at once for ever.
+        WHEN c.kind = 'postpone' THEN clock_timestamp() + CASE WHEN c.run_at IS NULL THEN interval '10 seconds'
+            ELSE interval '1 second' END
         WHEN c.reason IN ('shutdown', 'worker_lost') THEN now()
         ELSE clock_timestamp() + make_interval(secs => {backoff}) END,
     finished_at = CASE WHEN c.state <> 'queued' THEN now() END,

@@ -531,8 +531,9 @@ async def decide_start(self, run, task):
 If the class has this method, a worker calls it before each start of a task of its runs, also before
 each retry. `task` is the row, as from `get_task`; `task.attempt` counts the starts before this one.
 
-- None starts the task. `RunAt(time)` puts it back until then (a `datetime` with a time zone; a time in
-  the past asks again at once). `Stop(reason)` ends it: `cancelled` with the reason `stopped`, and
+- None starts the task. `RunAt(time)` puts it back until then (a `datetime` with a time zone), and then it
+  is asked again. A time that has passed, for the database and for the clock of the worker, starts the
+  task like None. `Stop(reason)` ends it: `cancelled` with the reason `stopped`, and
   `on_events` gets an event with the text in `error`. Waiting and stopping use no attempt and no start
   of a rate limit.
 - It can change `run.state`, enqueue and cancel like `on_events`. All answers for the claimed tasks of a
