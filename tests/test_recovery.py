@@ -486,6 +486,45 @@ async def test_a_feed_reports_a_silent_connection(client):
             await asyncio.wait_for(consume(remote, links), 10)
 
 
+async def test_a_registration_without_an_answer_fails(client):
+    async def hold(request, _answer):
+        if b"INSERT INTO fronta.subscriptions" in request:
+            await asyncio.sleep(60)
+
+    async def subscribe(remote):
+        async with remote.subscribe("feed"):
+            pass
+
+    limits = {"statement_timeout_s": 0.5, "connect_timeout_s": 1.0}
+    async with (
+        _relay(client.settings.dsn, hold) as (relayed, _links),
+        Client(settings=Settings(dsn=relayed, **limits)) as remote,
+    ):
+        with pytest.raises(psycopg.OperationalError, match="no answer"):
+            await asyncio.wait_for(subscribe(remote), 10)
+
+
+async def test_many_slow_answers_are_not_one_silent_connection(client):
+    """The limit is for one answer: a pause needs five, and all of them together take longer."""
+    slow, answers = False, 0
+
+    async def hold(_request, _answer):
+        nonlocal answers
+        if slow:
+            answers += 1
+            await asyncio.sleep(0.5)
+
+    limits = {"statement_timeout_s": 0.5, "connect_timeout_s": 1.0}
+    async with (
+        _relay(client.settings.dsn, hold) as (relayed, _links),
+        Client(settings=Settings(dsn=relayed, **limits)) as remote,
+    ):
+        slow = True
+        await remote.pause(task="sleep")
+        slow = False
+    assert answers >= 5
+
+
 async def test_a_client_connects_again_soon_after_an_outage(client):
     """The pause between two tries must not grow with the outage."""
     dsn = client.settings.dsn

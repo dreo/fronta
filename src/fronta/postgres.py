@@ -53,7 +53,7 @@ from fronta.model import (
     Waiting,
 )
 from fronta.postgres_runs import PostgresRuns
-from fronta.silence import AnswerLimit
+from fronta.silence import Connection
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable
@@ -331,7 +331,7 @@ INSERT INTO fronta.limits (name, rate, per_s, burst, running, running_per_key)
 VALUES (%(name)s, %(rate)s, %(per_s)s, %(burst)s, %(running)s, %(running_per_key)s)
 ON CONFLICT (name) DO UPDATE SET rate = EXCLUDED.rate, per_s = EXCLUDED.per_s,
     burst = EXCLUDED.burst, running = EXCLUDED.running,
-    running_per_key = EXCLUDED.running_per_key, updated_at = now()
+    running_per_key = EXCLUDED.running_per_key, updated_at = clock_timestamp()
 """)
 _LIMITS = sql.SQL("""
 SELECT name, rate, per_s, burst, running, running_per_key, updated_at FROM fronta.limits
@@ -520,9 +520,9 @@ async def init_schema(conn: Conn) -> None:
 
 
 class _Connections(NamedTuple):
-    short: AsyncConnectionPool[Any]
-    long: AsyncConnectionPool[Any]
-    reserved: AsyncConnectionPool[Any]
+    short: AsyncConnectionPool[Connection]
+    long: AsyncConnectionPool[Connection]
+    reserved: AsyncConnectionPool[Connection]
     hints: Hints
 
 
@@ -563,7 +563,7 @@ class PostgresStore(PostgresRuns):
 
     def _pool(
         self, name: str, max_size: int, timeout_s: float | None = None
-    ) -> AsyncConnectionPool[Any]:
+    ) -> AsyncConnectionPool[Connection]:
         kwargs = self._connection_kwargs(name, timeout_s)
         if name != "fronta-transaction":  # there, the application runs its own SQL
             # Every statement of Fronta reads a short part of an index. A plan made while the table
@@ -572,6 +572,7 @@ class PostgresStore(PostgresRuns):
             kwargs["options"] += " -c enable_seqscan=off -c jit=off"
         return AsyncConnectionPool(
             self._dsn,
+            connection_class=Connection,
             min_size=1,
             max_size=max_size,
             open=False,
@@ -582,8 +583,10 @@ class PostgresStore(PostgresRuns):
             kwargs=kwargs,
         )
 
-    async def _connect(self, name: str) -> Conn:
-        return await psycopg.AsyncConnection.connect(self._dsn, **self._connection_kwargs(name))
+    async def _connect(self, name: str) -> Connection:
+        conn = await Connection.connect(self._dsn, **self._connection_kwargs(name))
+        conn.answer_limit_s = self._answer_limit_s
+        return conn
 
     @property
     def _connections(self) -> _Connections:
@@ -652,8 +655,8 @@ class PostgresStore(PostgresRuns):
     @contextlib.asynccontextmanager
     async def short(self) -> AsyncIterator[Conn]:
         async with self._connections.short.connection() as conn:
-            with AnswerLimit(conn, self._answer_limit_s):
-                yield conn
+            conn.answer_limit_s = self._answer_limit_s
+            yield conn
 
     @contextlib.asynccontextmanager
     async def reserved(self, limit_s: float) -> AsyncIterator[Conn]:
@@ -661,9 +664,9 @@ class PostgresStore(PostgresRuns):
         pool = self._connections.reserved
         await pool.open()
         async with pool.connection(limit_s) as conn:
-            with AnswerLimit(conn, ends - time.monotonic()):
-                conn.prepare_threshold = None  # PREPARE is a second round trip in the same limit
-                yield conn
+            conn.prepare_threshold = None  # PREPARE is a second round trip in the same limit
+            conn.answer_limit_s = ends - time.monotonic()
+            yield conn
 
     @contextlib.asynccontextmanager
     async def long(self) -> AsyncIterator[Conn]:
@@ -671,14 +674,14 @@ class PostgresStore(PostgresRuns):
         pool = self._connections.long
         await pool.open()
         async with pool.connection() as conn:
-            with AnswerLimit(conn, self._answer_limit_s) as limit:
-                async with conn.transaction():
-                    limit.stop()
-                    try:
-                        yield conn
-                    finally:
-                        limit.start()
-                    await _require_transaction(conn)
+            conn.answer_limit_s = self._answer_limit_s
+            async with conn.transaction():
+                conn.answer_limit_s = None
+                try:
+                    yield conn
+                finally:
+                    conn.answer_limit_s = self._answer_limit_s
+                await _require_transaction(conn)
 
     def join(self, conn: Any) -> Conn:  # noqa: ANN401  # the driver connection of the application
         if not isinstance(conn, psycopg.AsyncConnection):
@@ -971,7 +974,7 @@ class PostgresStore(PostgresRuns):
 
     async def unpark(self, conn: Conn, keys: list[tuple[str, str]]) -> dict[str, int]:
         types, limit_keys = [type for type, _ in keys], [key for _, key in keys]
-        cur = await conn.execute("SELECT * FROM fronta.unpark(%s, %s)", (types, limit_keys))
+        cur = await conn.execute("SELECT * FROM fronta.unpark(%s, %s, true)", (types, limit_keys))
         return dict(await cur.fetchall())
 
     async def stats(self, conn: Conn) -> dict[str, Any]:
@@ -1168,13 +1171,7 @@ class PostgresStore(PostgresRuns):
             return count, bool(pending)
 
     async def next_events(
-        self, conn: Conn, name: str, generation: UUID, limit: int
-    ) -> list[TaskEvent] | None:
-        with AnswerLimit(conn, self._answer_limit_s):
-            return await self._next_events(conn, name, generation, limit)
-
-    async def _next_events(
-        self, conn: Conn, name: str, generation: UUID, limit: int
+        self, conn: Connection, name: str, generation: UUID, limit: int
     ) -> list[TaskEvent] | None:
         if conn.autocommit:
             await conn.set_autocommit(False)  # from here on, each delivery is one transaction
@@ -1196,7 +1193,9 @@ class PostgresStore(PostgresRuns):
                 (name, limit),
             )
         ).fetchall()
-        if not rows:
+        if rows:
+            conn.answer_limit_s = None  # until the application ends this batch
+        else:
             await conn.rollback()
         return [
             TaskEvent(seq, task_id, typ, State(state), attempt, _reason(reason))
@@ -1208,18 +1207,18 @@ class PostgresStore(PostgresRuns):
             async for _ in notices:
                 break
 
-    async def ack(self, conn: Conn, name: str, events: list[TaskEvent]) -> None:
-        with AnswerLimit(conn, self._answer_limit_s):
-            await _require_transaction(conn)
-            await conn.execute(
-                "DELETE FROM fronta.events WHERE subscription = %s AND seq = ANY(%s)",
-                (name, [e.seq for e in events]),
-            )
-            await conn.commit()
+    async def ack(self, conn: Connection, name: str, events: list[TaskEvent]) -> None:
+        conn.answer_limit_s = self._answer_limit_s
+        await _require_transaction(conn)
+        await conn.execute(
+            "DELETE FROM fronta.events WHERE subscription = %s AND seq = ANY(%s)",
+            (name, [e.seq for e in events]),
+        )
+        await conn.commit()
 
-    async def rollback(self, conn: Conn) -> None:
-        with AnswerLimit(conn, self._answer_limit_s):
-            await conn.rollback()
+    async def rollback(self, conn: Connection) -> None:
+        conn.answer_limit_s = self._answer_limit_s
+        await conn.rollback()
 
     async def unregister(self, conn: Conn, name: str) -> None:
         async with conn.transaction():
