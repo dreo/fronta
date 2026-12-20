@@ -219,7 +219,7 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=float)
     parser.add_argument("--repetitions", type=int, default=30)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--matrix", type=Path, default=Path("benchmarks/matrix.json"))
+    parser.add_argument("--matrix", type=Path, default=Path(__file__).with_name("matrix.json"))
     parser.add_argument("--history", type=int, default=1_000_000)
     parser.add_argument("--rate", type=int, default=3000)
     args = parser.parse_args()

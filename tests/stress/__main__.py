@@ -1,4 +1,4 @@
-"""Reproducible stress matrix against a disposable database; see benchmarks/README.md."""
+"""Reproducible stress matrix against a disposable database; see README.md in this folder."""
 
 # ruff: noqa: PLR0912, PLR0913, PLR0915, T201
 # Scenario orchestration is deliberately linear; this CLI prints progress.
@@ -856,7 +856,7 @@ async def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--matrix", type=Path, default=REPO / "benchmarks/matrix.json")
+    parser.add_argument("--matrix", type=Path, default=Path(__file__).with_name("matrix.json"))
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--label", default="working-tree")
     parser.add_argument("--cases", default=".", help="Regular expression over case names")
