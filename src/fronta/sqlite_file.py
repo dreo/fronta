@@ -4,9 +4,13 @@ One thread writes. Operations that wait at the same moment share one transaction
 each in its own savepoint. Reads have a connection with its own thread, and so has each transaction
 that stays open over application code.
 
-Several processes can use the file. SQLite has no queue for its write lock, and its own busy handler
-sleeps longer after each try, so a waiting writer could starve. Here it tries again every 1 to 3 ms,
-and the writer thread leaves the lock free for a while after each commit.
+Several processes can use the file. SQLite has no queue for its write lock: who tries at the right
+moment gets it. So a waiting writer tries again every 1 to 3 ms, and a writer that sees commits of
+others waits as long before its next transaction. The application can write with its own connection,
+where the busy handler of SQLite tries only every 100 ms. Without help, such a writer waits for
+seconds beside a busy worker, and then it gets "database is locked". So all busy writer threads of
+the machine leave the lock free at the same time, at the begin of each second. Only the renewals of
+leases do not wait.
 """
 
 from __future__ import annotations
@@ -38,6 +42,12 @@ _OLDEST_SQLITE = (3, 37)
 _BATCH_JOBS = 256
 _BATCH_HOLD_S = 0.02
 """What shares one commit. The other processes wait for the lock during this time."""
+
+_FREE_S = 0.2
+"""The part of each second that busy writers leave to others. It must be longer than 100 ms."""
+
+_BUSY_S = 0.5
+"""A thread that wrote, or waited for the lock, for a longer part of the last second is busy."""
 
 _UNAVAILABLE = {
     sqlite3.SQLITE_BUSY,
@@ -226,7 +236,9 @@ class Writer(Connection):
         self._jobs: deque[_Job] = deque()
         self._lock = threading.Lock()  # makes "no more jobs" and "not active" one step
         self._active = False
-        self._free_until = 0.0
+        self._second = 0  # of the clock: all processes have the same one
+        self._busy_s = 0.0  # in this second
+        self._version: int | None = None  # changes with the commits of other connections
 
     async def write[T](self, run: Run[T], limit_s: float, *, urgent: bool = False) -> T:
         """Run and commit. After the limit, nobody can know if the write has happened."""
@@ -267,22 +279,34 @@ class Writer(Connection):
         db = self._db
         assert db is not None  # noqa: S101  # `SqliteStore.open()` has connected it
         while self._waiting():
-            time.sleep(max(0, self._free_until - time.monotonic()))
+            self._leave_free()
+            began = time.monotonic()
             try:
                 db.execute("BEGIN IMMEDIATE")
             except sqlite3.Error as exc:
-                if _is_busy(exc):
-                    time.sleep(pause_s())
+                if _is_busy(exc):  # twenty times more tries let a lease renewal pass the others
+                    time.sleep(pause_s() / (20 if self._urgent else 1))
                 elif (job := self._next()) is not None:
                     self._answer([_Outcome(job, error=exc)])
-                continue
-            began = time.monotonic()
-            self._answer(self._commit(db, began))
-            now = time.monotonic()
-            self._free_until = now + (now - began) / 4
+            else:
+                (version,) = db.execute("PRAGMA data_version").fetchone()
+                self._answer(self._commit(db))
+                if version != self._version:
+                    self._version = version
+                    time.sleep(pause_s())
+            self._busy_s += time.monotonic() - began
 
-    def _commit(self, db: sqlite3.Connection, began: float) -> list[_Outcome]:
+    def _leave_free(self) -> None:
+        if (second := int(time.time())) == self._second:
+            return
+        busy = self._busy_s > _BUSY_S
+        self._second, self._busy_s = second, 0.0
+        while busy and not self._urgent and time.time() % 1 < _FREE_S:
+            time.sleep(pause_s())
+
+    def _commit(self, db: sqlite3.Connection) -> list[_Outcome]:
         """Run the waiting jobs in the open transaction and commit them."""
+        began = time.monotonic()
         outcomes: list[_Outcome] = []
         most = 1 if self._alone else _BATCH_JOBS
         job = self._next()

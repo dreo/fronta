@@ -40,6 +40,7 @@ from fronta.sqlite_file import (
     File,
     Handle,
     Open,
+    Params,
     Short,
     Unavailable,
     Writer,
@@ -420,6 +421,8 @@ class SqliteStore:
 
     async def reap(self, tx: Handle, limit: int = 100) -> list[Applied]:
         backoff_s = self.settings.backoff_s
+        if not await _finds(tx, queue.EXPIRED, (time.time(), 1)):
+            return []
         return await tx.write(lambda db: queue.reap(db, limit, backoff_s))
 
     async def release_claim(self, tx: Handle, token: UUID) -> list[Applied]:
@@ -600,13 +603,15 @@ class SqliteStore:
         ]
 
     async def unpark_unlimited(self, tx: Handle) -> dict[str, int]:
+        if not await _finds(tx, _PARKED):
+            return {}
         return await tx.write(_unpark_unlimited)
 
     async def check_limits(self, tx: Handle) -> list[tuple[str, str]]:
-        await tx.execute(
-            "UPDATE fronta_limits SET empty_at = :now WHERE empty_at > :now", {"now": time.time()}
-        )
-        return await tx.read(_free_keys)
+        now = {"now": time.time()}
+        if await _finds(tx, "SELECT 1 FROM fronta_limits WHERE empty_at > :now", now):
+            await tx.execute("UPDATE fronta_limits SET empty_at = :now WHERE empty_at > :now", now)
+        return await tx.read(_free_keys) if await _finds(tx, _PARKED) else []
 
     async def unpark(self, tx: Handle, keys: list[tuple[str, str]]) -> dict[str, int]:
         returned: dict[str, int] = {}
@@ -620,14 +625,16 @@ class SqliteStore:
         return await tx.read(_stats)
 
     async def purge_tasks(self, tx: Handle, retention_s: float, batch: int) -> int:
-        purge = """
-            DELETE FROM fronta_tasks WHERE id IN (
-                SELECT id FROM fronta_tasks INDEXED BY fronta_tasks_finished_idx
-                WHERE state IN ('succeeded', 'failed', 'cancelled') AND finished_at < ?
-                ORDER BY finished_at LIMIT ?)
+        old = """
+            SELECT id FROM fronta_tasks INDEXED BY fronta_tasks_finished_idx
+            WHERE state IN ('succeeded', 'failed', 'cancelled') AND finished_at < ?
+            ORDER BY finished_at LIMIT ?
         """
-        values = (time.time() - retention_s, batch)
-        return await tx.write(lambda db: db.execute(purge, values).rowcount)
+        before = time.time() - retention_s
+        if not await _finds(tx, old, (before, 1)):
+            return 0
+        purge = f"DELETE FROM fronta_tasks WHERE id IN ({old})"  # noqa: S608  # constant text
+        return await tx.write(lambda db: db.execute(purge, (before, batch)).rowcount)
 
     async def purge_events(self, tx: Handle, retention_s: float, batch: int) -> dict[str, int]:
         """There are no events without feeds."""
@@ -682,6 +689,17 @@ def _publish(db: sqlite3.Connection, spec: TaskTypeSpec) -> Published:
         moved=before is not None and before[1] != spec.limit_name,
         unset=spec.limit_name is not None and queue.get_limit(db, spec.limit_name) is None,
     )
+
+
+_PARKED = (
+    "SELECT 1 FROM fronta_tasks INDEXED BY fronta_tasks_parked_idx"
+    " WHERE state = 'queued' AND parked"
+)
+
+
+async def _finds(tx: Handle, sql: str, params: Params = ()) -> bool:
+    """Whether there is something to write. Workers without work leave the write lock alone."""
+    return await tx.read(lambda db: db.execute(sql, params).fetchone()) is not None
 
 
 def _unpark_unlimited(db: sqlite3.Connection) -> dict[str, int]:

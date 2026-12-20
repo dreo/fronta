@@ -56,8 +56,8 @@ CREATE TABLE IF NOT EXISTS fronta_tasks (
     lease_until         REAL,
     worker              TEXT,
     cancel_requested_at REAL,
-    created_at          REAL NOT NULL,
-    run_at              REAL NOT NULL,
+    created_at          REAL NOT NULL DEFAULT ((julianday('now') - 2440587.5) * 86400),
+    run_at              REAL NOT NULL DEFAULT ((julianday('now') - 2440587.5) * 86400),
     started_at          REAL,
     finished_at         REAL
 ) STRICT;

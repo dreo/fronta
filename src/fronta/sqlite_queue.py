@@ -477,12 +477,14 @@ def unpark(db: sqlite3.Connection, keys: Iterable[tuple[str, str]]) -> Counter[s
     return +returned
 
 
+EXPIRED = (
+    "SELECT id, token, worker FROM fronta_tasks WHERE state = 'running' AND lease_until < ?"
+    " ORDER BY lease_until LIMIT ?"
+)
+
+
 def reap(db: sqlite3.Connection, most: int, backoff_s: float) -> list[Applied]:
-    rows = db.execute(
-        "SELECT id, token, worker FROM fronta_tasks WHERE state = 'running' AND lease_until < ?"
-        " ORDER BY lease_until LIMIT ?",
-        (time.time(), most),
-    ).fetchall()
+    rows = db.execute(EXPIRED, (time.time(), most)).fetchall()
     lost = []
     for task_id, token, worker in rows:
         message = f"worker {worker} did not renew its lease; perhaps the handler ran"
