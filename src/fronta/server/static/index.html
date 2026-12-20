@@ -252,7 +252,7 @@
             <a class="small" :href="href('tasks', filters)">Back to the list</a>
             <div class="row"><h2 style="flex: 1" tabindex="-1" id="task-title">Task <span class="num" x-text="task.id"></span></h2>
               <button type="button" @click="openOne(task.id)">Refresh</button>
-              <button type="button" class="danger" x-show="['queued', 'running'].includes(task.state)" @click="cancelTask(task.id)">Cancel task</button></div>
+              <button type="button" class="danger" x-show="['queued', 'running'].includes(task.state)" :disabled="busy" @click="cancelTask(task.id)">Cancel task</button></div>
             <p><span class="mono" x-text="task.type"></span> <span class="muted">is</span> <strong data-testid="task-state" :class="{ bad: task.state === 'failed' }" x-text="task.state"></strong></p>
             <p data-testid="task-why" x-text="why(task)"></p>
             <p x-show="task.run_id !== null" data-testid="task-run">It belongs to <a :href="href('runs', { run: task.run_id })" x-text="'run ' + task.run_id"></a> of the workflow <span class="mono" x-text="plain(task.workflow || '')"></span>.
@@ -317,10 +317,10 @@
           <div class="stack close">
             <a class="small" :href="href('runs', filters)">Back to the list</a>
             <div class="row"><h2 style="flex: 1" tabindex="-1" id="run-title">Run <span x-text="plain(run.key)"></span></h2>
-              <button type="button" @click="openOne(run.id)">Refresh</button></div>
+              <button type="button" @click="openOne(run.id)">Refresh</button>
+              <button type="button" class="danger" x-show="!run.cancelled_at" :disabled="busy" @click="cancelRun(run)">Cancel run</button></div>
             <p><span class="muted">of the workflow</span> <span class="mono" x-text="plain(run.workflow)"></span></p>
             <p data-testid="run-why" x-text="whyRun(run)"></p>
-            <p class="small muted" x-show="!run.cancelled_at">To stop it, the application calls <code class="mono">run.cancel()</code>.</p>
           </div>
           <div class="stack close" data-testid="run-tasks">
             <h3>Tasks</h3>
@@ -693,15 +693,24 @@ function dashboard() {
       }
     },
     async cancelTask(id) {
-      try { await this.api('POST', '/tasks/' + id + '/cancel'); } catch (e) { this.fail(e); return; }
+      await this.cancelOne('tasks', id, () => this.task && ['queued', 'running'].includes(this.task.state));
+    },
+    async cancelRun(run) {
+      if (!confirm('Cancel the run ' + plain(run.key) + '? All its open tasks stop, and nobody can start it or its tasks again.')) return;
+      await this.cancelOne('runs', run.id, () => this.run && this.run.tasks.running);
+    },
+    async cancelOne(view, id, runs) {
+      let asked = false;
+      await this.act(async () => { await this.api('POST', '/' + view + '/' + id + '/cancel'); asked = true; });
+      if (!asked) return;
       // The worker of a running task ends it within the grace time: follow it while it is selected.
-      const isOpen = () => this.view === 'tasks' && this.selected === id;
+      const isOpen = () => this.view === view && this.selected === id;
       for (let i = 0; i < 40 && isOpen(); i++) {
         await this.openOne(id);
-        if (!isOpen() || !this.task || !['queued', 'running'].includes(this.task.state)) break;
+        if (!isOpen() || !runs()) break;
         await new Promise(resolve => setTimeout(resolve, 500));
       }
-      if (this.view === 'tasks') await this.loadList(true);
+      if (this.view === view) await this.loadList(true);
     },
     listReason(t) {  // what holds its type; its limit key or its workflow can hold it too: see the task itself
       if (t.state !== 'queued') return this.words(t.reason);
@@ -723,7 +732,8 @@ function dashboard() {
       return last ? last[0].toUpperCase() + last.slice(1) + '.' : '';
     },
     whyRun(r) {
-      if (r.cancelled_at) return 'It was cancelled ' + this.ago(r.cancelled_at) + ': no new tasks and no events.';
+      if (r.cancelled_at) return 'It was cancelled ' + this.ago(r.cancelled_at) + ': no new tasks and no events.'
+        + (r.tasks.running ? ' Its running tasks are asked to stop.' : '');
       const worker = 'a worker with the class ' + plain(r.workflow), wait = (new Date(r.not_before) - new Date()) / 1000;
       if (r.failures) return 'Its code failed ' + (r.failures === 1 ? 'once' : this.count(r.failures) + ' times in a row') + '. The next try is '
         + (wait > 0 ? 'in ' + this.duration(wait) : 'due, as soon as ' + worker + ' is free') + '. State and tasks are as before the error.';

@@ -498,6 +498,7 @@ How it works:
   `run_id` the number of a [run](#look-at-a-run).
 - `await client.cancel(id)` cancels a queued task at once or asks a running one to stop, and returns
   the state; a finished task raises `NotCancellable`.
+- `await client.cancel_run(id)` cancels a [run](#look-at-a-run).
 - `pause`, `resume`, `set_limit` and `limits`: [limits and pauses](#limits-and-pauses).
 - `await client.requeue(id)` starts a failed or cancelled task once more, now. This start has no
   retries: if it fails, the task is `failed` again. The last error and the attempt count stay; the
@@ -515,7 +516,7 @@ How it works:
   looks for such tasks, so if it grows over a minute, no worker runs. These scan active tasks and
   unacknowledged events; cost grows with both backlogs.
 - The CLI does the same for an operator: `fronta stats`, `fronta task list --state failed`, `fronta task
-  get ID`, `fronta run list`, `fronta run get ID`, `fronta limit list`. It never prints the token of an attempt, and shows control characters in
+  get ID`, `fronta run list`, `fronta run get ID`, `fronta run cancel ID`, `fronta limit list`. It never prints the token of an attempt, and shows control characters in
   the data of a task as `�`.
 
 ## Workflow runs
@@ -686,8 +687,14 @@ workflows can use the same `key`. The list has no `state` and no traceback. The 
 and also `events` (not delivered yet) and `tasks` (how many in each state). Nothing here locks a run or
 creates one, so you see the last commit, also while `on_events` works.
 
-An operator cannot change a run. Only the code of the workflow starts a task of it again, with `run.retry`
-(`requeue` refuses such a task), and only your code stops it, with `run.cancel`.
+`await client.cancel_run(id)` takes the number and does the same as `run.cancel` in a transaction of its own,
+so it also stops a run whose class is gone or fails. It first waits for `on_events` and for others who have
+opened the run; after `statement_timeout_s` it raises `TimeoutError` (REST: 503) and has changed nothing. A
+run that is cancelled already is no error; an unknown number raises `RunNotFound`. A cancelled run takes no
+new tasks, so the dashboard asks first.
+
+This is the only change that an operator can make to a run. Only the code of the workflow starts a task of it
+again, with `run.retry`: `requeue` refuses such a task.
 
 ### Retention of runs
 
@@ -986,6 +993,7 @@ Without an extra, the command or `/mcp` (404) says which one to install.
 | list tasks | `GET /api/v1/tasks?type&state&key&run_id&before&limit` → `{items, next}` | `list_tasks` |
 | list runs | `GET /api/v1/runs?workflow&key&before&limit` → `{items, next}` | `list_runs` |
 | get [run](#look-at-a-run) | `GET /api/v1/runs/{id}` | `get_run` |
+| cancel a run | `POST /api/v1/runs/{id}/cancel` → `{id, cancelled}` | `cancel_run` |
 | cancel | `POST /api/v1/tasks/{id}/cancel` → `{id, state}` | `cancel` |
 | pause / resume | `POST /api/v1/pause` or `/resume` `{task}` or `{tag}` → `{paused_types}`: all types that are paused now | `pause` / `resume` |
 | requeue | `POST /api/v1/tasks/{id}/requeue` → `{id, state}` | `requeue` |
@@ -1021,8 +1029,7 @@ minute, a workflow whose class no worker has or whose code fails, no worker at a
 and if the events of a subscription or a workflow wait, and for how long. Pauses and the last failures are
 below. The other views show the tasks with filters, one task with why it waits or why its last attempt
 ended, the [runs](#look-at-a-run) with their state, error and tasks, all limits with their use, all pauses,
-and an enqueue form. An operator can set a limit, pause,
-resume and cancel. The address holds the view, so a link to a task works. It is one static page with the
+and an enqueue form. An operator can set a limit, pause, resume, and cancel a task or a run. The address holds the view, so a link to a task works. It is one static page with the
 vendored Alpine.js over the REST endpoints. Every control is labelled and keyboard-operable, and the page
 fits a 375 px viewport.
 

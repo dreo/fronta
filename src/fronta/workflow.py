@@ -243,11 +243,9 @@ class Run:
         if state != self._stored_state or seqs:
             changed = state if state != self._stored_state else None
             await store.save_run(conn, self._row, changed, list(seqs))
-        if self.cancelled and self._row.cancelled_at is None:
+        if self.cancelled:
             # Last, because it locks running tasks until the commit.
-            running = await store.cancel_run(conn, self._row)
-            self._tx._wake_at_the_end({Hint("cancel", str(id)) for id in running})
-            self._tx._wake_at_the_end({Hint("feed", State.CANCELLED)})
+            await self._tx._cancel_run(self._row)
 
     def _encode_state(self) -> str:
         what = f"the state of run {self.id!r}"

@@ -1,4 +1,4 @@
-"""`fronta` command line: `db`, `worker`, `server`, `stats`, `task`, `limit`, `pause`, `resume`."""
+"""`fronta` command line: `db`, `worker`, `server`, and what an operator needs."""
 
 from __future__ import annotations
 
@@ -463,7 +463,7 @@ def task_list(  # noqa: PLR0913  # one parameter for each option
 
 @main.group()
 def run() -> None:
-    """Look at the runs of workflows."""
+    """Look at the runs of workflows, and cancel them."""
 
 
 @run.command("get")
@@ -475,6 +475,19 @@ def run_get(dsn: str, id: int) -> None:
     async def operation(client: Client) -> None:
         detail = await client._get_run(id)
         _print_fields({**asdict(detail.run), "events": detail.events, "tasks": detail.tasks})
+
+    _operate(dsn, operation)
+
+
+@run.command("cancel")
+@click.argument("id", type=integer)
+@_dsn
+def run_cancel(dsn: str, id: int) -> None:
+    """Cancel all open tasks of the run ID (a number, see `run list`) and close it for good."""
+
+    async def operation(client: Client) -> None:
+        await client.cancel_run(id)
+        click.echo(f"run {id} is cancelled")
 
     _operate(dsn, operation)
 

@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+from datetime import UTC, datetime, timedelta
+
+import httpx
 import pytest
 import pytest_asyncio
 
-from fronta import RunNotFound, State
+from fronta import Client, RunClosed, RunNotFound, State
 from fronta.model import Completion, Reason
+from fronta.server import create_app
+from tests.conftest import free_port, serve
 from tests.test_operators import run_cli
-from tests.test_server import api, mcp_session, server  # noqa: F401  # fixtures
+from tests.test_server import TOKEN, api, mcp_session, server  # noqa: F401  # fixtures
 from tests.workers import In, progress_task, sleep_task
 
 pytestmark = pytest.mark.postgres  # SQLite has no workflow runs yet
@@ -117,6 +123,82 @@ async def test_looking_at_a_run_neither_waits_for_it_nor_creates_one(client, ord
     assert len(await client.list_runs()) == 2
     with pytest.raises(RunNotFound):
         await client._get_run(order + 100)
+
+
+@pytest.fixture(params=["python", "rest", "mcp", "cli"])
+def cancel(request, client, dsn, api, server):  # noqa: F811
+    """Cancels the run with this number and returns the error, or an empty text."""
+
+    async def python(id: int) -> str:
+        try:
+            await client.cancel_run(id)
+        except RunNotFound as exc:
+            return str(exc)
+        return ""
+
+    async def rest(id: int) -> str:
+        answer = await api.post(f"/runs/{id}/cancel")
+        assert answer.status_code in (200, 404)
+        return "" if answer.json() == {"id": id, "cancelled": True} else answer.text
+
+    async def mcp(id: int) -> str:
+        async with mcp_session(server) as session:
+            result = await session.call_tool("cancel_run", {"id": id})
+        return result.content[0].text if result.is_error else ""
+
+    async def cli(id: int) -> str:
+        code, text = await run_cli(dsn, "run", "cancel", str(id))
+        return text if code else ""
+
+    return {"python": python, "rest": rest, "mcp": mcp, "cli": cli}[request.param]
+
+
+async def test_an_operator_cancels_a_run_for_good(client, conn, order, cancel):
+    async with client.run(Orders(), "order-999") as run:
+        later = await run.enqueue(sleep_task, In(), run_at=datetime.now(UTC) + timedelta(days=1))
+    (running,) = (await client.store.claim(conn, ["progress"], "w", 600, 1)).tasks
+
+    assert await cancel(order) == ""
+    first = await client._get_run(order)
+    assert first.run.cancelled_at is not None
+    assert (first.events, first.run.error) == (0, None)
+    assert first.tasks == {"running": 1, "succeeded": 1, "failed": 1, "cancelled": 2}
+    assert (await client.get_task(later)).reason is Reason.CANCELLED
+    assert (await client.get_task(running.id)).cancel_requested_at is not None
+    assert len(await client.list_tasks(state="queued")) == 1  # the one of no run
+    assert await cancel(order) == ""  # somebody was faster: no error, and nothing changes
+    assert await client._get_run(order) == first
+    assert "no run 999999" in await cancel(999999)
+
+
+async def test_cancel_run_waits_for_who_has_the_run_open(client, order):
+    async with client.run(Orders(), "order-999") as run:
+        both = [asyncio.create_task(client.cancel_run(order)) for _ in range(2)]
+        await asyncio.sleep(0.3)
+        assert not any(t.done() for t in both)
+        new = await run.enqueue(sleep_task, In())
+    await asyncio.gather(*both)
+    assert (await client.get_task(new)).state is State.CANCELLED
+    async with client.run(Orders(), "order-999") as run:
+        assert run.cancelled
+        with pytest.raises(RunClosed):
+            await run.enqueue(sleep_task, In())
+
+
+async def test_a_run_that_stays_in_use_is_an_answer_and_no_server_error(client, order):
+    hasty = {"statement_timeout_s": 0.3, "server_token": TOKEN}
+    app = create_app(Client(settings=client.settings.model_copy(update=hasty)))
+    text = f"run {order} is in use for longer than 0.3 s"
+    async with client.run(Orders(), "order-999"):
+        async for base in serve(app, free_port()):
+            async with httpx.AsyncClient(headers={"Authorization": f"Bearer {TOKEN}"}) as http:
+                answer = await http.post(f"{base}/api/v1/runs/{order}/cancel")
+            assert (answer.status_code, answer.json()) == (503, {"detail": text})
+            async with mcp_session(base) as session:
+                result = await session.call_tool("cancel_run", {"id": order})
+            assert result.is_error
+            assert result.content[0].text.endswith(text)
+    assert (await client._get_run(order)).run.cancelled_at is None
 
 
 @pytest.mark.parametrize(

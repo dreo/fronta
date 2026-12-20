@@ -146,6 +146,14 @@ async def get_run(
     return await service.get_run(run_id)
 
 
+@router.post("/runs/{run_id}/cancel")
+async def cancel_run(
+    run_id: Integer, service: Annotated[Service, Depends(get_service)]
+) -> dict[str, Any]:
+    await service.client.cancel_run(run_id)
+    return {"id": run_id, "cancelled": True}
+
+
 @router.post("/tasks/{task_id}/cancel")
 async def cancel(
     task_id: Integer, service: Annotated[Service, Depends(get_service)]

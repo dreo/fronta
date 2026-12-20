@@ -129,15 +129,19 @@ class Transaction:
     async def _run(self, workflow: Workflow, id: str) -> AsyncIterator[Run]:
         self._check_active()
         check_run_id(id)
-        name, limit = workflow_name(workflow), self._client.settings.statement_timeout_s
-        try:
-            async with asyncio.timeout(limit):
-                row = await self._client.store.open_run(self.conn, name, id)
-        except TimeoutError:
-            msg = f"run {id!r} of {name!r} is in use for longer than {limit:g} s"
-            raise TimeoutError(msg) from None
+        name = workflow_name(workflow)
+        async with self._client._in_use_by_others(f"{id!r} of {name!r}"):
+            row = await self._client.store.open_run(self.conn, name, id)
         async with Run(self, row, workflow)._block() as run:
             yield run
+
+    async def _cancel_run(self, run: RunRow) -> None:
+        """Cancel a locked run."""
+        if run.cancelled_at is not None:
+            return
+        running = await self._client.store.cancel_run(self.conn, run)
+        self._wake_at_the_end({Hint("cancel", str(id)) for id in running})
+        self._wake_at_the_end({Hint("feed", State.CANCELLED)})
 
     def _check_active(self) -> None:
         if self._ended:
@@ -478,6 +482,17 @@ class Client:
         async with self.transaction() as tx, tx._run(workflow, id) as run:
             yield run
 
+    @contextlib.asynccontextmanager
+    async def _in_use_by_others(self, run: str) -> AsyncIterator[None]:
+        """Who opens a run waits for its lock, but not for ever."""
+        limit = self.settings.statement_timeout_s
+        try:
+            async with asyncio.timeout(limit):
+                yield
+        except TimeoutError:
+            msg = f"run {run} is in use for longer than {limit:g} s"
+            raise TimeoutError(msg) from None
+
     def bind(self, conn: Any) -> Transaction:  # noqa: ANN401  # the driver connection
         """Join a transaction of the application, which commits it.
 
@@ -661,6 +676,20 @@ class Client:
             check_run_id(id)
         async with self.store.short() as conn:
             return await self.store.list_runs(conn, workflow, id, before, limit)
+
+    async def cancel_run(self, id: int) -> None:
+        """Cancel all open tasks of a run and close it for good, like `Run.cancel`.
+
+        `id`: a `RunRow.id`, so this needs no object of the workflow. A run that is cancelled
+        already stays as it is. It waits for `on_events` and for others who have opened the run;
+        `TimeoutError`: for longer than `statement_timeout_s`.
+        """
+        async with self.transaction() as tx, self._in_use_by_others(str(id)):
+            locked = await self.store.lock_run(tx.conn, id)
+            if locked is None:
+                msg = f"no run {id}"
+                raise RunNotFound(msg)
+            await tx._cancel_run(locked[0])
 
     async def _get_run(self, id: int) -> RunDetail:
         """For the server and the CLI: the run with this `RunRow.id`, without a lock."""
