@@ -113,13 +113,17 @@ async def test_the_tries_of_each_loop_become_rare(client, relay, tries, mode):
 
     async def use():
         while True:
-            behind.store.wake([Hint("task", "sleep")])
             with contextlib.suppress(psycopg.Error, OSError):
                 await behind.list_tasks()
             await asyncio.sleep(0.005)
 
+    async def wake():  # not in `use()`, which waits for the pool
+        while True:
+            behind.store.wake([Hint("task", "sleep")])
+            await asyncio.sleep(0.005)
+
     async with running(Worker(behind, [sleep_task])):
-        using = [asyncio.create_task(use()) for _ in range(5)]
+        using = [asyncio.create_task(each) for each in (wake(), *(use() for _ in range(5)))]
         await asyncio.sleep(0.5)
         relay.mode = mode
         if mode == "refuses":

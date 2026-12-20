@@ -428,7 +428,7 @@ class Store[TxT](Protocol):
     async def wait_for_events(self, tx: TxT, timeout_s: float) -> None:
         """Return at the next feed hint or after the timeout."""
 
-    async def ack(self, tx: TxT, name: str, events: list[TaskEvent]) -> None:
+    async def ack(self, tx: TxT, name: str, seqs: list[int]) -> None:
         """Delete the events and commit the delivery with everything written on `tx`."""
 
     async def rollback(self, tx: TxT) -> None:

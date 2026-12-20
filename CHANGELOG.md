@@ -88,6 +88,8 @@ take a new database or drop the schema `fronta` with all its tasks, run `fronta 
   handler stops before its lease ends, not after.
 - **Connections:** one that fell silent could hang a worker or a client for ever. After an outage, the next try could
   take minutes; against a server that closed each connection at once, the tries used up all local ports.
+- `batch.ack()` deleted only the events that were still in `batch.events`. Events that your code took out of the list
+  came again.
 - An enqueue on your own connection with another row factory stored the task and then raised, so a repetition stored
   it twice.
 - The server answered 500 while the database was slow or gone; now it is 503 with `Retry-After`. After a restart of the
