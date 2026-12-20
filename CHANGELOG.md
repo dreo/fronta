@@ -21,6 +21,9 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - `client.transaction()` commits tasks and your own SQL together without a connection of your own. It
   commits or raises: also when your code has caught the error of a failed statement.
 - `batch.enqueue()` adds tasks to the transaction of a feed batch.
+- `enqueue_many()` of the client, a transaction, `bind` and a feed batch: one task for each input in
+  one commit, all or none, with the ids in the order of the inputs. `key` and `limit_key` can have one
+  value for each input.
 - `list_tasks` and `cancel` in Python; before, only the server had them.
 - `retries=` on every enqueue call (Python, REST, MCP, dashboard). A task starts at most `1 + retries`
   times, plus once for each `requeue`. The default is 0: a task never starts twice, also not after a

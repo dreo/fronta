@@ -140,6 +140,24 @@ returns its id and never mutates it (a partial unique index enforces this; if th
 row finishes between the conflict and the lookup, the insert is retried). Once that task has
 finished, the same key enqueues a new one. It is not permanent idempotency.
 
+`await client.enqueue_many(task, inputs, *, ...) -> list[int]` adds one task for each input in one commit,
+all or none, with the same options. It returns the ids in the order of the inputs, and tasks of one
+priority start in this order.
+
+- `key` and `limit_key` are one value for all tasks, or a sequence with one value (or `None`) for each
+  input. An input whose key belongs to an active task gets the id of that task, and so does an input
+  whose key came before in the same call.
+- A wrong input raises `InvalidInput` or `PayloadTooLarge` with its position, for example `inputs[17]: ...`,
+  before anything is written.
+- One call takes up to 256 MiB of inputs (as JSON, which the client holds in memory) and any number of
+  them. Fronta cuts it into statements of 1,000 tasks or 4 MiB. For more, use several calls in one
+  `client.transaction()`.
+- Calls with the same keys do not deadlock, whatever the order of their inputs: one waits until the
+  other has committed. Transactions with several calls can deadlock if they use the same keys in a
+  different order; PostgreSQL then ends one of them with an error.
+- A role of your application that uses it through `bind()` needs `USAGE` on the sequence
+  `fronta.tasks_id_seq`, in addition to its rights on the tables.
+
 `metadata` is optional JSON stored on the row and exposed as `ctx.metadata`; it shares the
 progress cap and is not inherited by children.
 
@@ -156,7 +174,7 @@ same worker accepts wakes it directly.
 | `client.bind(conn)` | the application | of the application | NOTIFY in the transaction, so it arrives with the commit and not after a rollback |
 | `batch` of a [feed](#event-feed) | `batch.ack()` | of the feed | after the commit |
 
-Each gives an object with `enqueue(task, input, ...)`, the same options as `client.enqueue`, and
+Each gives an object with `enqueue` and `enqueue_many`, with the same options as on the client, and
 with `conn`, the psycopg connection for your own SQL. Use it only until its block ends. In a
 `transaction()` or a batch, do not commit or roll back `conn` yourself.
 

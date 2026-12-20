@@ -89,6 +89,14 @@ class Store[TxT](Protocol):
         `notify`: the application owns the commit, so the hints must be part of its transaction.
         """
 
+    async def enqueue_many(self, tx: TxT, tasks: list[NewTask], *, notify: bool) -> list[int]:
+        """`enqueue` for many tasks, all or none. Returns the ids in the order of `tasks`.
+
+        A task whose type and key belong to a task before it in the list gets the id of that one.
+        Tasks of one type wait in the order of the list. Two calls with the same keys never wait for
+        each other in a circle, whatever the order of their tasks.
+        """
+
     async def claim(  # noqa: PLR0913  # every argument is a distinct input of the claim
         self,
         tx: TxT,

@@ -157,6 +157,14 @@ await client.bind(conn).enqueue(word_count, Text(text="hello"))  # you commit yo
 `bind` takes a psycopg `AsyncConnection`; [with SQLAlchemy](REFERENCE.md#transactions), pass its
 driver connection.
 
+For many tasks, use one call. It adds all of them in one commit, or none, and returns the ids in the
+order of the inputs. `key` and `limit_key` can have one value for each input:
+
+```python
+texts = [Text(text="hello"), Text(text="world")]
+ids = await client.enqueue_many(word_count, texts, key=["document:1", "document:2"])
+```
+
 Use `run_at=` with a timezone-aware datetime for scheduling. A `key`
 deduplicates only while a task with that key is queued or running; it is not permanent
 idempotency. Handlers must honor `asyncio.CancelledError` and, if you enqueue with retries, be safe
@@ -291,13 +299,12 @@ pause/resume, requeue and statistics. [Endpoints and reverse proxy setup](REFERE
 
 ```bash
 uv sync --all-extras
-# Use a test database separate from your application.
-docker run -d --name fronta-test-pg -e POSTGRES_USER=fronta -e POSTGRES_PASSWORD=fronta \
-  -e POSTGRES_DB=fronta -p 127.0.0.1:5439:5432 postgres:18
-export FRONTA_TEST_DSN=postgresql://fronta:fronta@127.0.0.1:5439/fronta
 make check       # lint, formatting, types, architecture and dependencies
 make checkall    # also tests and the dependency audit
 ```
+
+The tests start PostgreSQL 18 in Docker and remove it at the end. To use your own server, set
+`FRONTA_TEST_DSN` to a role that can create databases; the tests create their own one there.
 
 [Reference](REFERENCE.md) · [Changelog](CHANGELOG.md) · [Benchmarks](benchmarks/README.md) ·
 [Public API](src/fronta/__init__.py). MIT licensed; the dashboard bundles Alpine.js
