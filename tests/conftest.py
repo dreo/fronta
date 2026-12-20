@@ -168,20 +168,6 @@ async def conn(dsn: str) -> AsyncIterator[Any]:
         yield c
 
 
-def sandbox_pids(task_id: int, worker_pid: int | None = None) -> list[int]:
-    """The processes of this task in sandboxes of one worker process, by default this one.
-
-    Another test run on this host can have a task with the same id at the same moment.
-    """
-    own = f"{sandbox.WORKER_ENV}={socket.gethostname()}:{worker_pid or os.getpid()}:".encode()
-    found = []
-    for pid in sandbox.find_marked("FRONTA_TASK_ID", str(task_id)):
-        with contextlib.suppress(OSError):  # it has ended
-            if own in Path(f"/proc/{pid}/environ").read_bytes():
-                found.append(pid)
-    return found
-
-
 def completion(row, outcome, data=None) -> Completion:
     """What a worker reports for `row`: `outcome` is "succeed", "release" or a `Reason`."""
     if isinstance(outcome, Reason):
@@ -250,15 +236,14 @@ async def running_all(workers: list[Worker[Any]]) -> AsyncIterator[list[Worker[A
         yield workers
 
 
-def leftover_sandboxes() -> list[int]:
-    """Pids of every process still carrying a sandbox marker in its environment."""
-    return [pid for pid, environ in sandbox._proc_environs() if b"FRONTA_SANDBOX_ID=" in environ]
+def own_sandboxes(task_id: int | None = None, *, worker_pid: int | None = None) -> list[int]:
+    """The sandboxed processes of one worker process, by default this one: of a task, or all.
 
-
-def own_sandboxes() -> list[int]:
-    """Only those of the workers in this process: other workers on the host do not disturb."""
-    own = f"FRONTA_WORKER_ID={socket.gethostname()}:{os.getpid()}:".encode()
-    return [pid for pid, environ in sandbox._proc_environs() if own in environ]
+    Other test runs on this host have sandboxes too, also for a task with the same id.
+    """
+    own = f"{sandbox.WORKER_ENV}={socket.gethostname()}:{worker_pid or os.getpid()}:".encode()
+    task = b"" if task_id is None else f"FRONTA_TASK_ID={task_id}\0".encode()
+    return [pid for pid, env in sandbox._proc_environs() if own in env and task in env]
 
 
 async def wait_until(

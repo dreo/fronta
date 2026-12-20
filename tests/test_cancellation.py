@@ -15,7 +15,7 @@ from fronta import Client, Reason, State, Worker, task
 from fronta import worker as worker_module
 from fronta.model import NewTask
 from fronta.worker import EXIT_LOOP_FAILED
-from tests.conftest import leftover_sandboxes, sandbox_pids, wait_until
+from tests.conftest import own_sandboxes, wait_until
 from tests.workers import In, long_proc, sleep_task
 
 requires_linux = pytest.mark.skipif(
@@ -200,10 +200,10 @@ async def test_cancelling_run_kills_a_running_sandbox_and_ends_its_attempt(clien
     await _cancelled(run, timeout=60)
     row = await client.get_task(task_id)
     assert (row.state, row.reason) == (State.QUEUED, Reason.SHUTDOWN)
-    assert sandbox_pids(task_id) == []
-    assert leftover_sandboxes() == []
+    assert own_sandboxes(task_id) == []
+    assert own_sandboxes() == []
     assert live_worker_tasks() == []
 
 
 async def _marked(task_id):
-    return bool(sandbox_pids(task_id))
+    return bool(own_sandboxes(task_id))
