@@ -605,8 +605,9 @@ class Worker[StateT]:
     async def run(self, *, until_idle: bool = False) -> int:
         """Work until SIGTERM, SIGINT or `request_shutdown()`, and return the exit code.
 
-        `until_idle`: return as soon as no task of this worker is open, also none that is scheduled.
-        It raises `ConfigurationError` if tasks remain that nothing can start. For tests.
+        `until_idle`: return as soon as no task of this worker is open, also none that is scheduled,
+        and its workflows have all their events. For tests. It raises `ConfigurationError` if only
+        tasks remain that nothing can start, or events for which `on_events` fails.
         """
         self._until_idle = until_idle
         self.worker_id = sandbox.worker_id()
@@ -911,15 +912,15 @@ class Worker[StateT]:
         return None if due is None else due + _CLOCK_MARGIN_S
 
     async def _is_idle(self) -> bool:
-        """No task of this worker is open. Raises if only such remain that nothing can start."""
+        """No task and no event for this worker is open. Raises if the rest cannot go on."""
         if self.attempts:
             return False
         try:
-            types = (await self.client.stats()).types
+            stats = await self.client.stats()
         except self.client.store.TEMPORARY_ERRORS:
             return False
         stuck = []
-        for one in types:
+        for one in stats.types:
             queued = one.queued_due + one.queued_scheduled
             if one.type not in self.definitions or not (queued or one.running):
                 continue
@@ -927,8 +928,14 @@ class Worker[StateT]:
                 return False
             why = "is paused" if one.waiting is Waiting.PAUSED else f"has no {one.limit!r} set"
             stuck.append(f"{queued} of {one.type!r}: the type {why}")
+        for news in stats.workflows:
+            if news.workflow in self.workflows and news.events:
+                if (error := news.last_error) is None:
+                    return False
+                why = f"{error.get('type')}: {error.get('message')}"
+                stuck.append(f"run {error['run']!r} of {news.workflow!r}: on_events fails: {why}")
         if stuck:
-            msg = f"these tasks can never start: {'; '.join(stuck)}"
+            msg = f"this work can never end: {'; '.join(stuck)}"
             raise ConfigurationError(msg)
         return True
 

@@ -1,203 +1,175 @@
 # Fronta reference
 
-Details behind the [README](README.md): scope, the task model and its state machine, the
-event feed, the sandbox, the server, configuration, database operation, guarantees and the
-security model. Pre-1.0, minor versions may change any of it; see the [changelog](CHANGELOG.md).
+The rules behind the [README](README.md). Before 1.0, each release can change them: see the
+[changelog](CHANGELOG.md). The SQL in the examples is for PostgreSQL; [SQLite](#sqlite) needs `?` for `%s`.
 
-## Scope and non-goals
+## Scope
 
-- Python client (enqueue, transactions, task lookup, cancel, durable event subscriptions, limits,
-  pause/resume, requeue, stats),
-  asyncio and sandboxed-process executors, PostgreSQL queue, `fronta worker`, `fronta server`
-  (REST + MCP + dashboard), `fronta db`, `fronta stats`, `fronta task`, `fronta run`, `fronta limit`, `fronta pause`
-  and `fronta resume`.
-- Hosts: Linux and macOS for the client, the server and asyncio-only workers; Linux for workers
-  containing process tasks.
-- Backward compatibility with older Fronta releases or schemas is not supported, and there is no
-  migration ([upgrades](#initialization-and-upgrades)).
-- Non-goals: cron; workflows (no DAG engine, dependencies, automatic triggers, durable steps,
-  suspend or signals); inline execution; priority aging; tenant fairness; task
-  expiry; cancellation propagation to children; exactly-once external effects; global ordering;
-  other databases than PostgreSQL and SQLite; non-Linux sandboxing; result streaming; multi-tenancy; Windows.
-  Task and event tables are unpartitioned; retention deletes old rows in batches.
-
-## Architecture
-
-- PostgreSQL is the only infrastructure. Fronta lives in the application's database, schema
-  `fronta`. Version 18 is the default; 16 and later are supported.
-- Rows are the durable truth. Every state change is one statement (or one bounded batch
-  statement) with a precondition; matching feed rows are inserted in the same statement.
-  The first committed transition wins; a write whose precondition fails affects 0 rows and the
-  writer discards its outcome.
-- Claims use `SELECT ... FOR UPDATE SKIP LOCKED`. A running task holds a lease renewed by
-  heartbeats. The worker makes a fresh random execution token for every claim; all tasks of the
-  claim carry it until the end of their attempts. Every worker write (heartbeat, progress, outcome)
-  requires the matching task id and token. No session advisory locks are used; a claim holds one
-  transaction-level advisory lock on its token, for which only the release of a lost claim waits.
-  Timestamps come from the database clock; lease stamps use `clock_timestamp()` when the row is
-  written, after any lock wait, so a claim never returns a partly consumed lease.
-- LISTEN/NOTIFY is only a hint to look at the rows: a crash can lose hints, but never a task or an
-  event. [How workers learn of a task](#wake-up).
-- Fronta-owned connections are autocommit and pin `read committed`, independent of the DSN or
-  database defaults. A single statement is one round trip; multi-statement operations open an
-  explicit transaction. Caller-owned connections keep their settings.
-- Routing is by task type only; there are no named queues. Task definitions and executables
-  live on workers; PostgreSQL stores JSON inputs, state and results.
-- A task starts at most `1 + retries` times, plus once for each `requeue`. With `retries=0` it never
-  starts twice. With retries, duplicate and overlapping executions are possible (a stalled worker
-  past its lease may still be running), so such handlers must be idempotent.
+- The client, the server and workers for functions run on Linux and macOS, workers with
+  [process tasks](#sandboxed-processes) only on Linux. Python 3.12 or later. Windows is not supported.
+- The database is PostgreSQL 16 or later (18 is recommended) or [SQLite](#sqlite). Nothing else is necessary.
+- A task goes to any worker that has its type. There are no other queue names.
+- Fronta does not have: cron, replay of workflow code, an end time for waiting tasks, a higher priority for
+  old tasks, cancellation of the tasks that a task has added, streaming of results, a global order, separate
+  tenants. It cannot make effects outside of the database happen exactly once.
 
 ## Client
 
-`fronta.Client(dsn=None, *, settings=None)` is one database. Everything goes through it: nothing is
-global, so two clients for two databases can live in one process, and closing one does not affect
-the other. Without `settings`, the `FRONTA_*` variables are read when the client is first used, so
-a module can create its client at import time; `dsn` replaces the DSN of the settings.
+`fronta.Client(dsn=None, *, settings=None)` is one database. Nothing is global, so one process can have
+clients for several databases. Without `settings`, the client reads the `FRONTA_*` variables when it is first
+used, so a module can create it at import; `dsn` replaces the address in them.
 
-- `async with client:` or `open()` / `close()`. `open()` connects, and raises when the database
-  cannot be reached within `connect_timeout_s`. If a connection attempt still runs at that moment,
-  `open()` first waits for its end, at most five seconds; the PostgreSQL driver gives one attempt at
-  least two seconds. Every `open()` needs its `close()`: the client stays connected until the last
-  of its users has closed it, so an application and its `Worker` can share one client. A client that
-  is not open raises `RuntimeError`; it can be opened again, also on another event loop.
-- `close()` sends the waiting wake-up hints (at most five seconds) and lets operations and
-  transactions that are still in flight finish on their connection. `close(immediate=True)` does
-  not send the hints. Calls that still wait for a connection of the pool fail. A cancelled
-  `close()` also disconnects before the cancellation goes on.
-- When the database closes connections, for example in a restart, each call that gets a dead
-  connection raises a `psycopg.OperationalError` and the pool replaces the connection. Repeat the
-  call; with a `key`, an enqueue whose commit was not confirmed gives no second active task.
-  Workers repeat their own operations.
-- A client belongs to the event loop in which it is open. Workers and application code that share a
-  client share its connections; give a busy worker its own client or a larger `pool_size`.
-- `await client.init()` creates the schema, like `fronta db init`.
-- `client.bind(conn)` needs an open client too, because the client wakes the workers.
+- `async with client:`, or `await client.open()` and `await client.close()`. Every `open()` needs its
+  `close()`: the client stays connected until the last of its users has closed it, so an application and its
+  `Worker` can share one. It can be opened again, also on another event loop. While it is not open, its calls
+  raise `RuntimeError`, also `bind`.
+- `open()` raises if the database cannot be reached within `connect_timeout_s`. It can need five seconds more
+  for the end of its last try.
+- `close()` lets calls and transactions that have a connection finish; calls that wait for one fail. It sends
+  the waiting [hints](#wake-up) first, for at most five seconds, and with `immediate=True` not at all.
+- If the database closes the connections, for example at a restart, each call that has one of them raises
+  `psycopg.OperationalError`. Repeat the call. Workers repeat their own calls.
+- A worker that shares the client also shares its connections. Give a busy worker its own client or a larger
+  `pool_size`.
+- `await client.init()` creates the tables, like [`fronta db init`](#initialization-and-upgrades).
 
 ## Tasks
 
 ### Definitions
 
-- `fronta.task(name, input=Model, output=Model | None, limit=None, tags=())` decorates
-  `async def handler(ctx, input) -> output`.
-- `fronta.process_task(name, argv, input=Model, sandbox=Sandbox(...), limit=None, tags=())` runs an
-  executable ([sandbox](#sandboxed-processes)).
-- `limit` names a limit and `tags` are names for `pause` ([limits and pauses](#limits-and-pauses)).
-- A definition has no retry rules: the number of retries belongs to the
-  [enqueue call](#retries-and-reasons), and the timeout and the backoff are settings of the worker.
-- There is no global registry: `fronta.Worker(client, [...], lifespan=asynccontextmanager)` lists
-  the accepted task types explicitly. The lifespan yields application resources (pools,
-  clients), exposed to handlers as `ctx.state`. The worker opens the client and closes it again.
-- `await worker.run()` works until SIGTERM. `run(until_idle=True)`, for tests, returns when no task of its
-  types is open, also none that is scheduled or runs in another worker. It raises `ConfigurationError` if
-  only tasks of paused types or of limits that nobody has set remain.
-- On start, a worker checks the installed schema version, then publishes each definition to
-  `task_types` (name, executor, JSON schemas, tags, limit name, fingerprint, paused) in one
-  transaction. A pause of the name or of a tag holds from the publication on. The same name with a
-  different fingerprint: last writer wins, with a warning. Another warning names each limit that
-  nobody has set.
+```python
+class Image(BaseModel):
+    name: str
+
+
+class Size(BaseModel):
+    width: int
+    height: int
+
+
+@fronta.task("resize", input=Image, output=Size, limit="disk", tags=["images"])
+async def resize(ctx: fronta.Context[Path], image: Image) -> Size:
+    ctx.log.info("resize %s in %s", image.name, ctx.state)
+    return Size(width=100, height=80)
+
+
+@contextlib.asynccontextmanager
+async def resources(worker: fronta.Worker) -> AsyncIterator[Path]:
+    with tempfile.TemporaryDirectory() as folder:  # or a connection pool, a model ...
+        yield Path(folder)  # this is ctx.state
+
+
+worker = fronta.Worker(client, [resize], lifespan=resources)
+```
+
+- `input` is a Pydantic model. `output` is one too, or left out: then each JSON value is a result.
+- `limit` names a [limit](#limits), and `tags` are names for [`pause`](#pauses).
+- A definition has no retry rules: [`retries`](#retries-and-reasons) belongs to the call, the timeout and the
+  backoff to the [settings](#configuration) of the worker.
+- `fronta.process_task(name, argv, input=, sandbox=, limit=, tags=)` runs a
+  [program](#sandboxed-processes).
+- A worker has only the types in its list. At its start it stores each definition in the database (name, JSON
+  schemas, tags, limit), where the server and the limits use it. If two workers have different
+  definitions with the same name, the last start counts, also for its limit, and the log has a warning.
+- `lifespan` is optional. It opens what all tasks of a worker share, and closes it after the last one.
+- To change the input of a task in a way that old workers do not understand, give it a new name
+  (`resize_v2`), start workers for it, then change the callers. `key` and `limit_key` do not connect the two.
+
+The handler gets `ctx` with:
+
+| | |
+|---|---|
+| `task_id`, `attempt`, `metadata` | of this task; the first attempt is 1 |
+| `state` | the object of the `lifespan` |
+| `log` | a logger that puts the id, the attempt and the type in front of each line |
+| `client` | the client of the worker. A task that it enqueues does not depend on the end of this one, so a second attempt adds it again: give it a `key` |
+| `await progress(value)` | stores a JSON value that `get_task` shows |
+| `cancelled` | an `asyncio.Event`, set after a cancel request |
+
+A handler must let `asyncio.CancelledError` pass after its cleanup, and it must not block the event loop: put
+blocking calls into `asyncio.to_thread`.
 
 ### Inputs and results
 
-Stored inputs are the model's JSON-mode dump by alias with `round_trip=True`: the shape the
-published validation schema describes and the server stores. Workers validate stored inputs in
-JSON mode accepting both aliases and field names, so strict `datetime`/`UUID` fields, aliased
-fields and `Json[T]` fields survive the queue. `enqueue()` validates the encoded input once more
-the way a worker will and raises `InvalidInput` when it would not round-trip (a serializer that
-changes the shape, aliases that differ between validation and serialization) instead of failing
-the task at claim. Process tasks receive the same JSON on stdin. Pickle is not supported.
+- The database stores the JSON of the input model with its aliases. The worker validates it again and also
+  accepts the field names. `enqueue` makes the same check, so an input that the worker could not read raises
+  `InvalidInput` at once. A process task gets this JSON on stdin.
+- A result is checked against the JSON schema of `output`. Without `output` it can be any JSON value.
+- A value that cannot be stored is an error: not JSON, not finite, circular, more than 200 levels deep, with a
+  NUL character or a lone surrogate. In error messages and in the output of programs, these characters become
+  U+FFFD, so the end of a task can always be stored.
+- JSON schema formats are checked (`date-time`, `uri`, `uuid` ...), except `iri` and `iri-reference`: for these
+  two, install `rfc3987-syntax`.
 
-Declared outputs serialize using their serialization aliases and custom serializers. Fronta
-checks the stored JSON against the published output schema, including when a handler returns a
-mutated model instance. Without a declared output, any JSON value is accepted: object, array,
-string, finite number, boolean, null.
-
-The schema checks have all formats of JSON Schema (`date-time`, `duration`, `uri`, `uuid` ...) except
-`iri` and `iri-reference`: no type of Pydantic has them, and their package needs 2 s of CPU for its
-import. Install `rfc3987-syntax` if a schema of yours has one of them and needs the check.
-
-`InputValidationError` (stored input does not match the model at claim) and
-`ResultSerializationError` (non-JSON, schema-invalid, over-cap or unstorable result: NUL
-characters and lone surrogates cannot live in JSONB; circular references and nesting beyond 200
-levels count as unstorable) fail the task without retry, as does `NonRetryableError` raised by
-a handler. NUL and lone surrogates in error metadata and process output are replaced by U+FFFD,
-and an exception whose formatting fails yields placeholder metadata, so an outcome is always
-recorded. Failures store structured error metadata (type, message, truncated traceback)
-separately from the result; only the error of the last failed attempt is kept on the row, also after
-a later attempt succeeds.
-
-Caps count UTF-8 bytes of the compact JSON encoding: payload and result 1024 KiB; progress,
-metadata and error 64 KiB. An over-cap payload is rejected at enqueue (`PayloadTooLarge`),
-over-cap `progress()` raises in the task, and error metadata is truncated.
+| Value | Limit (UTF-8 bytes of the JSON) | Too large |
+|---|---|---|
+| input | 1 MiB (`FRONTA_PAYLOAD_CAP`) | `PayloadTooLarge` at the call |
+| result | 1 MiB (`FRONTA_RESULT_CAP`) | the task fails with `invalid_result` |
+| progress | 64 KiB (`FRONTA_PROGRESS_CAP`) | `ProgressTooLarge` in the handler |
+| metadata | as progress | `PayloadTooLarge` at the call |
+| error | 64 KiB (`FRONTA_ERROR_CAP`) | is cut |
 
 ### Enqueue
 
-`await client.enqueue(task, input, *, retries=0, priority=0, run_at=None, key=None,
-limit_key=None, metadata=None) -> int` commits the task and returns its id (a monotonic
-bigint). `input` is the input model or a mapping that the model accepts. `retries` is 0 to 2147483646
-([retries](#retries-and-reasons)); `priority` is a 32-bit integer; names are 1..255 and keys 1..1024
-UTF-8 bytes without NUL or lone surrogates; `run_at` must be timezone-aware and between
-0001-01-02 and 9999-12-31 in UTC. An invalid argument raises `InvalidInput`
-(also a `ValueError`) before anything is written; the server answers 422 and MCP a tool error.
+```python
+task_id = await client.enqueue(
+    send_mail,
+    Mail(to="a@example.com"),
+    retries=4,
+    priority=5,
+    run_at=datetime.now(UTC) + timedelta(hours=1),
+    key="welcome:a@example.com",
+    limit_key="customer-7",
+    metadata={"source": "signup"},
+)
+```
 
-`key` deduplicates: while a queued or running task of the same type has the key, `enqueue`
-returns its id and never mutates it (a partial unique index enforces this; if the conflicting
-row finishes between the conflict and the lookup, the insert is retried). Once that task has
-finished, the same key enqueues a new one. It is not permanent idempotency.
+The call commits the task and returns its id. The input is an object of the model or a mapping.
 
-A call that raises has added nothing, with two exceptions: the call was cancelled, also by an
-`asyncio.timeout` around it, or the database did not answer to the commit (the connection broke, the disk
-hangs). Then nobody knows if its tasks are stored, so repeat it only if each task has a `key`. This is
-true for `enqueue`, `enqueue_many` and the end of a `transaction()`.
+| Option | Default | |
+|---|---|---|
+| `retries` | 0 | 0 to 2147483646 [more starts](#retries-and-reasons) |
+| `priority` | 0 | a 32-bit integer, higher first. Use few different values: 1,000 of them make a claim 3 to 10 times slower, so a time stamp is a bad priority |
+| `run_at` | now | a `datetime` with a time zone, from 0001-01-02 to 9999-12-31 UTC |
+| `key` | None | 1 to 1024 bytes. While a task of this type with this key is queued or running, the call changes nothing and returns its id. After its end, the same key adds a new task |
+| `limit_key` | None | 1 to 1024 bytes, for [`running_per_key`](#limits) |
+| `metadata` | None | a JSON value, in `ctx.metadata` and `get_task` |
 
-`await client.enqueue_many(task, inputs, *, ...) -> list[int]` adds one task for each input in one commit,
-all or none, with the same options. It returns the ids in the order of the inputs, and tasks of one
-priority start in this order.
+A wrong argument raises `InvalidInput`, which is also a `ValueError`. Names of types, limits and tags have 1 to
+255 bytes.
 
-- `key` and `limit_key` are one value for all tasks, or a sequence with one value (or `None`) for each
-  input. An input whose key belongs to an active task gets the id of that task, and so does an input
-  whose key came before in the same call: one key gives one id.
-- The id of a taken key belongs to a task that was active at some moment of the call. That task can
-  have finished when the call returns. `enqueue` promises the same: it inserts again only if the task
-  finishes before its lookup, which `enqueue_many` does not do.
-- A wrong input raises `InvalidInput` or `PayloadTooLarge` with its position, for example `inputs[17]: ...`,
-  before anything is written.
-- One call takes up to 256 MiB of inputs (UTF-8 bytes of their JSON, which the client holds in memory)
-  and any number of them. Fronta cuts it into statements of 1,000 tasks or 4 MiB. For more, use several
-  calls in one `client.transaction()`.
-- To go on in the same transaction after an error, put the call in a
-  [savepoint](#transactions) of your own: after a call of one statement, PostgreSQL refuses all
-  further statements, as after a failed `enqueue`. Only a call of several statements has a savepoint
-  inside.
-- Calls with the same keys do not deadlock, whatever the order of their inputs: one waits until the
-  other has committed. Transactions with several calls can deadlock if they use the same keys in a
-  different order; PostgreSQL then ends one of them with an error.
-- A role of your application that uses it through `bind()` needs `USAGE` on the sequence
-  `fronta.tasks_id_seq`, in addition to its rights on the tables.
+**After an error, nothing is stored, with two exceptions:** the call was cancelled, also by an
+`asyncio.timeout`, or the database did not answer to the commit. Then nobody knows it. Repeat such a call only
+if its tasks have a `key`. This is true for `enqueue`, `enqueue_many` and the end of a `transaction()`.
 
-`metadata` is optional JSON stored on the row and exposed as `ctx.metadata`; it shares the
-progress cap and is not inherited by children.
+`await client.enqueue_many(task, inputs, ...)` adds one task for each input in one commit, all or none, and
+returns the ids in the same order. Tasks of one priority also start in this order.
 
-`ctx.client.enqueue()` is immediate and independent of the task's outcome, so a retried task
-enqueues again; make children idempotent or give them a business-level key. Enqueueing a type the
-same worker accepts wakes it directly.
+- `key` and `limit_key` are one value for all, or a sequence with one value or None for each input. If a key
+  is taken, also by an input before it in the same call, its id comes back. In a race, this task can have
+  ended when the call returns.
+- A wrong input raises the error with its position (`inputs[17]: ...`), and nothing is stored.
+- One call takes up to 256 MiB of JSON, which the client holds in memory. For more, use several calls in one
+  `transaction()`.
+- Two calls with the same keys do not block each other for ever. Two transactions with several such calls
+  can: then PostgreSQL ends one of them with an error. Use the same order of keys in both.
 
 ### Transactions
 
-| Call | Who commits | Connection | Wake-up of workers |
-|---|---|---|---|
-| `client.enqueue(...)` | Fronta, at once | of the client | after the commit |
-| `async with client.transaction() as tx` | Fronta, at the end of the block; an exception rolls back | of the client, apart from the ones that claims and completions use | after the commit |
-| `client.bind(conn)` | the application | of the application | some milliseconds after the commit, [from the client](#wake-up) |
-| `batch` of a [feed](#event-feed) | `batch.ack()` | of the feed | after the commit |
+| Call | Who commits | `conn` |
+|---|---|---|
+| `client.enqueue(...)` | Fronta, at once | |
+| `async with client.transaction() as tx:` | Fronta, at the end of the block; after an exception nothing is stored | a connection of the client, beside those for its other calls |
+| `tx = client.bind(conn)` | you | yours |
+| `batch` of a [feed](#event-feed) | `batch.ack()` | the one of the feed |
 
-The last three give an object with `enqueue`, `enqueue_many` and `run`, as on the client, and
-with `conn`, the psycopg connection for your own SQL. Use it only until its block ends. In a
-`transaction()` or a batch, do not commit or roll back `conn` yourself.
+The last three have `enqueue`, `enqueue_many`, [`run`](#workflow-runs) and `conn`, the connection for your own
+SQL. Use them only until the block ends, and do not commit or roll back the `conn` of a `transaction()` or a
+batch yourself. On PostgreSQL these two are in the mode `READ COMMITTED`.
 
-After a failed statement, PostgreSQL commits nothing in that transaction. If you catch the error and
-go on, the end of the `transaction()` block and `batch.ack()` raise
-`psycopg.errors.InFailedSqlTransaction`, and nothing is stored. Run a statement that may fail in a
-savepoint:
+After a failed statement, PostgreSQL stores nothing of the transaction. If you catch the error and go on, the
+end of the block or `ack()` raises `psycopg.errors.InFailedSqlTransaction`. Put a statement that may fail into
+a savepoint:
 
 ```python
 async with client.transaction() as tx:
@@ -207,19 +179,13 @@ async with client.transaction() as tx:
             await tx.conn.execute("INSERT INTO customers VALUES (%s)", ("a@example.com",))
 ```
 
-Fronta does not see a savepoint that rolls back: the wake-up for a task in it can still go out. A
-wake-up without a task does no harm.
+`bind(conn)` takes a `psycopg.AsyncConnection` to the database of the client, with any row factory. The client
+must be open, on the same event loop. Fronta only inserts the task: it never commits, rolls back or closes
+`conn`. If `conn` is in autocommit mode and not in a `conn.transaction()`, each enqueue commits by itself. The
+role of your connection needs the rights for the tables in the schema `fronta` and `USAGE` on the sequence
+`fronta.tasks_id_seq`.
 
-`bind(conn)` takes a psycopg `AsyncConnection` to the database of the client, with any row factory.
-Fronta never commits, rolls back or closes it, and changes nothing on it. It runs only the INSERT of
-the task there, so your commit never waits for Fronta. On a connection in autocommit mode outside an
-explicit `conn.transaction()` each enqueue commits by itself. `bind` raises `RuntimeError` if the
-client is not open, or on another event loop than the one that opened it. Use read committed when
-later statements must observe filter updates or unsubscribe; repeatable-read snapshots can retain old
-filters.
-
-With SQLAlchemy and its psycopg driver (`postgresql+psycopg://`), pass the driver connection of the
-session. The session commits, the task included:
+With SQLAlchemy (`postgresql+psycopg://`), pass the driver connection of the session:
 
 ```python
 async with AsyncSession(engine) as session, session.begin():
@@ -230,709 +196,497 @@ async with AsyncSession(engine) as session, session.begin():
 
 ### Wake-up
 
-A sleeping worker starts a task some milliseconds after the commit, or after its `run_at`.
+A worker that waits starts a new task some milliseconds after the commit, and a scheduled one or a retry at its
+time, by the clock of the database.
 
-- **After a commit, the client sends hints**: NOTIFY on the channel `fronta_wake` with the payload
-  `task:<type>`, `limit:<name>`, `run:<workflow>` (a run has events) or `cancel:<id>`, and on
-  `fronta_feed` for subscriptions. They leave from a connection of their own (`fronta-hints`), at most
-  one statement in 10 ms, and nobody waits for the answer. A NOTIFY in the transaction of the task would hold one lock of the whole server until the
-  commit is on disk. Measured with 128 and 256 client processes: that leaves 9% and 6% of the commits
-  per second; the hints of the client leave at least 87%. Workers that share the client wake directly.
-- **With `bind(conn)` nobody tells the client about your commit.** It looks at the transaction status
-  of the connection, a local value, after 1 ms and then again after each tenth of the time since the
-  enqueue. So a task of a transaction that took one second starts at most 0.1 s later. If a pool gives
-  the connection to its next user at once, no look may see the end; then the hint goes out 0.25 s after
-  the enqueue. If your code blocks the event loop directly after the commit, the hint waits for the end
-  of the block. After a rollback the hint finds nothing to do.
-- **Before it sleeps, a worker asks when the next task can start**: the next `run_at` or retry of its
-  types, or the next token of a rate. It sleeps until then, with the clock of the database. All workers
-  of a type wake up for this time and one gets the task. If such times follow each other closely, the
-  workers that got nothing look less often, at least five times per second.
-- **A lost hint costs at most about a second.** After each wake-up a worker looks again after 50, 100,
-  200 and 400 ms, and then at least once per second. It also looks when its listener has a connection
-  again. A claim that found something busy looks again after 10 ms. The same is true for the events of
-  runs: a hint, else a look at least once per second. After an error in `on_events`, the worker that
-  had it tries again exactly after the pause; if it is gone, another one does within a second more.
-
-### Handler context
-
-`ctx` carries `task_id`, `attempt`, `state` (lifespan resources), `metadata`, `log` (a logger
-adapter prefixed with the correlation fields), `cancelled` (an `asyncio.Event`), `client` (the client
-of the worker) and `progress(value)`. Handlers must honor `asyncio.CancelledError`; a handler whose
-tasks have retries must be safe to run twice.
-
-One worker loop runs every `heartbeat_s / 2` and renews due attempts in chunks of 1,000, oldest
-lease first, through a reserved connection. Each renewal statement's end-to-end budget is
-`min(statement timeout, (lease - heartbeat) / 2)`, further bounded by the earliest local stop time.
-A missing fenced row stops its attempt as lost; a returned cancellation flag stops it as cancelled.
-Without a confirmed renewal, the worker stops an attempt as lost `heartbeat_s / 4` before its lease
-ends, so a handler that honors cancellation has ended before another worker can start the task.
-`heartbeat_s` must be at most `lease_s / 2`, and a lease shorter than 0.16 s can be refused: after
-a claim, time must be left to start the task and to renew its lease.
+- After a commit, the client sends a hint with NOTIFY from a connection of its own, and nobody waits for it.
+  Workers that share the client need no NOTIFY.
+- After `bind(conn)`, nobody tells the client about your commit. It looks at the state of the connection, so
+  the task starts later by at most a tenth of the time since the enqueue. If a pool gives `conn` to its next
+  user at once, or your code blocks the event loop after the commit, it can be 0.25 s or the time of the block.
+- A hint can get lost, for example in a crash. Then the task starts at most about one second later: each worker
+  looks at least once per second. The same is true for the events of runs. A running task hears of a lost cancel
+  request after at most `heartbeat_s`.
 
 ### Lifecycle
 
-States: `queued -> running -> succeeded | failed | cancelled`. Terminal rows keep result and
-error until purged. The claim is the start: `attempt` counts the starts so far, and a task whose
-attempt ends without a final outcome goes back to `queued` while `attempt < max_attempts`
-(`1 + retries`), otherwise it is `failed`. For a task whose workflow has
-[`decide_start`](#decide_start), the start is the answer of that method, not the claim. A retry is the same row. `reason` says why the last ended
-attempt gave no result, or why the task is cancelled; it is null before the first attempt ends, after
-a success and after a `requeue`.
+A task is `queued`, then `running`, then `succeeded`, `failed` or `cancelled`. A worker *claims* queued tasks
+and gets a lease of `lease_s` for each, which it renews at least every `heartbeat_s`. The claim counts as the start:
+`attempt` goes up by one before the first line of the handler runs. A retry is the same row.
 
-| Event | Requires | New state | Effects |
-|---|---|---|---|
-| enqueue | no queued/running row with the same type + key, else return its id | queued | `max_attempts = 1 + retries`; wake after commit |
-| claim | queued, `run_at <= now`, accepted/published/unpaused type, its [limit](#limits-and-pauses) permits it | running | attempt+1, new token, lease set |
-| heartbeat | token | running | lease extended; returns `cancel_requested_at`; 0 rows: the worker stops the task and discards its outcome |
-| progress | token | running | progress stored |
-| the handler returns | token | succeeded | result, `finished_at`, no reason |
-| `error`: an exception, a non-zero exit, a sandbox that cannot start | token | queued if `attempt < max_attempts` else failed; cancelled if cancel pending | error, `run_at = now + backoff` |
-| `timeout`: longer than `attempt_timeout_s`, or `max_seconds` of a sandbox | token | as `error` | as `error` |
-| `non_retryable`, `invalid_input`, `invalid_result` | token | failed | error |
-| `shutdown`: still running after the grace period | token | queued if `attempt < max_attempts` else failed; cancelled if cancel pending | error, `run_at = now` |
-| `worker_lost`: lease expired, found by a reaper | running, lease expired | as `shutdown` | as `shutdown` |
-| claim of a task with `decide_start` | as claim, and the worker has the workflow | running | new token, lease set; `attempt` unchanged, `started_at` null |
-| `decide_start` permits it | token, no cancel pending | running | attempt+1, `started_at`, full lease |
-| `decide_start` returns `RunAt` | token | queued; cancelled if cancel pending | `run_at` as given, its rate limit gets the start back |
-| `decide_start` returns `Stop` | token | cancelled | reason `stopped`, the text in `error.message`, `finished_at` |
-| `decide_start` fails | token | queued; cancelled if cancel pending | error, `run_at = now + 10 s` |
-| lease expired before the answer of `decide_start` | running, lease expired | queued; cancelled if cancel pending | no attempt used, `run_at` kept |
-| release: claimed, but the handler never started | token | queued; cancelled if cancel pending | attempt-1, `started_at` cleared, `run_at` kept, its rate limit gets the start back |
-| cancel request | queued | cancelled | reason `cancelled`, `finished_at` |
-| cancel request | running | running | `cancel_requested_at`; cancel hint after commit |
-| `cancelled`: stopped after a cancel request | token | cancelled | `finished_at` |
-| requeue | failed or cancelled; no active dedupe-key conflict | queued | `max_attempts = attempt + 1`, run now, reason/cancel/finish cleared, error and attempt kept; wake hint |
-| pause / resume | a name of a task type or a tag | unchanged | types `paused` set/cleared; resume hints workers |
-| purge | terminal, `finished_at < now - retention` | deleted | batched |
+Each change of a state is one transaction, and the first one wins. A worker that has lost its lease cannot store
+anything for this task any more.
 
-Every state-changing row in this table inserts matching feed rows in the same statement;
-heartbeat, progress, a running cancellation request, pause/resume and purge do not.
+#### Retries and reasons
 
-- **Claim order** is best-effort among unlocked eligible rows: priority desc, `run_at` asc, id
-  asc. A task that its limit does not permit now is skipped and does not block the tasks behind it.
-  A claim locks at most as many limits as it wants tasks, those with the best tasks first, so the order
-  between tasks of different limits is approximate.
-- **Dispatch:** each claim takes up to the worker's free slots and 256 rows, bounded by 512 KiB
-  of stored input (`pg_column_size`); the first candidate is always admitted. The worker renews the
-  leases of a claim whose answer took long. The last decision comes in the same step of the event
-  loop as the first line of the handler (or the start of the sandbox): the handler starts only if
-  its lease leaves time for a regular renewal, no shutdown began and no cancel request is known.
-  Otherwise the task goes back without using an attempt.
-- **Stopping** a running task (timeout, cancel, shutdown) uses one mechanism: asyncio cancel, or
-  SIGTERM to the sandbox's processes, then kill after the grace period. The worker records the
-  cause before stopping and decides the outcome from it; handlers see only `CancelledError`. A
-  process attempt always ends: after the grace period the sandbox is SIGKILLed and verified dead
-  before its slot is freed. An asyncio handler still running after the grace period and the kill
-  timeout is fatal: the worker records the attempt, stops its other tasks as at a shutdown and exits
-  with status 70 for its supervisor to restart it; a watchdog aborts the process (status 70) when the
-  event loop stays blocked for a lease, and then all its tasks end as `worker_lost`.
-- **A lost lease** leaves no grace period to a sandbox: it is SIGKILLed `heartbeat_s / 4` before the
-  lease ends, also when a grace period already runs. An asyncio handler cannot be killed. It gets
-  its cancellation at the same moment; cleanup that takes longer than `heartbeat_s / 4` can overlap
-  with the next attempt, and a handler that ignores the cancellation runs on until the worker exits
-  with status 70, up to the grace period and the kill timeout later.
-- **Cancel** sets `cancel_requested_at`. A queued task becomes `cancelled` in the same
-  statement. A running task learns of it by NOTIFY and by the heartbeat response, and stops. A
-  completion that commits first wins. While a request is pending, an outcome that would retry, use
-  up the attempts or release the task turns into `cancelled`; a success and a final error stand.
-- **Completions** use one fenced batch statement of at most 256 distinct ids: written
-  immediately when idle, coalesced while a write is in flight, with no collection timer.
-  Attempts keep their slots and renewal ownership until the outcome has a definitive answer;
-  connection failures retry idempotently, in a shutdown only for a limited time.
-- **Ambiguous claim responses** (the connection dropped after the claim may have committed)
-  trigger a release of exactly the rows with the token of this claim, before the next claim. The
-  release waits for a claim that the database still runs. Only a claim that the database begins
-  after the release, or a worker that dies first, leaves its rows to the reaper. Every
-  `Worker.run()` has its own worker id, also in processes forked from one application.
-- **Crash recovery:** every worker runs a reaper over `state = 'running' AND lease_until < now`
-  (up to 100 rows per pass) and ends their attempts as `worker_lost`. A stalled worker's later writes
-  fail the token check and it stops its task.
-- **Graceful shutdown** (SIGTERM/SIGINT): stop claiming (a claim that lands after the signal is
-  released, never started), wait up to the grace period, stop the remaining tasks and end their
-  attempts as `shutdown`. A second signal skips the grace period. Cancelling `Worker.run()` acts the
-  same way.
-- **Shutdown without a database:** the worker repeats its last writes until 5 s after the grace
-  period (after a second signal: for 5 s), also on new connections, so a database that comes back in
-  this time gets them. Then the worker gives up, logs one error line that names the tasks whose
-  outcome it did not store, and exits with status 72. Their leases end, and another worker repeats
-  these tasks or ends them as `worker_lost`. The same holds for a claim whose answer got lost. It can
-  have taken no task at all, so status 72 can also come from an idle worker.
-- **Longest stop:** about 15 s after the grace period, also without a database, plus the time that
-  the stopped tasks need to end (at most `FRONTA_GRACE_S` + 6 × `FRONTA_KILL_TIMEOUT_S`). A name
-  server that does not answer can add the timeout of the system's resolver.
-- **Background loops:** an essential one (listener, renewals, reaper, purger, watchdog tick) that
-  ends with an unexpected error shuts the worker down gracefully with exit status 71.
-- **Retention:** every worker purges terminal tasks with `finished_at` older than `retention_s`
-  in batches, and unacknowledged feed rows of the same age with a warning per subscription.
-  Concurrent purges skip locked rows.
+**A task starts at most `1 + retries` times, plus once for each [`requeue`](#operator-actions).** With the
+default of 0 it never starts twice. `reason` in the row says how the last attempt ended:
 
-### Retries and reasons
-
-`retries` is an argument of the enqueue call, because the place that enqueues knows what a repetition
-costs; the task only says which errors are final. **A task starts at most `1 + retries` times, plus
-once for each `requeue`.** The default is 0: the task never starts twice.
-
-| `reason` | Meaning | Retry |
+| `reason` | The attempt ended because | Next state |
 |---|---|---|
-| `error` | The handler raised, the process exited with a non-zero status, or its sandbox could not start | after the backoff |
-| `timeout` | The attempt took longer than `FRONTA_ATTEMPT_TIMEOUT_S` of its worker | after the backoff |
-| `shutdown` | The worker shut down and the grace period ended first | at once |
-| `worker_lost` | The lease ended without an outcome | at once |
-| `non_retryable` | The handler raised `NonRetryableError` | never |
-| `invalid_input` | The stored input does not match the model of the worker | never |
-| `invalid_result` | The result does not match `output`, is too large or cannot be stored | never |
-| `cancelled` | A cancel request stopped the task | never |
-| `stopped` | `decide_start` of its workflow returned `Stop` | only by `run.retry` |
+| null | the handler returned, or the program ended with exit code 0 | `succeeded` |
+| `error` | the handler raised, the program had another exit code, or its sandbox could not start | `queued` after the backoff if a start is left, else `failed` |
+| `timeout` | it took longer than `FRONTA_ATTEMPT_TIMEOUT_S`, or `max_seconds` of its sandbox | as `error` |
+| `shutdown` | the worker stopped, and the grace period was too short | `queued` at once if a start is left, else `failed` |
+| `worker_lost` | its lease ended | as `shutdown` |
+| `non_retryable` | the handler raised `fronta.NonRetryableError` | `failed` |
+| `invalid_input` | the stored input does not match the model of this worker | `failed` |
+| `invalid_result` | the result does not match `output`, is too large or cannot be stored | `failed` |
+| `cancelled` | somebody cancelled the task | `cancelled` |
+| `stopped` | [`decide_start`](#decide_start) returned `Stop` | `cancelled` |
 
-Before retry `n`, the task waits `backoff_s * 2**(n-1)` seconds, at most one hour, with jitter (a
-random delay between the half and the whole of it). The worker that ends the attempt applies its
-settings; the retry count is in the row.
+- **`worker_lost` means "perhaps it ran".** The worker was killed, blocked its event loop, or did not reach the
+  database for longer than its lease. The handler may have not begun, stopped in the middle, or finished.
+  Look at its effects outside before you call `requeue`.
+- With retries, two attempts of a task can overlap: a worker that has lost its lease can still run for a
+  moment. So a repetition must do no harm.
+- The backoff before retry `n` is `FRONTA_BACKOFF_S * 2**(n-1)`, at most one hour, and by chance between the half
+  and the whole of it.
+- A program cannot say that a repetition makes no sense: each exit code other than 0 is an `error`.
+- `error` in the row has `type`, `message` and a `traceback` that can be cut. It stays there after a later
+  success.
+- If a worker claims a task but does not start its handler, for example at a shutdown, the task goes back and
+  no attempt is counted.
 
-`worker_lost` means "perhaps it ran". The worker was killed, stalled, blocked its event loop, or could
-not reach the database for longer than its lease. The claim commits before the first line of the
-handler runs, so the handler may have not started, stopped in the middle, or finished and only its
-outcome got lost. With `retries=0`, Fronta promises that such a task is `failed` and does not start
-again by itself; it cannot tell you whether the work is done. Check the external effect before you
-call `requeue`. A claimed task whose worker still lives and knows that the handler did not start goes
-back to the queue without using an attempt.
+#### Cancel and timeout
 
-### Limits and pauses
+`await client.cancel(id)` ends a queued task at once. A running one gets a request. A success or a final error
+that comes first stays; any other end of the attempt becomes `cancelled`.
 
-A task type names a limit with `limit=`. The numbers belong to the database:
+To stop an attempt after a cancel request, a timeout or at a shutdown, the worker cancels the handler
+(`asyncio.CancelledError`) or sends SIGTERM to the program, and waits for `grace_s`. Then it kills the program.
+It cannot kill a handler: if this one still runs after `grace_s + kill_timeout_s`, the worker ends its other
+tasks and [exits](#stop-a-worker) with status 70.
+
+If the worker cannot renew a lease, it stops the attempt `heartbeat_s / 4` before the lease ends, so that it is
+over before another worker starts the task. A program gets SIGKILL at this moment. A handler whose cleanup
+takes longer overlaps with the next attempt.
+
+### Limits
+
+A task type names a limit with `limit=`. The numbers are in the database:
 
 ```python
-await client.set_limit(name, *, rate=None, per=timedelta(seconds=1), burst=None, running=None, running_per_key=None)
+await client.set_limit(
+    "website", rate=50, per=timedelta(seconds=1), burst=5, running=10, running_per_key=3
+)
 ```
 
-| Argument | Meaning |
+| | |
 |---|---|
-| `rate`, `per` | `rate` tasks start in each period. In any time `t`, at most `rate * t / per + burst` tasks start. |
-| `burst` | Tasks that start at the same moment after a quiet time. Default: 100 ms of the rate, at least 1. |
-| `running` | Tasks that run at once. |
-| `running_per_key` | Tasks that run at once for each `limit_key` of the enqueue call. A task without a key is not counted here. |
+| `rate`, `per` | `rate` tasks start in each period. In any time `t`, at most `rate * t / per + burst` tasks start |
+| `burst` | tasks that can start at the same moment after a quiet time; default: 100 ms of the rate, at least 1 |
+| `running` | tasks that run at once |
+| `running_per_key` | tasks that run at once for each `limit_key`; a task without one is not counted here |
 
-- All numbers count over all workers and over all task types that name the limit. The same `limit_key`
-  under two limits is two keys.
-- Each call replaces all values. A limit without numbers does not restrict its tasks.
-- **Until somebody sets the limit, its tasks wait.** The worker warns at its start, `stats()` and
-  `get_task` say `limit_not_set`, and `fronta limit list` shows the name. So a wrong name never starts
-  tasks without their limit.
-- Call `set_limit` from a deployment script, or use `fronta limit set NAME --rate 50 --per 1 --burst 5
-  --running 10 --running-per-key 3`. At each start of the application, it would overwrite what an
-  operator has changed.
-- A change is exact from the return of the call: it waits for the claims that use the old numbers. After
-  a lower `running`, nothing starts until enough tasks have ended; running tasks are not stopped.
-- `await client.limits()` returns all limits, also those that task types name and nobody has set
-  (`is_set` is false, the numbers are null): `name`, `rate`, `per`, `burst`, `running`,
-  `running_per_key`, `updated_at`, `types` that name it, and the use now: `running_now`, `full_keys`
-  (keys with `running_per_key` running tasks) and `next_start_s`: the rate permits the next start after
-  this time, at zero now.
-- A task type has the limit of its last publication, also in workers that know an older definition.
-- `running` and `running_per_key` count valid leases, not live processes: a worker that stalled for
-  longer than its lease can still execute until its next token check. `rate` counts claims, also those
-  of retries. A claimed task whose handler never started gives its start back, without the time since
-  its claim: at 50 per second, after 20 ms there is nothing left to give back. After a `set_limit`
-  it gives nothing back.
-- A handler begins some milliseconds after its claim. So a service can see a few calls more than the
-  rate permits: at 300 per second up to 8, at 50 at most one. If it counts strictly, use a lower rate.
-- A worker sleeps exactly until the rate permits the next task. Measured: of one task per second, one
-  worker uses 98% and four workers use 99%.
+- All numbers count over all workers and all types that name the limit. The same `limit_key` under two limits
+  is two keys.
+- **Until somebody sets the limit, its tasks wait.** So a wrong name cannot start tasks without their limit.
+  The worker warns at its start.
+- **Each call replaces all numbers**, also `fronta limit set`: what you leave out is no limit any more. A limit
+  without numbers holds nothing back.
+- Call it from a deployment script, or use `fronta limit set website --rate 50 --per 1 --burst 5 --running 10
+  --running-per-key 3`. At each start of the application it would overwrite what an operator has changed.
+- A change is exact from the return of the call. It stops no running tasks.
+- **Limits count claims.** `rate` also counts retries, and a handler begins some milliseconds after its claim.
+  So a service can see a few calls more than the rate permits: at 300 per second up to 8, at 50 at most one. If
+  it counts strictly, use a lower rate. `running` counts leases: a worker that stalled for longer than its
+  lease can still run a task that is not counted.
+- One worker at a time claims tasks of a limit, up to 256 in one claim. To start many short tasks under one
+  limit, use few workers with a high `FRONTA_CONCURRENCY`.
+- Many waiting tasks of one busy `limit_key` do not slow down the others. With many types (20) under one
+  `running_per_key`, each task costs clearly more writes.
 
-`await client.pause(task=type)` or `pause(tag=tag)` stops starts: when the call returns, no worker starts
-a task of this type, or of any type with this tag. This includes a type that a worker publishes later.
-Running tasks continue. `resume(task=...)` or `resume(tag=...)` ends one pause; a type runs again when
-neither its name nor one of its tags is paused. A name that no published type has is accepted, with a
-warning in the log. `fronta pause --tag external` and `fronta resume` do the same and print the paused types.
-`stats()` and `fronta stats` show all pauses.
+`await client.limits()` returns all limits, also those that a type names and nobody has set (`is_set` is
+false), with their use: `running_now`, `full_keys` (keys that have reached `running_per_key`) and `next_start_s`
+(seconds until the rate permits a start).
 
-A queued task says why it waits, in `waiting` of `get_task`, and `stats()` says it for each type. Both tell
-what holds at this moment:
+### Pauses
 
-| `waiting` | Meaning |
+`await client.pause(task=name)` or `pause(tag=name)`: after the call, no worker starts a task of this type, or of
+any type with this tag, also of a type that is published later. Running tasks go on. `resume` with the same
+argument ends this pause; a type starts again when neither its name nor one of its tags is paused. A name that
+no type has is accepted, with a warning in the log. `fronta pause` and `fronta resume` do the same.
+
+### Why a task waits
+
+`waiting` in `get_task` says what holds a queued task at this moment, and `stats()` says it for each type:
+
+| `waiting` | |
 |---|---|
-| `not_published` | no worker has ever published its type: none runs yet, or the name is wrong |
+| `not_published` | no worker has ever had this type: none has started yet, or the name is wrong |
 | `scheduled` | `run_at` is in the future (only for a task) |
-| `paused` | its type or one of its tags is paused |
-| `limit_not_set` | nobody has called `set_limit` for its limit |
+| `paused` | the type or one of its tags is paused |
+| `limit_not_set` | nobody has set its limit |
 | `key_limit` | `running_per_key` tasks with its key run. For a type: this holds all its due tasks |
 | `parallel_limit` | `running` tasks of the limit run |
 | `rate_limit` | the rate permits the next start later |
-| `workflow` | its workflow has `decide_start`, and it waits for a worker with this class. For a type: `no_starts` for the tasks of one workflow, which `workflow` of the type names |
-| `no_starts` | only for a type: nothing above holds it, but a task is due for more than a minute, and none has started in the last minute |
-| null | it waits for a free worker that has the type. For a type: one may start now, or none is due |
+| `workflow` | it waits for a worker that has the class of its workflow, because of `decide_start` |
+| `no_starts` | only for a type: nothing above holds it, but a task is due for more than a minute and none has started in the last minute. Nearly always no worker has the type, or all are busy with long tasks |
+| null | it waits for a free place in a worker that has the type. For a type: one may start now, or none is due |
 
-`no_starts` is an observation. Nearly always no worker has the type, or its workers are busy with tasks of
-more than a minute. It is wrong in two cases: under a limit that permits less than one start in a
-minute, for the moment between a free place and the next start; and if other types of a shared limit
-take every place before this one. The opposite also exists: a type that starts some tasks, but too few, has
-null, and `oldest_due_age_s` grows.
-
-How it works:
-
-- A claim first locks the limits that have capacity and a due task, best task first, and not more limits
-  than it wants tasks. Then it counts under these locks, so the numbers are exact. A limit that another
-  claim holds is left out, and the worker looks again after 10 ms. No claim waits for a lock, so claims
-  cannot block each other.
-- One limit therefore has one claim at a time. Claims of other limits, and of types without a limit,
-  run beside it. To start many short tasks under one limit, use workers with a high
-  `FRONTA_CONCURRENCY`: one claim starts up to 256 tasks.
-- When a key has no free slot, a claim takes the waiting tasks of the key out of the queue index (column
-  `parked`), at most 1,000 in one claim; then the claim ends, and the worker looks again. The end of a
-  task returns the next waiting task of the key, one for each type of the limit. So 100,000 waiting
-  tasks of one customer cost the claims nothing. Each such task is written two times more, and with many
-  types on one limit per key, more tasks than one return for each end: 5 types cost 6 kB of WAL for each
-  task, 20 types 19 kB.
-- The reaper repairs what a completion cannot see, for example a limit that was changed with SQL. It logs
-  the number of returned tasks; normally there is nothing to return.
-- A claim reads one index range for each priority that a type uses. Up to 10 cost nothing; 1,000 make a
-  claim 3 to 10 times slower. So do not use a time stamp as the priority.
+Due tasks start by priority, then by `run_at`, then by id. The order is approximate between tasks of different
+limits and between workers. A type that starts some tasks, but too few, has null: look at its
+`oldest_due_age_s`.
 
 ### Operator actions
 
-- `await client.get_task(id)` returns the latest durable row (not an event snapshot), with
-  [`waiting`](#limits-and-pauses) for a queued task, and raises `TaskNotFound` when it is absent or
-  purged. `await client.list_tasks(type=, state=, key=, run_id=,
-  before=, limit=50)` returns summaries, newest first; `before` is the last id of the previous page, and
-  `run_id` the number of a [run](#look-at-a-run).
-- `await client.cancel(id)` cancels a queued task at once or asks a running one to stop, and returns
-  the state; a finished task raises `NotCancellable`.
-- `await client.cancel_run(id)` cancels a [run](#look-at-a-run).
-- `pause`, `resume`, `set_limit` and `limits`: [limits and pauses](#limits-and-pauses).
-- `await client.requeue(id)` starts a failed or cancelled task once more, now. This start has no
-  retries: if it fails, the task is `failed` again. The last error and the attempt count stay; the
-  reason and the cancel request are cleared. Missing rows raise
-  `TaskNotFound`; other states or an active dedupe-key conflict raise `NotRequeueable`.
-- `await client.stats()` returns, all from one moment: `types` (`type`, `tags`, `limit`,
-  [`waiting`](#limits-and-pauses), `workflow`, `queued_due`,
-  `queued_scheduled`, `queued_parked` (a part of `queued_due`: their key has no free slot), `running`,
-  `oldest_due_age_s`, `lease_ended_s`), `pauses` (`task` or `tag`, `created_at`),
-  `subscriptions` (`name`, `backlog`, `oldest_event_age_s`, `backfill_pending`), `workflows`
-  ([runs](#errors-in-workflow-code)), `recent_failures` (the number of the last 15 minutes, at most 1,000)
-  and `last_failures` (five: `id`, `type`, `reason`, `attempt`, `finished_at`). Empty ages are null.
-  `types` also has a type that nobody has published, as long as tasks of it are queued.
-  `lease_ended_s` is the age of the oldest lease that ended while its task was running: every worker
-  looks for such tasks, so if it grows over a minute, no worker runs. These scan active tasks and
-  unacknowledged events; cost grows with both backlogs.
-- The CLI does the same for an operator: `fronta stats`, `fronta task list --state failed`, `fronta task
-  get ID`, `fronta run list`, `fronta run get ID`, `fronta run cancel ID`, `fronta limit list`. It never prints the token of an attempt, and shows control characters in
-  the data of a task as `�`.
+| Client | Terminal | |
+|---|---|---|
+| `get_task(id)` | `fronta task get ID` | the whole row; `TaskNotFound` if it does not exist or was deleted |
+| `list_tasks(type=, state=, key=, run_id=, before=, limit=50)` | `fronta task list` | newest first, without input and result; `before` is the last id of the page before |
+| `cancel(id)` | | [cancels](#cancel-and-timeout) and returns the state; `NotCancellable` if the task has ended |
+| `requeue(id)` | | starts a failed or cancelled task once more, now and without retries; `NotRequeueable` in another state, if another active task has its `key`, or if it belongs to a [run](#workflow-runs) |
+| `set_limit(...)`, `limits()` | `fronta limit set`, `fronta limit list` | [limits](#limits) |
+| `pause(...)`, `resume(...)` | `fronta pause`, `fronta resume` | [pauses](#pauses) |
+| `list_runs(...)`, `cancel_run(id)` | `fronta run list`, `get`, `cancel` | [runs](#look-at-a-run) |
+| `stats()` | `fronta stats` | what runs, what waits and why |
+
+The commands need the address of the database in `FRONTA_DSN` or `--dsn`. `stats()` reads everything at one moment:
+
+- `types`: for each type `tags`, `limit`, `waiting`, `workflow`, `queued_due`, `queued_scheduled`,
+  `queued_parked` (the part of `queued_due` whose key is full), `running`, `oldest_due_age_s`, and
+  `lease_ended_s`, the age of the oldest lease that has ended. Every worker looks for such tasks, so if this grows
+  over a minute, no worker runs.
+- `pauses`, `subscriptions` (`backlog`, `oldest_event_age_s`, `backfill_pending`), and `workflows`
+  ([runs](#errors-in-workflow-code)).
+- `recent_failures` of the last 15 minutes, counted up to 1,000, and the five `last_failures`.
+
+Its cost grows with the number of waiting tasks and events.
+
+## Worker
+
+`await worker.run()` opens the client, works until SIGTERM, SIGINT or `worker.request_shutdown()`, and returns the
+exit status. `fronta worker module:attr` does the same for a `Worker` in your module. It must run in the main
+thread. `FRONTA_CONCURRENCY` tasks run at once; one claim takes at most 256 tasks and 512 KiB of inputs. With
+`until_idle=True` it ends by itself, for [tests](#test-your-application).
+
+Each worker also looks for the tasks of dead workers, about every `FRONTA_REAPER_INTERVAL_S` and up to 100 each
+time, so such a task ends as `worker_lost` up to 50 s after its worker with the default settings. And it deletes [what is too old](#retention-and-transaction-hygiene).
+
+### Stop a worker
+
+1. After the first SIGTERM or SIGINT, the worker claims nothing more and waits for its tasks, for at most
+   `FRONTA_GRACE_S`. A second signal ends this wait.
+2. It stops what still runs (`shutdown`) and stores the outcomes. If the database does not answer, it repeats
+   this until 5 s after the grace period.
+3. It ends at most about 15 s after the grace period, plus the time that the stopped tasks need
+   ([at most](#cancel-and-timeout) `FRONTA_GRACE_S` and 6 times `FRONTA_KILL_TIMEOUT_S`). A name server that does not
+   answer can add its own timeout. Let systemd or your container platform wait longer than this.
+
+Run workers under a supervisor that starts them again:
+
+| Status | |
+|---|---|
+| 0 | a normal stop |
+| 70 | a handler ignored its cancellation, or blocked the event loop for longer than `FRONTA_LEASE_S`. After a blocked loop, all tasks of the worker end as `worker_lost` |
+| 71 | a part of the worker failed unexpectedly; the log has the reason |
+| 72 | the database did not confirm each outcome before the end. The log names the tasks; another worker repeats them or ends them as `worker_lost` |
 
 ## Workflow runs
 
 ```python
 class Report:
-    async def on_events(self, run, events): ...
+    async def on_events(self, run: fronta.Run, events: list[fronta.RunEvent]) -> None:
+        for event in events:
+            run.state["words"] += event.result["words"] if event.state == "succeeded" else 0
 
 
 async with client.run(Report(), "monday") as run:  # opens the run, or creates it
-    if not run.state:
-        run.state["left"] = 1
-        await run.enqueue(page, Page(url=url), retries=2)
+    if not run.state:  # else a second start of this program would add the tasks twice
+        run.state["words"] = 0
+        await run.enqueue(word_count, Text(text="hello world"), retries=2)
 
-Worker(client, [page], workflows=[Report()])
+worker = fronta.Worker(client, [word_count], workflows=[Report()])
 ```
 
-A workflow is an object of your class with `async def on_events(self, run, events)`. Fronta stores the
-name of the class; `name = "report"` in the class replaces it, so that you can rename the class while it
-has open runs. A run is known by the workflow and an id of yours (1 to 1024 bytes). Without
-`if not run.state:`, a program that starts twice, or repeats `client.run` after a lost connection, adds the
-tasks twice.
+A workflow is an object of your class with `async def on_events(self, run, events)`. The database stores the name
+of the class; with `name = "report"` in the class you can rename it while it has open runs. A run is known by
+the workflow and an id of yours (`run.id`, 1 to 1024 bytes). A worker can have tasks, workflows or both. Events wait
+without a time limit for a worker that has the class; after a minute, the workers write a warning.
 
 ### The block and `on_events`
 
-Both work on a locked run in one transaction: `run.state`, new tasks, retries and a cancellation commit
-together when the block or the method ends, or not at all.
+Both have the run for themselves, in one transaction: `run.state`, new tasks, retries and a cancellation commit
+together at the end, or nothing after an error.
 
-- `client.run(workflow, id)` creates the run if there is none. To look at one, use
-  `await client.list_runs(workflow="Report", id="monday")`: a list with its row, or an empty one. That
-  locks nothing and creates nothing.
-- Who opens a run that is in use waits for it; `TimeoutError` comes after `statement_timeout_s`. Keep the
-  block short, and do not open the same run inside it again: the second one waits for the first.
-- `tx.run(workflow, id)` does the same in a `client.transaction()`, or with `client.bind(conn)` in a
-  transaction of yours. An error in the block undoes only the block. The run stays locked until the
-  transaction ends.
-- `run.conn` is the connection of this transaction, for your own SQL. It commits with the run, so each
-  event has one row in this ledger, also after errors and crashes:
-
-  ```python
-  async def on_events(self, run, events):
-      for e in events:
-          await run.conn.execute("INSERT INTO ledger VALUES (%s, %s)", (run.id, e.id))
-  ```
-
-  Do not commit or roll back yourself. An error in your SQL undoes the whole call, also if you catch it,
-  except inside `async with run.conn.transaction():`. `client.bind(run.conn).run(other, id)` opens a
-  second run in the same transaction: always open them in the same order, or two calls can wait for each
-  other until PostgreSQL ends one with an error.
-- `run.state` is a `dict` of JSON values, at most `run_state_cap` bytes (`StateTooLarge`). Keep ids and
-  counters in it, not results: those are in the tasks.
-- `await run.enqueue(task, input, ...)` has the options of `client.enqueue`. If the `key` belongs to an
-  active task of this run, its id comes back. If the task belongs to somebody else, `KeyInUse` is
-  raised: this run would never hear of its end.
-- `await run.enqueue_many(task, inputs, ...)` adds one task for each input, like
-  [`client.enqueue_many`](#enqueue). After a `KeyInUse` nothing of the call is stored. Use it for many
-  tasks: the run is locked until the block ends, and `on_events` has `workflow_timeout_s`.
-- `await run.retry(event or id, delay=0)` starts a failed or cancelled task of this run once more,
-  without further retries. The delay begins with the call. It returns False if the task already runs
-  again, or has ended again since this event; an event of this task that `on_events` has not seen is void. A
-  task that has succeeded raises `NotRequeueable`; one that is not of this run, or was deleted after
-  `retention_s`, raises `TaskNotFound`. If somebody can ask for a retry after weeks, catch that and add a
-  new task with `run.enqueue`; keep what its input needs in `run.state`. Only the workflow can retry:
-  `client.requeue` refuses tasks of a run.
-- `await run.cancel()` cancels all open tasks and closes the run for good: `on_events` is not called
-  any more, and new tasks and retries raise `RunClosed`. Running handlers are asked to stop, like after
-  `client.cancel`. `run.cancelled` says if it was done.
-- In a transaction of yours (`tx.run`), `run.cancel` locks the running tasks of the run until the
-  transaction ends, and a locked task cannot renew its lease: commit soon. After about `lease_s`, the
-  worker stops the handler, and the attempt ends as `worker_lost`, also if you roll back.
-
-### `decide_start`
-
-```python
-async def decide_start(self, run, task):
-    cur = await run.conn.execute("SELECT until FROM maintenance WHERE until > now()")
-    if window := await cur.fetchone():
-        return RunAt(window[0])
-    held, spent = run.state["held"], run.state["spent"]  # held: task id -> its reserved cost
-    if spent + MOST > BUDGET:
-        return Stop("the budget is used up")
-    if str(task.id) not in held and spent + MOST * (len(held) + 1) > BUDGET:
-        return RunAt(datetime.now(UTC) + timedelta(seconds=1))  # wait for the costs of the others
-    held[str(task.id)] = MOST
-
-
-async def on_events(self, run, events):
-    for e in events:
-        run.state["held"].pop(str(e.id), None)
-        if e.state == "succeeded":
-            run.state["spent"] += e.result["cost"]
-```
-
-If the class has this method, a worker calls it before each start of a task of its runs, also before
-each retry. `task` is the row, as from `get_task`; `task.attempt` counts the starts before this one.
-
-- None starts the task. `RunAt(time)` puts it back until then (a `datetime` with a time zone), and then it
-  is asked again. A time that has passed, for the database and for the clock of the worker, starts the
-  task like None. `Stop(reason)` ends it: `cancelled` with the reason `stopped`, and
-  `on_events` gets an event with the text in `error`. Waiting and stopping use no attempt and no start
-  of a rate limit.
-- It can change `run.state`, enqueue and cancel like `on_events`. All answers for the claimed tasks of a
-  run are one transaction, one after the other, so they can count each other. It commits before the
-  first handler starts.
-- **It can be asked more than once for one start**, if the worker dies, shuts down or loses its lease
-  after the answer, and before each retry of the engine. So a counter in `run.state` counts questions.
-  Reserve for each task id, as above: a second question for the same task changes nothing, and the tasks
-  that run at the same time cannot pass the budget together.
-- An error, a wrong return value or more than `workflow_timeout_s` undoes the call. Then the worker asks
-  for each of these tasks alone. The bad one waits 10 s, with the error in its row, and is asked again;
-  it never starts without an answer. A shutdown undoes a call that is not ready after `grace_s`.
-- While it decides, the task is `running` with `started_at` null, it uses a slot of the worker and its
-  limits, and no event is written. Do not call other services in it: all work on this run waits.
-- A worker asks in one transaction for all tasks of a run that it has claimed until then, and for up to
-  `workflow_concurrency` runs at once. So many small runs cost more than a large one: with
-  `FRONTA_CONCURRENCY=50`, a task needed 0.3 statements in one run and 1.2 in 100 runs (0.2 without
-  `decide_start`, 0.1 without a run). For a longer break of many tasks use `pause`: a task with `RunAt` is
-  claimed and asked again each time.
-- `enqueue` writes into the task whether the class has the method. If a deployment adds the method, the
-  tasks from before start without a question; if it removes the method, all tasks do.
-- A worker without the class does not claim tasks that need its answer, and they cost its claims
-  nothing. `get_task` says `workflow` in `waiting`, and workers that have the task type write a warning
-  each minute.
+- `client.run(workflow, id)` opens the run or creates it. If somebody else has it open, it waits;
+  `TimeoutError` comes after `statement_timeout_s`. Keep the block short, and do not open the same run in it
+  again.
+- `tx.run(workflow, id)` does the same in a `client.transaction()`, with `client.bind(conn)` or in a
+  [feed batch](#event-feed). An error in the block undoes only the block, but the run stays locked until the
+  transaction ends. Open several runs always in the same order: else two transactions can wait for each other
+  until PostgreSQL ends one with an error.
+- `run.state` is a `dict` of JSON values with at most 64 KiB (`FRONTA_RUN_STATE_CAP`, else `StateTooLarge`). Keep
+  ids and counters in it; the results are in the tasks.
+- `run.enqueue(...)` and `run.enqueue_many(...)` have the options of [`client.enqueue`](#enqueue). If the `key`
+  belongs to an active task outside of this run, they raise `KeyInUse`, because the run would never hear of
+  its end.
+- `await run.retry(event or id, delay=0)` starts a failed or cancelled task of this run once more, without
+  further retries. Use it if the class must decide; `retries=` in `run.enqueue` repeats without asking it. It
+  returns False if the task already runs again or has ended again since this event.
+  `NotRequeueable`: the task has succeeded. `TaskNotFound`: it is not of this run, or it was deleted after
+  `retention_s`; then add a new task.
+- `await run.cancel()` cancels all open tasks and closes the run for good: `on_events` is not called any more,
+  and new tasks and retries raise `RunClosed`. `run.cancelled` says if this was done. In a `tx.run`, commit
+  soon: until then the running tasks of the run cannot renew their leases, and could end as `worker_lost`.
+- `run.conn` is the connection of the transaction for your own SQL. Do not commit or roll back. On PostgreSQL, an
+  error in your SQL undoes the whole call, also if you catch it, except inside
+  `async with run.conn.transaction():`.
 
 ### Delivery
 
-A task that has `succeeded`, or is `failed` or `cancelled` for good, is one `RunEvent`: `id`, `type`,
-`state`, `reason`, `attempt`, `finished_at`, `input`, `result`, `error`. Attempts that the engine repeats
-(`retries=`) are no events. `error` depends on the `reason`:
+Each task of the run that ends for good is one `RunEvent`: `id`, `type`, `state`, `reason`, `attempt`,
+`finished_at`, `input`, `result`, `error`. Attempts that `retries=` repeats are no events.
 
-| `reason` | `error` |
-|---|---|
-| `error`, `non_retryable`, `invalid_input`, `invalid_result` | `type`, `message` and, from a handler, `traceback`. `type` is the name of the exception class, without its module and base classes; for a program it is `ProcessFailed` or `SandboxError` |
-| `timeout`, `worker_lost`, `shutdown`, `stopped` | only `message` |
-| `cancelled` | None, or the error of an attempt before |
-
-So a rule for each kind of failure starts with
-`kind = e.error["type"] if e.reason == "error" else e.reason`.
-
-- One delivery brings up to 256 events or 1 MiB of one run, in the order in which they came up. A run
-  has one delivery at a time; a worker works on up to `workflow_concurrency` runs at once and takes
-  them in turns, so a large run does not hold up the others.
-- The events are deleted in the transaction of the delivery. So the changes of `on_events` in the
-  database happen once for each event. After an error or a crash the same events come again, and
-  everything else that the method did happens again: do not call other services in it, enqueue a task.
-- The completion of a task does not wait for a run that is in use.
-- The worker stops the method after `workflow_timeout_s`. If it ignores that for `kill_timeout_s` and
-  10 s more, the worker exits with status 70.
-- A worker without the class leaves the events where they are. If some wait for more than a minute, it
-  writes a warning each minute.
+- **`on_events` can be called again for the same events, for example after an error or a crash. Only its changes
+  in the database count once.** So do not call other services in it; enqueue a task that does.
+- One call gets up to 256 events or 1 MiB of one run. A run has one call at a time. A worker works on up to
+  `FRONTA_WORKFLOW_CONCURRENCY` runs at once and takes them in turns. The end of a task does not wait for them.
+- A call can take `FRONTA_WORKFLOW_TIMEOUT_S`. If the method ignores its cancellation, the worker exits with
+  [status 70](#stop-a-worker).
+- `error` has `type` (the name of the exception class; `ProcessFailed` or `SandboxError` for a program), `message`
+  and, from a handler, `traceback`, if the `reason` is `error`, `non_retryable`, `invalid_input` or
+  `invalid_result`. After `timeout`, `worker_lost`, `shutdown` and `stopped` it has only `message`. After
+  `cancelled` it is None or the error of an attempt before.
 
 ### Errors in workflow code
 
-An error in `on_events`, or a state that cannot be stored, undoes the delivery. The same events come
-again after 0.5 s, 1 s, 2 s and so on, at most 60 s. Other runs go on. The log has the error, and
-`await client.list_runs(workflow=, id=, before=, limit=50)` returns it with the `key`, `state`,
-`cancelled_at`, `failures`, `not_before` and the times of each run, newest first. `workflows` of `stats()`
-has one entry for each workflow with undelivered events, errors, or due tasks that wait for `decide_start`:
-`workflow`, `events`, `oldest_event_age_s`, `failing_runs`, `last_error` (with the `run` and its number
-`run_id`), `queued_due` and `oldest_due_age_s`. After you have deployed the repaired class, the
-runs go on by themselves.
+After an error in `on_events`, or a state that cannot be stored, the same events come again after 0.5 s, 1 s, 2 s
+and so on, at most 60 s. Other runs go on. The log has the error, and so have `list_runs` and the `workflows` of
+`stats()`: `workflow`, `events`, `oldest_event_age_s`, `failing_runs`, `last_error`, `queued_due`,
+`oldest_due_age_s`. After you have started workers with the repaired class, the runs go on by themselves.
+
+### `decide_start`
+
+If the class has this method, a worker calls it before each start of a task of its runs, also before a retry:
+
+```python
+from fronta import Run, RunAt, RunEvent, Stop, TaskRow
+
+
+class Budget:
+    async def decide_start(self, run: Run, task: TaskRow) -> RunAt | Stop | None:
+        held, spent = run.state["held"], run.state["spent"]  # held: task id -> its reserved cost
+        if spent + MOST > BUDGET:
+            return Stop("the budget is used up")
+        if str(task.id) not in held and spent + MOST * (len(held) + 1) > BUDGET:
+            return RunAt(datetime.now(UTC) + timedelta(seconds=1))  # wait for the others
+        held[str(task.id)] = MOST
+        return None
+
+    async def on_events(self, run: Run, events: list[RunEvent]) -> None:
+        for event in events:
+            run.state["held"].pop(str(event.id), None)
+            if event.state == "succeeded":
+                run.state["spent"] += event.result["cost"]
+```
+
+- None starts the task. `RunAt(time)` puts it back until this time (a `datetime` with a time zone), and then the
+  question comes again. `Stop(text)` ends it as `cancelled` with the reason `stopped`, and `on_events` gets an event
+  with the text in `error`. Waiting and stopping use no attempt and nothing of a `rate`.
+- `task` is the row, as from `get_task`. The method can change `run.state`, enqueue and cancel, with the rules of
+  `on_events`.
+- **It can be asked more than once for one start**, for example if the worker dies after the answer. So do not
+  count calls in `run.state`; reserve for each task id, as above.
+- After an error, a wrong answer or `FRONTA_WORKFLOW_TIMEOUT_S`, the task waits 10 s with the error in its row,
+  and the question comes again. It never starts without an answer.
+- While the method decides, the task is `running` with `started_at` null, and uses a place of the worker and its
+  limits.
+- A worker asks in one transaction for all tasks of a run that it has claimed. So many small runs cost more
+  than a large one. To hold many tasks for a long time, use [`pause`](#pauses).
+- If a new release of your class gets the method, the tasks from before start without a question. If it loses
+  the method, all tasks do.
 
 ### Look at a run
 
-The dashboard, REST, MCP and the CLI show the runs. A run has two names there: `key` is the id that your
-code gave (`"monday"`), and `id` is the number of its row. Only the number finds one run, because two
-workflows can use the same `key`. The list has no `state` and no traceback. The view of one run has both,
-and also `events` (not delivered yet) and `tasks` (how many in each state). Nothing here locks a run or
-creates one, so you see the last commit, also while `on_events` works.
+`await client.list_runs(workflow=, id=, before=, limit=50)` returns the runs, newest first, with `id`, `key`, `state`,
+`cancelled_at`, `failures`, `error`, `not_before` and times. It locks and creates nothing. Here `key` is the id that
+your code gave (`"monday"`), and `id` is the number of the row, as in the dashboard, REST, MCP and the terminal:
+two workflows can use the same `key`. A run whose tasks have all ended stays `open`; nothing must close it.
 
-`await client.cancel_run(id)` takes the number and does the same as `run.cancel` in a transaction of its own,
-so it also stops a run whose class is gone or fails. It first waits for `on_events` and for others who have
-opened the run; after `statement_timeout_s` it raises `TimeoutError` (REST: 503) and has changed nothing. A
-run that is cancelled already is no error; an unknown number raises `RunNotFound`. A cancelled run takes no
-new tasks, so the dashboard asks first.
-
-This is the only change that an operator can make to a run. Only the code of the workflow starts a task of it
-again, with `run.retry`: `requeue` refuses such a task.
-
-### Retention of runs
-
-A cancelled run is deleted after `retention_s`. Any other run is deleted when nobody has opened it and no
-event has come for `run_retention_s`, and it has no open task. Finished tasks of a run are deleted after
-`retention_s` like others, but never before their event was delivered.
+`await client.cancel_run(id)` takes the number and does the same as `run.cancel()`, so it also ends a run whose
+class is gone or fails. It waits for others who have the run open; after `statement_timeout_s` it raises
+`TimeoutError` (REST: 503) and has changed nothing. An unknown number raises `RunNotFound`. Nothing else can change
+a run from outside: only its own code starts a task again.
 
 ## Event feed
 
-`client.subscribe(name, *, states=("succeeded", "failed", "cancelled"), types=None, backfill=None,
-batch_size=256)` registers or updates a named subscription, completes any pending
-backfill, and yields batches from one dedicated connection. `types=None` matches every type; an
-empty filter matches none. Batch size is 1–1,000. Filters apply to subsequent transition
-statements; existing backlog keeps its original filters. Reusing a name updates filters, so
-competing consumers should specify the same filters. Connection failures surface to the caller;
-re-enter `subscribe` with the same name to resume.
-
-Each batch exposes `events` (`TaskEvent(seq, id, type, state, attempt, reason)`), `enqueue()`,
-`enqueue_many()`, `run()` and `conn`, and holds row locks. `reason` says why the last attempt ended; events of a start and of a
-success have none. `await batch.ack()` deletes its rows and commits, together with the tasks of
-`batch.enqueue()` and any reaction written on `batch.conn`. Advancing the iterator or leaving the context without ack rolls back for
-redelivery; a stale batch cannot be acknowledged. In a batch, first read and do the slow work, then write,
-then call `ack()`: what you write holds locks until the batch ends. Never commit or
-roll back `batch.conn` yourself. Consumer crashes or ambiguous commit responses may cause
-redelivery, while database reactions sharing the acknowledgement transaction stay atomic.
-
-A workflow gets only the events of its own tasks. For tasks that others started, open its
-[run](#workflow-runs) in a batch:
+A feed tells one consumer, or several that share its name, what happens to tasks. It needs **two lines**: `async
+with` opens the subscription, and `async for` reads it. With `async for` alone, Python raises `TypeError: 'async for'
+requires an object with __aiter__`.
 
 ```python
-async with client.subscribe("count-uppercase", types=["uppercase"], states=["succeeded"]) as feed:
+async with client.subscribe("texts", types=["uppercase"], states=["succeeded"]) as feed:
     async for batch in feed:
-        # First read and do slow work. From the first write to ack(), others can wait for you.
+        for event in batch.events:
+            task = await client.get_task(event.id)
+            await batch.enqueue(word_count, Text(text=task.result["stdout"]))
+        await batch.ack()
+```
+
+- `subscribe(name, *, states=("succeeded", "failed", "cancelled"), types=None, backfill=None, batch_size=256)`
+  stores the subscription under its name, so the events also collect while no consumer runs. `types=None` is
+  every type. `batch_size` is 1 to 1,000. A call with the same name continues, and its filters replace the old
+  ones for new events: consumers that share a name need the same filters.
+- An event is a `TaskEvent(seq, id, type, state, attempt, reason)`. There is one for each new state: queued (also a
+  retry and a `requeue`), running, and each end. There is none for progress, a cancel request to a running task,
+  or an `enqueue` that found its `key` taken.
+- **`await batch.ack()` deletes the events and commits** together with `batch.enqueue()`, `batch.enqueue_many()`,
+  `batch.run()` and your SQL on `batch.conn`. Without it, and after an error or a crash, the same events come
+  again. So your changes in the database happen once, and everything else can happen again.
+- A batch holds locks until it ends: first read and do the slow work, then write, then call `ack()`. An event for
+  which your code always raises comes again and again: catch the error, store it and go on.
+- Several consumers with one name share the events. The order is not exact, also with one consumer.
+- Events wait for at most `FRONTA_RETENTION_S`; then workers delete them, with a warning. Watch `backlog` and
+  `oldest_event_age_s` in [`stats()`](#operator-actions).
+- If the connection is lost, the loop raises. Call `subscribe` again with the same name.
+- `await client.unsubscribe(name)` deletes the subscription and its events, and ends the loops of its consumers. It
+  waits for open batches; after `statement_timeout_s` it raises, and you can repeat it. Do not call it at a
+  normal restart.
+- If you enqueue with `bind` in a transaction with `REPEATABLE READ`, the events follow the filters from the begin of
+  this transaction.
+
+A [workflow](#workflow-runs) gets only events of its own tasks. To give it the tasks of others, open its run in a
+batch:
+
+```python
+async with client.subscribe("reports", types=["uppercase"], states=["succeeded"]) as feed:
+    async for batch in feed:
         tasks = [await client.get_task(event.id) for event in batch.events]
-        for task in sorted(tasks, key=lambda task: task.metadata["document"]):
-            async with batch.run(Document(), task.metadata["document"]) as run:
-                run.state["texts"] = run.state.get("texts", 0) + 1
+        for task in sorted(tasks, key=lambda task: task.metadata["report"]):
+            async with batch.run(Report(), task.metadata["report"]) as run:
+                run.state.setdefault("words", 0)
                 await run.enqueue(word_count, Text(text=task.result["stdout"]))
         await batch.ack()
 ```
 
-The state and the tasks of the runs commit with `ack()`, so each delivered event counts once. An error in the
-block undoes only this block: let it leave the loop, or the `ack()` deletes the event. A run stays locked
-until the batch ends, and its `on_events` waits. If several consumers share a name, open the runs in one
-order, as `sorted` does here: else two batches can wait for each other, and PostgreSQL ends one with an error.
-
-Events cover enqueue, claim, every end of an attempt, release, queued cancel and manual requeue. Heartbeats, progress, dedupe hits, rejected writes,
-running cancellation requests and rolled-back transitions produce none. A transition inserts one
-row per matching subscription in the same statement; with no subscriptions there are no inserts.
-
-Pulls use `ORDER BY seq FOR UPDATE SKIP LOCKED`; empty pulls roll back before waiting on
-`LISTEN fronta_feed` for at most one second. Sequence numbers are allocated before
-commit, so a lower sequence can arrive later even with one consumer, and delete-on-ack has no
-cursor that could skip it. Several consumers may share a subscription; each gets available
-unlocked rows. Delivery is at least once until acknowledgement or retention expiry. For
-live-only subscriptions, `(subscription, seq)` identifies a delivery; manual requeue means
-`(id, attempt, state)` is not always unique.
-
-Closing a consumer preserves its registration and backlog. `client.unsubscribe(name)` deletes both
-transactionally after waiting for matching publishers, deliveries and backfill chunks (they
-share-lock the registration row); unrelated subscriptions are not blocked. A busy subscription
-or large backlog may exceed `statement_timeout_s`; retry after its consumers finish their
-batches. Every consumer retains its registration's permanent generation UUID. Each pull checks it
-under the existing registration row lock, held until acknowledgement or rollback. Removal or
-replacement ends that iterator permanently, even if the name is reused before its next pull.
-Workers purge expired unacknowledged events in bounded batches and log counts per subscription;
-monitor backlog, oldest age and `backfill_pending` through `stats()` to stay inside `retention_s`.
+Call `ack()` after the block of `batch.run`. `sorted` gives all consumers one [order of the
+runs](#the-block-and-on_events).
 
 ### Backfill at registration
 
-Ordinary registration does not replay transitions that happened before it. `backfill` is
-opt-in and accepts these values:
+A new subscription gets only what happens from now on. `backfill` adds the tasks that are in the database, once,
+when the call creates the subscription:
 
-| Value | Matching rows projected into the new subscription |
+| `backfill` | |
 |---|---|
-| `None` or `False` (default) | None; ordinary registration does not wait for earlier transactions |
-| `True` | Every retained matching task |
-| Nonnegative finite seconds or `timedelta` | Terminal rows with `finished_at >= database time - window`, plus every requested queued/running row |
+| None or False | nothing |
+| True | each task that matches `states` and `types` |
+| seconds or a `timedelta`, also 0 | tasks that have ended since then, and all matching queued and running ones |
 
-Zero seconds enables a zero-length window; it does not disable backfill. Negative durations,
-NaN, infinity and unsupported types raise `ValueError` before connecting. `states` and `types`
-apply as usual.
+- It is the state of now, one event for each task, not the history. A live event and a backfill event can tell the
+  same: look at `(id, attempt, state)`.
+- On PostgreSQL, the first batch waits until all older transactions of this database have ended, also open ones
+  of your own process. The log names them every five seconds. Other consumers and workers do not wait. Prepared
+  transactions (two-phase commit) are not seen.
+- If the consumer stops during a backfill, the next call with this name continues it, also without the argument.
+- For another filter with a backfill, call `unsubscribe` first. Tasks that are deleted before the backfill reads
+  them are missing.
 
-Only a creating call starts a backfill. Reusing a name preserves its backlog and updates its
-filters without replaying history, even with `backfill=True`; to backfill a different filter,
-unsubscribe and create again. A persisted pending backfill is always resumed, including by calls
-that omit `backfill`, with its original absolute time boundary and remaining states; type-filter
-updates apply to the remaining chunks. Register consumers at deploy time and never unsubscribe
-as part of a restart.
+## Test your application
 
-Registration is one upsert that installs a permanent generation UUID for every new name and a
-backfill marker (the absolute `since` boundary and per-state cursors) only when requested. Filter
-updates and backfill completion preserve the generation. After registration commits, the consumer
-captures the virtual transaction IDs currently owned by other connections to this database and
-polls that fixed set in `pg_locks` every 250 ms, in autocommit, until all of them end; later
-transactions do not extend the wait. Any transition that read the old subscription list has
-therefore finished before the scan, and later transactions see the new registration. Virtual
-locks exist before snapshots and real XIDs and persist through idle transactions, so ordinary
-repeatable-read callers are covered. `pg_stat_activity` supplies only public PID/database
-scoping and optional diagnostics; correctness needs no monitoring grants or activity tracking.
-Prepared transactions (two-phase commit) and imported snapshots are outside the guarantee.
+`sqlite://` is a temporary database of one client, on which everything works as in production:
 
-The wait has no overall timeout: any older transaction in this database delays the consumer's
-startup, including this process's own transactions and open batches. Finish them before
-awaiting a backfilling subscription. Every five seconds, warnings name the remaining virtual
-IDs, PIDs, users, application names and transaction ages where visible. The barrier holds no
-registration locks between polls, so unrelated transitions, reactions and feed pulls continue.
-Cancellation or connection loss leaves the marker for a later consumer, which captures a fresh
-set before resuming. Each wait poll also checks the registration generation without holding a
-row lock; deletion or replacement ends the obsolete consumer's wait and yields a closed iterator.
+```python
+async def test_page_is_fetched_again() -> None:
+    settings = fronta.Settings(dsn="sqlite://", backoff_s=0)
+    async with fronta.Client(settings=settings) as client:
+        await client.init()
+        await client.set_limit("website")  # no numbers: nothing waits
+        task_id = await client.enqueue(fetch, Page(url="https://example.com"), retries=1)
+        async with asyncio.timeout(10):
+            await fronta.Worker(client, [fetch]).run(until_idle=True)
+        task = await client.get_task(task_id)
+        assert (task.state, task.attempt) == ("succeeded", 2)
+```
 
-Backfill runs in transactions of at most 5,000 rows, one state at a time in alphabetical order
-and ascending task-id order, with `FOR NO KEY UPDATE` on the registration so publishers and
-pulls continue. Each chunk checks the permanent generation under that lock before reading the
-marker, including when the replacement has no pending backfill. An old consumer therefore cannot
-act on a deleted and recreated name. INFO logs report start/resume, states, boundary,
-inserted rows, chunks and elapsed time; DEBUG logs report each chunk. `stats()` reports
-`backfill_pending` while the marker exists, including during the initial wait.
-
-For stable filters, matching task states present after the registration commit are covered by
-backfill or live events, except rows purged before backfill reaches them; use a window
-comfortably shorter than `retention_s` minus consumer lag. Backfill projects each retained
-task's current state, not its full history: terminal snapshots carry the transition's state and
-attempt; queued/running snapshots describe the row when scanned. Backfilled events have a fresh
-`created_at`, so their retention starts at backfill time, and there is no ordering guarantee
-between live and backfilled events. A transition during registration or backfill may produce
-both a live event and a snapshot with identical `(id, attempt, state)` and distinct sequence
-numbers: during this window dedupe by that tuple or make reactions idempotent per task.
-
-| Failure | Result |
-|---|---|
-| Any subscription on a schema of another release | `ConfigurationError` naming the remedy; nothing registered |
-| Older transaction stays open | Registration remains pending; only the starting consumer waits, with periodic blocker warnings |
-| Connection lost or consumer cancelled | Committed chunks and progress remain; subscribe with the same name to resume |
-| Chunk exceeds `statement_timeout_s` | The whole chunk, including its marker update, rolls back; the error surfaces; a later call resumes |
-| Concurrent creators or resumers | One marker; chunks serialize and re-read progress, without duplicate inserts |
-| Unsubscribe during backfill | Waits for the current chunk, deletes registration and events; the loop stops at its next chunk and the first pull ends |
-| Name deleted and recreated while an old consumer is paused | Its next barrier poll, chunk or pull ends the old consumer without touching the replacement marker or events |
-| Source task purged between chunks | Its snapshot is no longer available |
-
-Backfill adds one event insert per retained match, once per registration: roughly completion
-rate × retention for `True`, or completion rate × window for a duration, plus matching active
-tasks. Each barrier poll scans PostgreSQL's lock table; cost depends on the cluster's lock count
-and the number of starting consumers. Backfill does not replace application reconciliation for
-retention expiry, poison batches or bugs.
+- `run(until_idle=True)` returns when no task of its types is open and its workflows have all their events. It also
+  waits for retries and for tasks with a `run_at`, so set `backoff_s=0`, and do not enqueue for tomorrow. It
+  raises `ConfigurationError` if only work remains that cannot go on: a paused type, a limit that nobody has set, or an
+  `on_events` that raises. Tasks of types that this worker does not have stay `queued`.
+- A task that fails does not raise in the test: look at `state`, `reason` and `error`.
+- Workflows: `Worker(client, [fetch], workflows=[Report()])`, then look at `(await client.list_runs())[0].state`.
+- The database belongs to the `Client` object, so make a new one for each test. If your code uses the client of its
+  module, set `FRONTA_DSN=sqlite://` before its first use; then all tests of the process share one database.
+- `run()` needs the main thread, because it handles signals. `asyncio.run`, pytest-asyncio and anyio are fine.
+- Your own SQL in `tx.conn` is not the same on both databases. Run the tests that have some on PostgreSQL too:
+  create an empty database for them, give its address, and call `client.init()`.
+- Process tasks need Linux with `bwrap`, also in tests.
 
 ## Sandboxed processes
 
 ```python
-fronta.Sandbox(
-    network=None,  # or ["api.example.com:443", "*.example.org:443"], or "full"
-    max_seconds=None,  # replaces FRONTA_ATTEMPT_TIMEOUT_S for this process; shorter or longer
-    cpu_seconds=3600,  # None: no limit; the same for memory and max_pids
-    memory=2 << 30,  # bytes
-    max_pids=256,  # processes and threads
-    files=(...),  # host paths that the program can read; default: the system paths
-    env={},  # more environment variables
-    disk=256 << 20,  # bytes, for each of /work, /tmp and /dev/shm
-    max_output=256 << 10,  # bytes kept, for each of stdout and stderr
+review = fronta.process_task(
+    "review",
+    ["/usr/bin/python3", "/opt/tools/review.py"],
+    input=Text,
+    sandbox=fronta.Sandbox(
+        network=["api.example.com:443", "*.example.org:443"],  # default None: no network; or "full"
+        max_seconds=600,  # replaces FRONTA_ATTEMPT_TIMEOUT_S; default None
+        cpu_seconds=3600,  # this and the next four are the defaults
+        memory=2 << 30,  # bytes; None: no limit, also for cpu_seconds and max_pids
+        max_pids=256,  # processes and threads
+        disk=256 << 20,  # bytes, for each of /work, /tmp and /dev/shm
+        max_output=256 << 10,  # bytes that are kept, for each of stdout and stderr
+        files=[*fronta.Sandbox().files, "/opt/tools"],  # it can read them; default: the system
+        env={"MODE": "strict"},  # more environment variables; default: none
+    ),
 )
 ```
 
-- **Contract:** the input model as JSON on stdin; cwd `/work`, private and writable;
-  `FRONTA_TASK_ID`, `FRONTA_ATTEMPT`, `FRONTA_WORKER_ID` and `FRONTA_SANDBOX_ID` in the
-  environment. The result is `{"exit_code", "stdout", "stderr", "truncated"}`; streams are
-  drained up to the cap and the rest discarded (`truncated` set); invalid UTF-8 and NUL become
-  U+FFFD. Exit code 0 succeeds; anything else is a failed attempt with the same object as error
-  metadata. Its `message` also says what the sandbox refused or stopped:
-  `exit code 137; it needed more memory than memory=134217728 bytes`. If the program succeeds in
-  spite of a refusal, the worker logs it. Process tasks cannot signal a non-retryable failure.
-- **Stopping:** SIGTERM to every process of the sandbox, found by its `FRONTA_SANDBOX_ID`
-  marker (so `setsid` descendants are reached too) from a thread bounded by the kill timeout,
-  then SIGKILL to the sandbox after the grace period, or at once when the lease is lost. So a program
-  that ignores SIGTERM runs for at most `max_seconds` plus `FRONTA_GRACE_S`. Every signal goes
-  through a pidfd opened before the marker is re-verified, so a recycled pid never receives a Fronta
-  signal. Sandboxes die with the worker (`--die-with-parent`); one orphaned in bubblewrap's
-  few-millisecond arming window is killed by the next worker with process tasks that starts on the
-  host (at start and on the reaper interval).
-- **Backend:** bubblewrap (`bwrap` from the Linux distribution). Hosts need unprivileged user
-  namespaces; containers need explicit seccomp/AppArmor allowances. A worker with process tasks tries
-  each distinct sandbox at its start and refuses to run if one does not work. The program starts
-  only when all limits and the proxy are in place.
+- **The host** needs `bwrap` (package `bubblewrap`) and unprivileged user namespaces; a container needs seccomp and
+  AppArmor rules that permit them. A worker tries each sandbox at its start and refuses to run if one does not work.
+- **The program** gets the JSON of the input on stdin, the private directory `/work`, and `FRONTA_TASK_ID`,
+  `FRONTA_ATTEMPT`, `FRONTA_WORKER_ID` and `FRONTA_SANDBOX_ID` in its environment.
+- **The result** is `{"exit_code", "stdout", "stderr", "truncated"}`. More output than `max_output` is thrown away and
+  `truncated` is true. With another exit code than 0, the same values are in `error`, and `message` says what the
+  sandbox has refused or stopped: `exit code 1; example.net:443 is not on the network list`. After a success, the
+  log of the worker says it.
+- **Its end:** after `max_seconds` or a cancel request, all its processes get SIGTERM, and SIGKILL after
+  `FRONTA_GRACE_S`. They also end with the worker. The place of the task is free only when all are gone.
 
 ### Threat model
 
-The program may be hostile: its input can have taken it over, or it runs code that a model wrote. It
-must not reach a host that is not on the list, a private or local address, the database, or the
-files, environment and secrets of the worker, and it must not use more than its limits. The
-application that defines the task is trusted, and so is the kernel.
+The program may be hostile: its input can have taken it over, or a model wrote it. It must not reach a host
+that is not on the list, a private address, the database, or the files, environment and secrets of the worker, and it
+must not use more than its limits. The application that defines the task and the kernel are trusted.
 
-- **Namespaces:** user, PID, mount, network, IPC and UTS; no nested user namespaces, no capabilities.
-- **Files:** only `files`, read-only. A default path that the host does not have is left out; a
-  path of yours must exist, and cannot be below `/work`, `/tmp`, `/dev` or `/proc`. `/work`, `/tmp`
-  and `/dev/shm` are in memory and limited; the rest is read-only. Nothing is written to the host.
-- **Environment:** PATH, HOME, LANG, `FRONTA_*`, the proxy variables and `env` (which may not set
-  `FRONTA_*`). The values of `env` do not show in the process list of the host. The only open
-  descriptors are stdin, stdout and stderr.
-- **System calls (x86-64 and ARM64):** sockets only of the families UNIX, INET, INET6 and NETLINK,
-  which a network namespace isolates; no `io_uring`, no kernel keyring, no 32-bit programs. Without
-  this filter a program could reach the hypervisor or services of the host through `AF_VSOCK` and
-  read keys from the session keyring of the worker.
+- **Namespaces** for users, processes, files, network, IPC and host name. No nested ones, no capabilities.
+- **Files:** only `files`, read-only. A path of yours must exist and cannot be below `/work`, `/tmp`, `/dev` or
+  `/proc`. The program writes only to memory, never to the host.
+- **Environment:** PATH, HOME, LANG, `FRONTA_*`, the proxy and `env`, which cannot set `FRONTA_*`. The process list of
+  the host does not show the values.
+- **System calls** (x86-64 and ARM64): sockets only of the families UNIX, INET, INET6 and NETLINK; no `io_uring`, no
+  kernel keyring, no 32-bit programs.
 
 ### Network list
 
-With a list, the sandbox keeps its own empty network. The worker serves an HTTP proxy (`CONNECT` and
-plain HTTP) on `127.0.0.1:3128` inside it and sets `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, in
-upper and lower case. A program that ignores these variables has no network; Node.js needs
-`env={"NODE_USE_ENV_PROXY": "1"}`. The public CA certificates of the host are readable.
+The worker runs an HTTP proxy for the sandbox and sets `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, also in lower
+case. A program that ignores them has no network. Node.js needs `env={"NODE_USE_ENV_PROXY": "1"}`. The public CA
+certificates of the host are readable.
 
-- Plain HTTP ends the connection after each answer. `ws://` works only in clients that open a tunnel
-  with `CONNECT` for it, as all do for `wss://`.
-- An entry is a host and a port. `*.example.org:443` opens all names below `example.org`, not
-  `example.org` itself. Write names that are not ASCII in their `xn--` form.
-- The worker resolves the name, once for each connection, and connects to the address that it has
-  checked. Private, local, link-local, shared and multicast addresses and the addresses of the host
-  itself are refused.
-- To open a private address, list it literally: `10.0.0.5:8080`, `[fd00::5]:8080`. If the program
-  needs a name for it (HTTPS inside a company), list both the name and the address.
-- At most 64 name lookups run at once in a worker, at most 8 of them for one sandbox; the others wait.
-  After 30 s without an address the request is refused, and the error of the task says whether the
-  name server gave no answer or too many lookups wait for one. A lookup counts until the resolver of
-  the host gives up, also after the end of its sandbox.
-- The proxy takes at most 32 connections at once (more wait) and reads at most 2000 blocks of 64 KiB
-  in a second for each sandbox, so that a flood does not keep the worker busy.
-- `"full"` gives the network of the host without any filter: also its local services, its private
-  networks and its abstract UNIX sockets.
+- An entry is a host and a port. `*.example.org:443` opens all names below `example.org`, not `example.org` itself.
+  Write other names than ASCII in their `xn--` form.
+- A name opens only public addresses, and none of the host itself. To open a private one, list the address
+  (`10.0.0.5:8080`, `[fd00::5]:8080`); if the program uses a name for it, list both.
+- Plain HTTP ends the connection after each answer, and `ws://` needs a client that uses `CONNECT`.
+- For each sandbox: 32 connections at once, 2,000 reads of up to 64 KiB in a second, 8 name lookups at once (64
+  in the worker). What is over this waits. A lookup without an answer ends after 30 s.
+- `"full"` is the network of the host without any filter, with its local services and private networks.
 
 ### Limits of a sandbox
 
-| Limit | Worker with its own cgroup | Otherwise |
+| | Worker with its own cgroup | Otherwise |
 |---|---|---|
-| `memory` | the whole sandbox, with its files in memory; no swap | the private memory of each process |
-| `cpu_seconds` | the whole sandbox | each process, rounded up to whole seconds |
+| `memory` | the whole sandbox, with its files; no swap | the private memory of each process |
+| `cpu_seconds` | the whole sandbox | each process, rounded up to seconds |
 | `max_pids` | the whole sandbox | the whole sandbox, but no limit if the worker runs as root |
 | `disk` | the content of files; `memory` counts all of a file | only the content of files |
-| `max_output`, `max_seconds` | the whole sandbox | the whole sandbox |
+| `max_seconds`, `max_output` | the whole sandbox | the whole sandbox |
 
-The worker says at its start which column applies. It needs a cgroup v2 with the controllers
-`memory` and `pids` that is delegated to it alone:
+The worker says at its start which column is true. It needs a cgroup v2 with the controllers `memory` and `pids`
+that belongs to it alone. With systemd:
 
 ```ini
 [Service]
@@ -940,201 +694,145 @@ ExecStart=/opt/app/.venv/bin/fronta worker tasks:worker
 Delegate=yes
 ```
 
-The worker moves itself into the child `fronta-worker` of this cgroup and makes one more child for
-each sandbox. To try it in a terminal: `systemd-run --user --scope -p Delegate=yes fronta worker ...`.
+In a terminal: `systemd-run --user --scope -p Delegate=yes fronta worker tasks:worker`.
 
-Without a cgroup, a process that reaches `cpu_seconds` gets SIGXCPU (exit code 152); if it handles the
-signal, it gets SIGKILL one second later. A program can also end with the exit code 152 itself, so
-the error says only that it probably used too much CPU time.
-
-Without a cgroup, `memory` also counts memory that the program reserves as writable and does not
-use. Node.js with four or more worker threads needs a higher `memory`, or None, or a worker with its
-own cgroup; with the default it ends with `Failed to reserve virtual memory for CodeRange`. The error
-of the task cannot name this limit: the program itself reports that it gets no more memory.
+Without a cgroup, a process over `cpu_seconds` ends with the exit code 152. And `memory` then also counts memory
+that a program only reserves: Node.js with four or more worker threads ends with `Failed to reserve virtual memory
+for CodeRange` and needs a higher `memory` or None.
 
 ### What the sandbox does not do
 
-- **The kernel is shared.** A hole in the kernel opens the sandbox. For code of unknown strangers use
-  a virtual machine around the worker.
-- **A listed host gets what the program knows.** The proxy does not look into TLS. A host behind a
-  shared front (a CDN) can pass requests on to others, and a listed service that accepts uploads
-  accepts them from the program too. Do not give the program a secret that such a host may not have.
-- **Without a cgroup of its own, the limits are weak** against a hostile program: 256 processes may
-  each use `memory` and `cpu_seconds`, and shared memory (also `memfd` and System V) and stacks count
-  nowhere. Each file, also an empty one, takes about 1 KiB of the kernel that `disk` does not count:
-  millions of them take several GiB of the host.
-- **`files` opens what is there.** A program can connect to a UNIX socket below a path that you
-  list. Do not list a home directory, `/run` or a path with credentials.
-- **The worker shares its time.** A flood of output or connections takes a part of one core of the
-  worker, and up to 64 descriptors for each sandbox with a network list. There is no limit for disk
-  or network traffic over time.
-- The program can see the id of the worker, which has the host name in it, and the kernel version,
-  the CPUs and the total memory of the host.
+- **The kernel is shared.** A hole in the kernel opens the sandbox. For the code of strangers, put the worker into
+  a virtual machine.
+- **A listed host gets what the program knows.** The proxy does not look into TLS. A CDN can pass requests on to
+  other hosts, and a listed service can accept uploads. Do not give the program a secret that these may not have.
+- **Without a cgroup of its own, the limits are weak** against a hostile program: 256 processes can each use
+  `memory` and `cpu_seconds`, and shared memory counts nowhere. Millions of empty files take several GiB of the
+  kernel.
+- **`files` opens what is there**, also a UNIX socket. Do not list a home directory, `/run` or a path with secrets.
+- A flood of output or connections takes a part of one core of the worker, and up to 64 descriptors for each
+  sandbox. Disk and network traffic have no limit over time.
+- The program can see the id of the worker, which has the host name in it, the kernel version, the CPUs and the
+  memory of the host.
 
 ## Server
 
-`fronta server` is one FastAPI application serving REST under `/api/v1`, MCP (streamable HTTP, official
-`mcp` SDK) at `/mcp` and a static dashboard at `/`. It needs only the database, and these extras:
+`fronta server` serves the dashboard at `/`, REST under `/api/v1` and MCP at `/mcp`. It needs only the database and an
+extra:
 
 | Install | For |
 |---|---|
-| `fronta` | the client, `fronta worker` and the other commands |
-| `fronta[server]` | `fronta server` with REST and the dashboard |
-| `fronta[dashboard]` | the same packages as `fronta[server]`: the dashboard is one page of the server |
-| `fronta[mcp]` | `fronta server` with REST, the dashboard and `/mcp` |
-| `fronta[bubblewrap]` | no Python package: process tasks need `bwrap` and `prlimit` of the [operating system](#sandboxed-processes) |
+| `fronta` | the client, the worker and the other commands |
+| `fronta[server]` or `fronta[dashboard]` | the server without `/mcp`; both are the same |
+| `fronta[mcp]` | the server with `/mcp` (streamable HTTP) |
+| `fronta[bubblewrap]` | no packages; `bwrap` comes from the [operating system](#sandboxed-processes) |
 
-Without an extra, the command or `/mcp` (404) says which one to install.
-
-| Operation | REST | MCP tool |
+| | REST | MCP tool |
 |---|---|---|
-| list task types | `GET /api/v1/task-types` | `list_task_types` |
-| enqueue | `POST /api/v1/tasks` `{type, input, retries?, priority?, run_at?, key?, limit_key?, metadata?}` → 201 `{id}` | `enqueue` |
-| get task | `GET /api/v1/tasks/{id}` | `get_task` |
-| list tasks | `GET /api/v1/tasks?type&state&key&run_id&before&limit` → `{items, next}` | `list_tasks` |
-| list runs | `GET /api/v1/runs?workflow&key&before&limit` → `{items, next}` | `list_runs` |
-| get [run](#look-at-a-run) | `GET /api/v1/runs/{id}` | `get_run` |
-| cancel a run | `POST /api/v1/runs/{id}/cancel` → `{id, cancelled}` | `cancel_run` |
-| cancel | `POST /api/v1/tasks/{id}/cancel` → `{id, state}` | `cancel` |
-| pause / resume | `POST /api/v1/pause` or `/resume` `{task}` or `{tag}` → `{paused_types}`: all types that are paused now | `pause` / `resume` |
-| requeue | `POST /api/v1/tasks/{id}/requeue` → `{id, state}` | `requeue` |
-| limits | `GET /api/v1/limits` | `limits` |
-| set a limit | `POST /api/v1/limits` `{name, rate?, per?, burst?, running?, running_per_key?}` → the limit | `set_limit` |
-| stats | `GET /api/v1/stats` | `stats` |
+| task types | `GET /task-types` | `list_task_types` |
+| enqueue | `POST /tasks` `{type, input, retries?, priority?, run_at?, key?, limit_key?, metadata?}` → 201 `{id}` | `enqueue` |
+| a task | `GET /tasks/{id}` | `get_task` |
+| tasks | `GET /tasks?type&state&key&run_id&before&limit` → `{items, next}` | `list_tasks` |
+| cancel, requeue | `POST /tasks/{id}/cancel`, `/requeue` → `{id, state}` | `cancel`, `requeue` |
+| [runs](#look-at-a-run) | `GET /runs?workflow&key&before&limit` → `{items, next}` | `list_runs` |
+| a run, with `state`, undelivered `events` and `tasks` | `GET /runs/{id}` | `get_run` |
+| cancel a run | `POST /runs/{id}/cancel` → `{id, cancelled}` | `cancel_run` |
+| limits | `GET /limits` | `limits` |
+| set a limit | `POST /limits` `{name, rate?, per?, burst?, running?, running_per_key?}`; `per` in seconds | `set_limit` |
+| pause, resume | `POST /pause`, `/resume` `{task}` or `{tag}` → `{paused_types}`: all that are paused now | `pause`, `resume` |
+| stats | `GET /stats` | `stats` |
 
-Names, values and rules are those of the [client](#operator-actions); `per` is in seconds. Enqueue validates the input against the published JSON schema and the caps. List returns
-summaries without the JSON columns, newest first, keyset-paginated by id (`before`). Errors: 401
-missing/invalid token, 404 unknown type, task or run, or a pause of a name that no task type has, 409 not
-cancellable or not requeueable, 413 over the cap, 422 invalid input (schema mismatch, `priority` or
-`retries` outside their range, NUL or lone surrogates, an oversized key, a `run_at` that is not ISO 8601 text with a time zone, a wrong number
-of a limit, an unknown field or query parameter). MCP reports the same cases as tool errors.
-Request bodies over `payload_cap + progress_cap + 64 KiB` are refused with 413 before parsing.
+`GET /api/v1/openapi.json` describes all of it. The rules are those of the [client](#operator-actions). `enqueue` checks
+the input against the stored JSON schema, so a worker must have published the type. `before` is `next` of the page
+before.
 
-While the database does not answer in time, REST gives 503 with `Retry-After`, MCP a tool error that says
-"try again", and the log has one line for each request. The work of such a request can be done
-already: give an enqueue a `key` if you repeat it. A 500 is an error of Fronta; its traceback is in the log.
-`GET /api/v1/openapi.json` describes the REST API. There is no page for it.
+| Status | |
+|---|---|
+| 401 | the token is missing or wrong |
+| 404 | no such task, run or type; a pause of a name that no type has |
+| 409 | cannot be cancelled or requeued now |
+| 413 | the input or the request (caps of input and progress, and 64 KiB) is too large |
+| 422 | a wrong value, an unknown field or query parameter |
+| 503 | the database did not answer (`Retry-After`), or somebody has the run open. The work can be done already: give an enqueue a `key` if you repeat it |
 
-**Authentication:** `FRONTA_SERVER_TOKEN` is required; the server refuses to start without it,
-so a page in a browser on the same host cannot enqueue or cancel tasks with a cross-origin
-request. The token is printable ASCII without spaces. Every request needs `Authorization: Bearer <token>`,
-except for `/` and `/static/*`: the page of the dashboard is
-public and tells nothing about the system. It asks for the token, sends no request before, and keeps the
-token in the browser's local storage until "Sign out". No other page can show it in a frame. The server is
-single-tenant, binds 127.0.0.1 by default and is meant for a trusted network or a reverse proxy
-that terminates TLS.
+MCP reports the same as tool errors.
 
-**Dashboard:** the first view says if the system is healthy, and if not, what blocks: a limit that
-nobody has set, tasks whose type nobody has published, a type of which no task has started in the last
-minute, a workflow whose class no worker has or whose code fails, no worker at all. It also says if tasks start late or fail,
-and if the events of a subscription or a workflow wait, and for how long. Pauses and the last failures are
-below. The other views show the tasks with filters, one task with why it waits or why its last attempt
-ended, the [runs](#look-at-a-run) with their state, error and tasks, all limits with their use, all pauses,
-and an enqueue form. An operator can set a limit, pause, resume, and cancel a task or a run. The address holds the view, so a link to a task works. It is one static page with the
-vendored Alpine.js over the REST endpoints. Every control is labelled and keyboard-operable, and the page
-fits a 375 px viewport.
+**Access.** The server does not start without `FRONTA_SERVER_TOKEN` (printable ASCII without spaces). Each request
+needs `Authorization: Bearer <token>`, except the page at `/` and its files, which tell nothing about the system. The page
+asks for the token and keeps it in the local storage of the browser until "Sign out". Who has the token can do
+everything. The server listens on 127.0.0.1 and has no TLS: put it behind a reverse proxy.
+
+**The dashboard** first says if the system is healthy, and if not, what blocks. It shows the tasks, the runs, the
+limits and the pauses, and it can enqueue, cancel, requeue, pause and set a limit.
 
 ### Reverse proxy
 
-The MCP transport validates the `Host` (and `Origin`) header against an allowlist to defeat DNS
-rebinding; with the default loopback bind only loopback names pass. A proxy that keeps the
-public hostname needs it listed:
+`/mcp` accepts only known `Host` and `Origin` headers, against DNS rebinding: those of the local host and these:
 
 ```bash
-FRONTA_SERVER_ALLOWED_HOSTS=fronta.example.com          # comma-separated; a bare host matches any port
-FRONTA_SERVER_ALLOWED_ORIGINS=https://fronta.example.com  # for browser-based MCP clients
+export FRONTA_SERVER_ALLOWED_HOSTS=fronta.example.com             # with commas; a bare host is any port
+export FRONTA_SERVER_ALLOWED_ORIGINS=https://fronta.example.com   # for MCP clients in a browser
 ```
 
 ```nginx
 location / {
     proxy_pass http://127.0.0.1:8000;
-    proxy_set_header Host $host;               # or rewrite it to 127.0.0.1:8000 instead of listing it
+    proxy_set_header Host $host;
     proxy_http_version 1.1;
-    proxy_buffering off;                       # the MCP endpoint streams server-sent events
+    proxy_buffering off;  # /mcp streams events
 }
 ```
 
-Loopback stays allowed, an unlisted host gets 421 and an unlisted origin 403; REST and the
-dashboard do not check the host. Without any allowed host, a non-loopback bind runs the MCP
-endpoint with the check disabled (the MCP SDK's default), so prefer listing the names.
-
-The server never closes a connection that sends nothing, and enough of them use up its files. A
-server that others can reach needs a proxy with time limits for headers and bodies (nginx has them).
+Other hosts get 421, other origins 403. If the server listens on another address than the local host and no host is
+listed, it does not check this. The server does not close a connection that sends nothing: if others can reach it,
+the proxy needs time limits for headers and bodies, as nginx has.
 
 ## Configuration
 
-Everything is read from `FRONTA_*` environment variables (see `fronta.Settings`) and validated
-at startup. Durations are seconds and must be finite; caps are bytes.
+Everything comes from `FRONTA_*` variables or from `fronta.Settings(...)`, with the names in lower case and without
+the prefix. Wrong values are an error at the start. Times are in seconds, sizes in bytes.
 
-| Variable | Default | Meaning |
+| Variable | Default | |
 |---|---|---|
-| `FRONTA_DSN` | — | PostgreSQL connection string or [SQLite address](#sqlite); required wherever Fronta opens its own connections |
-| `FRONTA_CONCURRENCY` | 10 | attempts a worker runs at once (both executors) |
-| `FRONTA_POOL_SIZE` | 4 | ordinary connections of a client, and the most that its open `transaction()` blocks use in addition; renewals have a reserved connection |
-| `FRONTA_CONNECT_TIMEOUT_S` / `FRONTA_STATEMENT_TIMEOUT_S` | 10 / 30 | connection/readiness and statement deadlines; each answer of the database may take the sum of both, so a connection that falls silent cannot hang a worker or a client; your own statements in `transaction()` and `bind()` have only the limit of the server |
-| `FRONTA_LEASE_S` / `FRONTA_HEARTBEAT_S` | 30 / 10 | lease length and heartbeat interval (at most half the lease) |
-| `FRONTA_ATTEMPT_TIMEOUT_S` | 3600 | an attempt that takes longer is stopped; `Sandbox(max_seconds=)` replaces it for one process task |
-| `FRONTA_BACKOFF_S` | 1 | delay before the first retry after an error or a timeout, 0 to 3600; it doubles with each attempt, at most one hour |
-| `FRONTA_GRACE_S` | 30 | time a stopped attempt gets to end before it is killed (shutdown, cancel, timeout) |
-| `FRONTA_KILL_TIMEOUT_S` | 5 | each hard-stop/verification wait |
-| `FRONTA_REAPER_INTERVAL_S` | 15 | how often a worker looks for lost leases and forgotten parked tasks |
-| `FRONTA_RETENTION_S` | 604800 | terminal tasks and unacknowledged events expire after 7 days |
-| `FRONTA_RUN_RETENTION_S` | 7776000 | a run without open tasks, that nobody has opened, expires after 90 days |
-| `FRONTA_RUN_STATE_CAP` | 64 KiB | UTF-8 bytes of the JSON state of a run |
-| `FRONTA_WORKFLOW_CONCURRENCY` | 4 | runs whose events a worker handles at once, and as many that it asks for a start at once |
-| `FRONTA_WORKFLOW_TIMEOUT_S` | 30 | one call of a workflow method |
-| `FRONTA_PURGE_INTERVAL_S` / `FRONTA_PURGE_BATCH` | 600 / 1000 | cleanup interval and maximum rows per deletion batch |
-| `FRONTA_PAYLOAD_CAP` / `FRONTA_RESULT_CAP` | 1 MiB | UTF-8 bytes of the JSON encoding |
-| `FRONTA_PROGRESS_CAP` / `FRONTA_ERROR_CAP` | 64 KiB | metadata shares the progress cap |
-| `FRONTA_LIST_PAGE_SIZE` / `FRONTA_LIST_PAGE_MAX` | 50 / 200 | default and maximum task-list page size |
-| `FRONTA_SERVER_HOST` / `FRONTA_SERVER_PORT` / `FRONTA_SERVER_TOKEN` | 127.0.0.1 / 8000 / required | the server never runs without a token |
-| `FRONTA_SERVER_ALLOWED_HOSTS` / `FRONTA_SERVER_ALLOWED_ORIGINS` | — | Host / Origin values the MCP endpoint accepts besides loopback (comma-separated) |
-| `FRONTA_BWRAP_PATH` | `bwrap` | Linux workers containing process tasks only |
-| `LOG_LEVEL_OURS` / `LOG_LEVEL_LIBS` | INFO / WARNING | log levels for Fronta and for libraries |
-
-Fronta's connections carry an `application_name`, so `pg_stat_activity` tells them apart:
-`fronta-client` (claims, completions and the operations of a client, up to `pool_size`),
-`fronta-transaction` (open `client.transaction()` blocks, up to `pool_size`, none before the first
-one), `fronta-workflow` (open calls of `on_events` and `decide_start` in a worker, up to
-`2 * workflow_concurrency`, none without workflows), `fronta-hints` (one, after the first wake-up), `fronta-renewal` (one, if a worker uses the
-client), `fronta-listener` (one for each worker), `fronta-feed` (one for each open feed) and
-`fronta-init`. A worker whose handlers open
-no transactions therefore uses up to `pool_size + 3` connections, and one with workflows up to
-`2 * workflow_concurrency` more (`workflow_concurrency` if no class has `decide_start`).
+| `FRONTA_DSN` | | the address of PostgreSQL (`postgresql://...`) or [SQLite](#sqlite) |
+| `FRONTA_CONCURRENCY` | 10 | tasks that a worker runs at once |
+| `FRONTA_POOL_SIZE` | 4 | connections of a client for its calls, and as many again for open `transaction()` blocks |
+| `FRONTA_CONNECT_TIMEOUT_S` | 10 | for a connection |
+| `FRONTA_STATEMENT_TIMEOUT_S` | 30 | for a statement of Fronta; an answer can take the sum of both. Your own statements have only the limit of the database |
+| `FRONTA_ATTEMPT_TIMEOUT_S` | 3600 | for an attempt; `Sandbox(max_seconds=)` replaces it |
+| `FRONTA_BACKOFF_S` | 1 | before the first [retry](#retries-and-reasons), 0 to 3600 |
+| `FRONTA_GRACE_S` | 30 | time to end for a stopped attempt |
+| `FRONTA_KILL_TIMEOUT_S` | 5 | for each step of a hard stop |
+| `FRONTA_LEASE_S`, `FRONTA_HEARTBEAT_S` | 30, 10 | the lease of a running task, and its renewal. `heartbeat_s` is at most half of `lease_s`; a lease under 0.16 s can be refused |
+| `FRONTA_REAPER_INTERVAL_S` | 15 | how often a worker looks for tasks of dead workers |
+| `FRONTA_WORKFLOW_CONCURRENCY` | 4 | runs for which a worker calls `on_events` at once, and as many for `decide_start` |
+| `FRONTA_WORKFLOW_TIMEOUT_S` | 30 | for one call of these methods |
+| `FRONTA_RETENTION_S`, `FRONTA_RUN_RETENTION_S` | 7 days, 90 days | [what is deleted](#retention-and-transaction-hygiene) |
+| `FRONTA_PURGE_INTERVAL_S`, `FRONTA_PURGE_BATCH` | 600, 1000 | how often, and rows in one step |
+| `FRONTA_PAYLOAD_CAP`, `FRONTA_RESULT_CAP`, `FRONTA_PROGRESS_CAP`, `FRONTA_ERROR_CAP` | 1 MiB, 1 MiB, 64 KiB, 64 KiB | [sizes](#inputs-and-results) |
+| `FRONTA_RUN_STATE_CAP` | 64 KiB | `run.state` |
+| `FRONTA_LIST_PAGE_SIZE`, `FRONTA_LIST_PAGE_MAX` | 50, 200 | a page of a list of the server |
+| `FRONTA_SERVER_HOST`, `FRONTA_SERVER_PORT`, `FRONTA_SERVER_TOKEN` | 127.0.0.1, 8000, | the [server](#server) |
+| `FRONTA_SERVER_ALLOWED_HOSTS`, `FRONTA_SERVER_ALLOWED_ORIGINS` | | for `/mcp` behind a [proxy](#reverse-proxy) |
+| `FRONTA_BWRAP_PATH` | `bwrap` | the program for the sandbox |
+| `LOG_LEVEL_OURS`, `LOG_LEVEL_LIBS` | INFO, WARNING | the log of the commands, for Fronta and for libraries |
 
 ## Database
 
 ### Initialization and upgrades
 
-`fronta db init` installs the tables, the functions and `fronta.meta.schema_version` atomically
-and idempotently. It defaults to a five-minute statement deadline including lock waits;
-`--timeout SECONDS` or `FRONTA_STATEMENT_TIMEOUT_S` overrides it. `fronta db sql` prints the same
-transactional DDL for administrator review. `fronta db init`, workers, servers and subscriptions
-require exactly the schema version of their release; they refuse any other one and name the remedy.
-Producers do not check it.
+`fronta db init` or `await client.init()` creates the schema `fronta`; you can repeat it. The role needs the right to
+create it. `--timeout` (300 s) also covers the wait for locks. `fronta db sql` prints the same SQL for a review.
 
-There is no migration between schema versions. To upgrade to a release with another schema version:
-stop the producers, let the old workers empty the queue, then stop them and the consumers. Drop the
-schema (`DROP SCHEMA fronta CASCADE`, which deletes all tasks, results, events and subscriptions) or
-take a new database. Install the new release, run `fronta db init` and start the new workers, consumers
-and producers. Mixed-version operation is unsupported. Release-specific notes (renamed calls, removed
-settings) are in the [changelog](CHANGELOG.md).
+**There is no migration.** Workers, the server and feeds refuse a database with the tables of another release and say
+what to do; a client that only enqueues does not check it. To change over:
 
-### Schema notes
+1. Stop what enqueues. Let the old workers empty the queue, then stop them, the consumers and the server.
+2. Take a new, empty database, or drop the schema: `DROP SCHEMA fronta CASCADE` deletes all tasks, results, runs and
+   events.
+3. Install the new release everywhere, run `fronta db init`, and start the workers first.
 
-`lease_until` is deliberately not indexed and `fronta.tasks` keeps 10% free space per page
-(`fillfactor = 90`), so heartbeats are heap-only updates (measured 5000/5000 HOT, a third of the
-WAL). `tasks_key_idx (key, id) WHERE key IS NOT NULL` serves listing by key over history. The
-events table has an index on `created_at` so expiry checks never scan an unexpired backlog.
-
-`tasks_state_idx` does not contain succeeded tasks, because nearly all old tasks have succeeded. Your own
-query for another state uses it only if its text contains `state <> 'succeeded'`. `tasks_failed_idx` finds
-the last failures for `stats()`; only a task that fails writes to it. `tasks_run_idx (run_id, state, id)`
-has only the tasks of runs, and adds about 10% to their WAL.
-
-`gate` is the name of the workflow whose `decide_start` must permit the start, or `''`. It is in the queue
-indexes, so a claim does not read tasks that its worker cannot ask for. `claimed_at` is the time of a
-claim that waits for `decide_start`; it is null for all other tasks.
+The [changelog](CHANGELOG.md) says if a release has other tables.
 
 ### SQLite
 
@@ -1223,10 +921,7 @@ looks at the file every 50 ms (2% of a core).
 
 ### PostgreSQL configuration
 
-Use PostgreSQL 18 for new deployments. Keep task commits durable and run PostgreSQL on storage
-with predictable write latency; Fronta does not change server settings. The profile below was
-used for the physical Linux sustained-load test and the throughput tests. It is a starting point
-for a server with at least 8 GiB available to PostgreSQL:
+Fronta changes no setting of the server. This is a starting point for a server with at least 8 GiB for PostgreSQL:
 
 ```ini
 shared_buffers = 2GB
@@ -1238,102 +933,48 @@ synchronous_commit = on
 full_page_writes = on
 ```
 
-For a dedicated database host, start `shared_buffers` near 25% of RAM and leave room for the OS
-cache, connections and application processes. The flush settings encourage smaller, continuous
-writeback; benchmark them on your storage. `max_wal_size` is a checkpoint target, not a disk
-limit: monitor free disk space and WAL retention, especially with replication slots. Keep
-durability enabled when measuring capacity; turning it off changes the guarantees being tested.
-Size `max_connections` for the whole deployment (see [configuration](#configuration)).
-[PostgreSQL memory and writeback settings](https://www.postgresql.org/docs/18/runtime-config-resource.html),
-[WAL settings](https://www.postgresql.org/docs/18/runtime-config-wal.html).
+On a host for PostgreSQL alone, begin with 25% of the memory for `shared_buffers`. The last three keep stored tasks
+after a power loss: leave them on, also for a benchmark. `max_wal_size` is no limit for the disk.
+[Memory](https://www.postgresql.org/docs/18/runtime-config-resource.html),
+[WAL](https://www.postgresql.org/docs/18/runtime-config-wal.html).
+
+Count these connections for `max_connections`. `pg_stat_activity` shows the names:
+
+| `application_name` | Number |
+|---|---|
+| `fronta-client` | up to `pool_size` for each client |
+| `fronta-transaction` | up to `pool_size`, from the first `client.transaction()` on |
+| `fronta-hints` | 1, from the first commit on |
+| `fronta-renewal`, `fronta-listener` | 1 each in a worker |
+| `fronta-workflow` | up to `workflow_concurrency` in a worker with workflows; twice as many with `decide_start` |
+| `fronta-feed` | 1 for each open feed |
+| `fronta-init` | during `fronta db init` |
+
+After a lost connection, each of them tries again at most about once per second.
 
 ### Retention and transaction hygiene
 
-Fronta uses ordinary task and event tables, without partitioning. Workers delete finished tasks
-older than `retention_s` in bounded batches; queued and running tasks remain. This bounds
-retained history during continuous operation: 3,000 completions/s with 20-minute retention keeps
-roughly 3.6 million finished tasks, and seven-day retention at the same rate roughly 1.8 billion.
-Choose retention and storage for the history you need. PostgreSQL vacuum makes deleted space
-reusable, so database files stop growing without shrinking.
+- Workers delete finished tasks, cancelled runs and events of feeds after `FRONTA_RETENTION_S` (7 days), and runs that
+  nobody has opened and that have no open task and no event after `FRONTA_RUN_RETENTION_S` (90 days). Open tasks stay, and
+  so does a task of a run until `on_events` has got its event.
+- Choose the retention for your load: 100 tasks per second for 7 days are 60 million rows. The files of PostgreSQL do
+  not shrink, but the space is used again.
+- **Keep your transactions short**, also feed batches and blocks of a run. An open transaction anywhere in the same
+  database keeps PostgreSQL from cleaning up, so claims get slower. `idle_in_transaction_session_timeout` ends forgotten
+  ones; Fronta does not.
+- Watch the number of waiting tasks and the age of the oldest one in [`stats()`](#operator-actions), long
+  transactions, and the waits for the disk.
+- You can read the tables with SQL. A query for a state uses the index only if it contains `state <> 'succeeded'`.
 
-Keep caller-owned transactions and feed batch blocks short. An open write transaction anywhere in
-the same database can prevent PostgreSQL from reclaiming obsolete task and event row versions,
-even when it holds no locks on Fronta tables; claims and feed pulls then have more obsolete
-entries to inspect. An operator can use `idle_in_transaction_session_timeout` to limit abandoned
-transactions; Fronta does not terminate caller-owned transactions.
+<!-- BENCHMARK: the numbers of the final run on a quiet machine belong in benchmarks/RESULTS.md; link them here. -->
 
-Monitor completion rate against arrival rate, queued backlog, oldest retained task/event,
-relation size, old transactions, autovacuum and disk waits. Stable throughput with bounded
-backlog and reusable storage is the capacity objective. If latency spikes, correlate PostgreSQL
-wait events with disk writeback and memory pressure: a WAL flush can wait behind data-file writes
-on the same device, and a host that swaps heavily cannot certify performance.
-[Transaction timeouts](https://www.postgresql.org/docs/18/runtime-config-client.html),
-[vacuum and space reuse](https://www.postgresql.org/docs/18/routine-vacuuming.html).
+## Security
 
-## Guarantees and their limits
+- **Database.** Inputs, results, progress and errors are in your database as JSON without encryption. The server and
+  the terminal never show the token of an attempt.
+- **Server.** A token, and only the local host by default: [access](#server).
+- **Sandbox.** It holds a hostile program as far as the shared kernel does:
+  [what it does not do](#what-the-sandbox-does-not-do).
+- **Functions** run in the worker with all its rights. They are trusted code.
 
-- A task starts at most `1 + retries` times, plus once for each `requeue`; with `retries=0` it never
-  starts twice. After a lease loss, an attempt with a successor can still be running: the execution
-  token rejects the writes of the stale worker, but its side effects are yours.
-- `worker_lost` says only that the outcome is unknown: perhaps the handler ran
-  ([reasons](#retries-and-reasons)).
-- A claim never starts with a consumed lease: lease timestamps are taken when the row is written,
-  a claim skips busy type rows, and claimed rows dispatch as soon as the batch returns. A row that
-  reaches the worker late renews its lease first; a handler never starts with an old lease. Renewals
-  use a reserved connection and bounded statements; a worker that cannot confirm a renewal stops
-  the attempt before its lease ends. A database outage can still cause lease loss.
-- Every attempt belongs to its worker until settled, including when `Worker.run()` is cancelled
-  or a background loop dies.
-- `running` and `running_per_key` of a limit bound valid leases, not live processes.
-- With an idle worker and a responsive database, hints wake claims promptly; a look each second and
-  fenced heartbeat replies recover lost hints. A cancellation hint requests a durable check and cannot
-  cancel a newer attempt by itself.
-- The reaper requeues up to 100 expired leases per pass in every worker: after a whole fleet
-  dies, a backlog of `n` expired leases is back in the queue within about `n / (100 × workers)`
-  reaper intervals.
-- Deterministic bad results (cycles, nesting beyond 200 levels, unstorable text) fail without
-  retry; unencodable exception text is sanitized, so the outcome is always recorded.
-- Run workers under a supervisor: exit status 70 means a handler ignored cancellation or blocked
-  the event loop for a lease, 71 that an essential background loop died, 72 that the database did
-  not confirm every outcome before the end of a shutdown. Let the supervisor wait longer than the
-  [longest stop](#lifecycle) before it kills the worker.
-- The limits for memory and CPU time count for a whole sandbox only if the worker has its own
-  cgroup ([table](#limits-of-a-sandbox)).
-
-## Performance
-
-Claims batch up to free slots, 256 rows and 512 KiB of stored input; one oversized input is
-still admitted, and stored size does not bound decoded Python memory. Completion batches flush
-immediately when idle and coalesce while a write is in flight. Completion and renewal rows lock
-in ascending task-id order.
-
-All hints of a client share one connection, opened for the first one. Only hints use asynchronous
-commit; task transitions and feed acknowledgements stay durable. Without an answer for five seconds
-the sender connects again; a graceful close allows five seconds to send what waits, an immediate
-close discards it.
-
-After a lost or refused connection, the listener, the sender and each pool of a client wait before
-each new try: 0.1 s, then twice as long each time, up to 1 s, minus up to 20%. A new connection must
-answer a query before others can follow without a pause, and the pause starts from 0.1 s again only
-after ten seconds without a failure. So a server or a proxy that accepts connections and closes them
-at once gets at most about one new connection per second from each of them.
-
-[Benchmark results](benchmarks/RESULTS.md) record measured capacity and fault recovery;
-[replay instructions](benchmarks/README.md) describe the workloads.
-
-## Security model
-
-- **Database.** Fronta needs a role that can create the `fronta` schema (`fronta db init`) and
-  read and write its tables. Task inputs, results, progress and error metadata are stored as JSONB
-  in the application's database: treat them like any other application data (encryption at
-  rest, backups, access control). Execution tokens never leave the worker and the database, and
-  the server never exposes them.
-- **Server.** Loopback bind and a mandatory bearer token by default; see [server](#server).
-  Request bodies are capped before parsing.
-- **Sandbox.** Holds a hostile program as far as the shared kernel does; see the
-  [threat model](#threat-model) and [what the sandbox does not do](#what-the-sandbox-does-not-do).
-- **Handlers.** asyncio handlers run in the worker process with the worker's privileges and
-  database access; they are trusted code.
-
-Report vulnerabilities privately to the maintainer listed in `pyproject.toml` rather than in a
-public issue.
+Report vulnerabilities privately to the maintainer named in `pyproject.toml`, not in a public issue.
