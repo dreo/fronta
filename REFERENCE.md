@@ -436,7 +436,7 @@ together at the end, or nothing after an error.
 
 ### Delivery
 
-Each task of the run that ends for good is one `RunEvent`: `id`, `type`, `state`, `reason`, `attempt`,
+Each task of the run that ends for good, also one that `on_events` added, is one `RunEvent`: `id`, `type`, `state`, `reason`, `attempt`,
 `finished_at`, `input`, `result`, `error`. Attempts that `retries=` repeats are no events.
 
 - **`on_events` can be called again for the same events, for example after an error or a crash. Only its changes

@@ -201,6 +201,8 @@ from words import Text, client, word_count
 class Report:
     async def on_events(self, run: fronta.Run, events: list[fronta.RunEvent]) -> None:
         for event in events:
+            if event.type != "word_count":  # the end of a task that this method added
+                continue
             if event.state == "failed" and event.attempt < 5:
                 await run.retry(event, delay=10 * event.attempt)
                 continue
