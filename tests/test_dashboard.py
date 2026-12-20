@@ -306,6 +306,40 @@ async def test_the_way_from_a_failing_workflow_to_its_run_and_tasks(dash, client
     assert await page.evaluate("window.hacked") is None
 
 
+@pytest.mark.postgres
+async def test_an_operator_cancels_a_run_after_a_question(dash, client):
+    async with client.run(Gate(), "a\u202eb") as run:
+        await run.enqueue_many(progress_task, [In(), In()])  # no worker has the class `Gate`
+    (row,) = await client.list_runs()
+    pages = [await dash.page(), await dash.page()]
+    why, button = "[data-testid=run-why]", "button:text-is('Cancel run')"
+    for page in pages:
+        await _sign_in(page, dash.base, f"#/runs?run={row.id}")
+        await page.wait_for_selector(button)
+
+    questions = []
+
+    async def refuse(dialog):
+        questions.append(dialog.message)
+        await dialog.dismiss()
+
+    async def agree(dialog):
+        await dialog.accept()
+
+    pages[0].once("dialog", refuse)
+    await pages[0].click(button)
+    assert questions[0].startswith("Cancel the run a\\u202eb? All its open tasks stop")
+    assert (await client.list_runs())[0].cancelled_at is None
+    for page in pages:  # two people click at the same time
+        page.on("dialog", agree)
+    await asyncio.gather(*(page.click(button) for page in pages))
+    for page in pages:
+        await _text(page, why, "It was cancelled")
+        await _text(page, "[data-testid=run-tasks]", "2 cancelled")
+        assert not await page.is_visible(button)
+        assert not await page.is_visible("[role=alert]")
+
+
 async def test_a_refresh_of_the_list_shows_why_its_tasks_wait_now(dash, client, conn):
     await client.store.publish_types(conn, [_type("lonely").spec])
     await client.enqueue(_type("lonely"), In())

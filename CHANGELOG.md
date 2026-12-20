@@ -75,7 +75,8 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - `fronta stats`, `fronta task list` and `fronta task get`.
 - Workflow runs in REST (`GET /api/v1/runs`, `/runs/{id}`), MCP (`list_runs`, `get_run`), the CLI (`fronta run
   list`, `fronta run get`) and the dashboard: the state, the last error with the time of the next try, and
-  the tasks. `list_tasks(run_id=)` lists the tasks of one run.
+  the tasks. `list_tasks(run_id=)` lists the tasks of one run. `client.cancel_run(id)` and the same in REST,
+  MCP, the CLI and the dashboard stop a run, also without its class.
   [Rules](REFERENCE.md#look-at-a-run).
 - The first view of the dashboard says if the system is healthy, and if not, what blocks. Each view and each
   task has its own address.

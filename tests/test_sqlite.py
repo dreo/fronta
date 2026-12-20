@@ -209,6 +209,8 @@ async def test_workflow_runs_name_the_database_that_has_them(address):
         assert await client.list_tasks(run_id=1) == []  # the task belongs to no run
         with pytest.raises(RunNotFound):
             await client._get_run(1)
+        with pytest.raises(ConfigurationError, match="need PostgreSQL"):
+            await client.cancel_run(1)
 
 
 async def test_many_processes_can_create_the_tables_at_the_same_time(tmp_path):
