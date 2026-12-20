@@ -567,9 +567,9 @@ together when the block or the method ends, or not at all.
 - `await run.cancel()` cancels all open tasks and closes the run for good: `on_events` is not called
   any more, and new tasks and retries raise `RunClosed`. Running handlers are asked to stop, like after
   `client.cancel`. `run.cancelled` says if it was done.
-- In a transaction of yours, `run.cancel` and `client.cancel` lock the running tasks until it ends, and a
-  locked task cannot renew its lease: commit soon. After about `lease_s`, the worker stops the handler,
-  and the attempt ends as `worker_lost`, also if you roll back.
+- In a transaction of yours (`tx.run`), `run.cancel` locks the running tasks of the run until the
+  transaction ends, and a locked task cannot renew its lease: commit soon. After about `lease_s`, the
+  worker stops the handler, and the attempt ends as `worker_lost`, also if you roll back.
 
 ### `decide_start`
 
