@@ -104,6 +104,29 @@ async def _approve(client, workflow, inside, changed):
     changed.set()
 
 
+async def test_until_idle_waits_for_code_that_is_called_again(client):
+    """A call in vain is neither the end of the work nor an error."""
+
+    calls: asyncio.Queue[int] = asyncio.Queue()
+
+    async def work(_run, call):
+        calls.put_nowait(call)
+        await asyncio.sleep(0.5)  # the worker looks meanwhile if it is idle
+
+    async def change():
+        while (call := await calls.get()) <= 3:
+            async with client.run(workflow, "a") as run:
+                run.state["changes"] = call
+
+    workflow = Seen(work)
+    await _add(client, workflow, "a", In())
+    async with asyncio.timeout(20), asyncio.TaskGroup() as group:
+        group.create_task(change())
+        assert await Worker(client, [sleep_task], workflows=[workflow]).run(until_idle=True) == 0
+    (row,) = await client.list_runs()
+    assert (row.state, row.failures, len(workflow.calls)) == ({"changes": 3, "seen": 1}, 0, 4)
+
+
 @pytest.mark.parametrize("how", ["caught", "in a group"])
 async def test_code_cannot_lose_the_news_that_its_run_has_changed(client, how):
     inside, changed = asyncio.Event(), asyncio.Event()
@@ -402,12 +425,12 @@ SLOW = """WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n
 SELECT max(n) FROM c"""
 
 
-async def test_a_time_limit_in_client_run_stores_nothing(client):
+async def test_a_time_limit_in_the_block_of_a_run_stores_nothing(client):
     """The thread of SQLite goes on with the statement, but the caller gets its `TimeoutError`."""
     workflow = Seen()
 
     async def change():
-        async with client.run(workflow, "a") as run:
+        async with client.transaction() as tx, tx.run(workflow, "a") as run:
             run.state["approved"] = True
             await run.enqueue(sleep_task, In())
             await run.conn.execute(SLOW)
@@ -417,6 +440,34 @@ async def test_a_time_limit_in_client_run_stores_nothing(client):
     assert await client.list_runs() == []
     await _add(client, workflow, "a", In())
     assert (await client.list_runs())[0].state == {}
+
+
+async def test_a_task_that_the_code_has_left_behind_cannot_take_the_lock(client):
+    over, late = asyncio.Event(), []
+
+    async def work(run, call):
+        conn = run.conn
+
+        async def write():
+            await over.wait()
+            await conn.execute("DELETE FROM fronta_tasks")
+
+        if call == 1:
+            late.append(asyncio.create_task(write()))
+            raise LookupError
+
+    async def failed():
+        return (await client.list_runs())[0].failures == 1
+
+    workflow = Seen(work)
+    async with running(Worker(client, [sleep_task], workflows=[workflow])):
+        await _add(client, workflow, "a", In())
+        await wait_until(failed)
+        over.set()
+        with pytest.raises(RuntimeError, match="the transaction has ended"):
+            await late[0]
+        await _seen(client, 1)
+    assert len(await client.list_tasks()) == 1
 
 
 async def test_code_cannot_lose_a_call_that_it_has_cancelled(client):
