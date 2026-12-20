@@ -3,7 +3,6 @@
 import asyncio
 import contextlib
 import re
-from importlib import resources
 
 import psycopg
 import pytest
@@ -26,7 +25,9 @@ async def test_init_is_idempotent(conn):
     )
     assert [r[0] for r in await cur.fetchall()] == [
         "events",
+        "limits",
         "meta",
+        "pauses",
         "subscriptions",
         "task_types",
         "tasks",
@@ -82,16 +83,16 @@ def test_db_init_reports_connection_errors():
         ("type", "x" * 256),
         ("key", ""),
         ("key", "k" * 1025),
-        ("concurrency_key", "c" * 1025),
+        ("limit_key", "c" * 1025),
         ("max_attempts", 0),
     ],
 )
 async def test_out_of_range_values_are_rejected_by_constraints(conn, column, value):
-    row = {"type": "t", "key": None, "concurrency_key": None, "max_attempts": 1, column: value}
+    row = {"type": "t", "key": None, "limit_key": None, "max_attempts": 1, column: value}
     with pytest.raises(psycopg.errors.CheckViolation):
         await conn.execute(
-            "INSERT INTO fronta.tasks (type, state, key, concurrency_key, input, max_attempts)"
-            " VALUES (%(type)s, 'queued', %(key)s, %(concurrency_key)s, '{}', %(max_attempts)s)",
+            "INSERT INTO fronta.tasks (type, state, key, limit_key, input, max_attempts)"
+            " VALUES (%(type)s, 'queued', %(key)s, %(limit_key)s, '{}', %(max_attempts)s)",
             row,
         )
 
@@ -119,7 +120,7 @@ async def test_init_applies_the_measured_index_design(conn):
 async def test_heartbeats_are_heap_only_updates(client, conn):
     await client.store.publish_types(conn, [sleep_task.spec])
     await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
-    [row] = await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=1)
+    [row] = (await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=1)).tasks
     await conn.execute("SELECT pg_stat_reset()")
     lease = (row.id, row.token)
     for _ in range(50):
@@ -134,22 +135,6 @@ async def test_heartbeats_are_heap_only_updates(client, conn):
         return updates >= 50 and hot >= 45
 
     await wait_until(counted, timeout=5)
-
-
-def test_composed_function_embeds_canonical_candidate_verbatim():
-
-    candidate = resources.files("fronta").joinpath("claim_candidate.sql").read_text()
-    names = {
-        "types": "p_types",
-        "skip": "v_skip",
-        "skip_keys": "v_skip_keys",
-        "skip_types": "v_skip_types",
-        "skip_key_types": "v_skip_key_types",
-        "count": "(v_cap - cardinality(v_ids))",
-    }
-    substituted = re.sub(r"%\((\w+)\)s", lambda m: names[m[1]], candidate)
-    assert substituted in postgres.schema_sql()
-    assert "{candidate}" not in postgres.schema_sql()
 
 
 @contextlib.asynccontextmanager

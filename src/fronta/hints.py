@@ -18,7 +18,12 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 _SEND_LIMIT_S = 5.0
-CHANNELS = {"task": "fronta_wake", "cancel": "fronta_cancel", "feed": "fronta_feed"}
+CHANNELS = {
+    "task": "fronta_wake",
+    "limit": "fronta_limit",
+    "cancel": "fronta_cancel",
+    "feed": "fronta_feed",
+}
 
 
 class Hints:

@@ -218,15 +218,15 @@ async def test_lost_claim_response_releases_orphans_without_using_an_attempt(
 
     async def lose_response(c, *args, **kwargs):
         rows = await original_claim(c, *args, **kwargs)
-        if rows and not lost:
-            lost.extend(r.id for r in rows)
+        if rows.tasks and not lost:
+            lost.extend(r.id for r in rows.tasks)
             await c.close()
             raise psycopg.OperationalError("committed claim response lost")
         return rows
 
     async def release(c, token):
         rows = await original_release(c, token)
-        released.extend(i for i, _, _ in rows)
+        released.extend(row.id for row in rows)
         return rows
 
     monkeypatch.setattr(client.store, "claim", lose_response)
@@ -249,15 +249,15 @@ async def test_the_release_of_a_claim_takes_only_its_own_tasks(client, conn):
         await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
 
     async def claim(count, token):
-        return await client.store.claim(conn, ["sleep"], "one", 30, count, token=token)
+        return (await client.store.claim(conn, ["sleep"], "one", 30, count, token=token)).tasks
 
     token = uuid4()
     (known,) = await claim(1, uuid4())
     lost = await claim(2, token)
     await client.store.request_cancel(conn, lost[1].id)
     assert await client.store.release_claim(conn, token) == [
-        (lost[0].id, "sleep", State.QUEUED),
-        (lost[1].id, "sleep", State.CANCELLED),
+        (lost[0].id, "sleep", State.QUEUED, None),
+        (lost[1].id, "sleep", State.CANCELLED, None),
     ]
     assert await client.store.release_claim(conn, token) == []
     assert (await client.get_task(known.id)).state is State.RUNNING
@@ -280,7 +280,7 @@ async def test_a_lost_claim_gives_back_exactly_its_own_tasks_with_any_clock(
 
     async def lose_the_third(c, *args, **kwargs):
         rows = await original(c, *args, **kwargs)
-        if rows and rows[0].id == 3 and not lost:
+        if rows.tasks and rows.tasks[0].id == 3 and not lost:
             lost.append(rows)
             await c.close()
             raise psycopg.OperationalError("committed claim response lost")
@@ -320,7 +320,7 @@ async def test_a_claim_that_commits_after_its_connection_was_lost_goes_back(
 
     async def commit_later(*args, **kwargs):
         async with await psycopg.AsyncConnection.connect(dsn) as other:
-            assert [r.id for r in await original(other, *args, **kwargs)] == [task_id]
+            assert [r.id for r in (await original(other, *args, **kwargs)).tasks] == [task_id]
             claimed.set()
             await asyncio.sleep(0.5)  # the block commits at its end
 
@@ -516,7 +516,7 @@ async def test_all_types_are_published_in_one_round_trip(client):
     answers = []
 
     async def hold(_request, answer):
-        if b"INSERT 0 " in answer:
+        if b"o_replaced" in answer:  # the columns of publish_types()
             answers.append(answer)
 
     async def handler(_ctx, _inp):

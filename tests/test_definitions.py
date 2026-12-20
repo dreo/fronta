@@ -32,7 +32,7 @@ def test_task_decorator_builds_a_definition_with_defaults():
     assert sleep_task.executor is Executor.ASYNCIO
     assert sleep_task.input_model is In
     assert sleep_task.output_model is Out
-    assert sleep_task.max_concurrency is sleep_task.max_concurrency_per_key is None
+    assert (sleep_task.limit, sleep_task.tags) == (None, ())
 
 
 @pytest.mark.parametrize("name", ["retries", "max_attempts", "attempt_timeout", "backoff"])
@@ -52,9 +52,9 @@ def test_process_task_carries_argv_and_sandbox():
     assert definition.handler is None
 
 
-@pytest.mark.parametrize("kwargs", [{"max_concurrency": 0}, {"max_concurrency_per_key": -1}])
-def test_invalid_limits_are_rejected(kwargs):
-    with pytest.raises(ValueError, match="must be"):
+@pytest.mark.parametrize("kwargs", [{"limit": ""}, {"tags": [""]}, {"tags": "web"}])
+def test_a_wrong_limit_name_or_tag_is_rejected(kwargs):
+    with pytest.raises(ValueError, match=r"limit|tag"):
         task("t", input=In, **kwargs)(sleep_task.handler)
 
 
@@ -71,7 +71,7 @@ def test_fingerprint_is_stable_and_changes_with_the_published_fields():
     spec = sleep_task.spec
     assert spec.fingerprint == sleep_task.spec.fingerprint
     assert len(spec.fingerprint) == 64
-    other = replace(spec, max_concurrency=1)
+    other = replace(spec, limit_name="service")
     assert other.fingerprint != spec.fingerprint
 
 
@@ -124,8 +124,7 @@ async def test_worker_start_publishes_schemas_and_limits(client, conn, run_worke
     assert rows["sleep"].input_schema == sleep_task.spec.input_schema
     assert rows["sleep"].output_schema == sleep_task.spec.output_schema
     assert rows["sleep"].fingerprint == sleep_task.spec.fingerprint
-    assert rows["limited"].max_concurrency == 2
-    assert rows["limited"].max_concurrency_per_key == 1
+    assert rows["limited"].limit_name == "service"
 
 
 async def test_same_name_different_fingerprint_last_writer_wins_with_a_warning(
@@ -134,7 +133,7 @@ async def test_same_name_different_fingerprint_last_writer_wins_with_a_warning(
     class Other(BaseModel):
         x: str
 
-    @task("sleep", input=Other, max_concurrency=9)
+    @task("sleep", input=Other, limit="other")
     async def other(ctx: Any, inp: Other) -> None:
         del ctx, inp
 
@@ -146,7 +145,7 @@ async def test_same_name_different_fingerprint_last_writer_wins_with_a_warning(
     row = await client.store.get_task_type(conn, "sleep")
     assert row is not None
     assert row.fingerprint == other.spec.fingerprint
-    assert row.max_concurrency == 9
+    assert row.limit_name == "other"
     assert any("last writer wins" in record.message for record in caplog.records)
 
 

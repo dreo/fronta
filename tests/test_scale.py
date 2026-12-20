@@ -13,9 +13,8 @@ from typing import Any
 import httpx
 import pytest
 import pytest_asyncio
-from psycopg import sql
 
-from fronta import Client, Settings, State, Worker, postgres, task
+from fronta import Client, Settings, State, Worker, task
 from fronta.model import TaskFilter
 from fronta.server import create_app
 from tests import workers
@@ -26,7 +25,7 @@ TOKEN = "stress-token"  # noqa: S105  # test fixture value
 
 BULK = """
 INSERT INTO fronta.tasks (type, state, input, priority, run_at, max_attempts, finished_at,
-    concurrency_key, token, lease_until)
+    limit_key, token, lease_until)
 SELECT %(type)s, %(state)s, '{}', (random() * %(priorities)s)::int,
        now() + make_interval(secs => %(offset_s)s + (random() * %(spread_s)s)::int),
        3,
@@ -67,11 +66,30 @@ async def timed_claims(client, conn, types, n):
     for _ in range(n):
         started = time.perf_counter()
         row = (
-            await client.store.claim(conn, types=types, worker="w", lease_s=30, count=1) or [None]
+            (await client.store.claim(conn, types=types, worker="w", lease_s=30, count=1)).tasks
+            or [None]
         )[0]
         durations.append(time.perf_counter() - started)
         assert row is not None
     return durations
+
+
+async def rows_read(conn, operation, calls=1):
+    """The rows that the last call reads. A backlog that it reads costs little time here."""
+    async with conn.transaction():
+        for left in reversed(range(calls)):
+            if left == 0:
+                before = await _rows_read(conn)
+            await operation()
+        return await _rows_read(conn) - before
+
+
+async def _rows_read(conn):
+    cur = await conn.execute(
+        "SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_xact_user_tables"
+        " WHERE relid = 'fronta.tasks'::regclass"
+    )
+    return (await cur.fetchone())[0]
 
 
 def fds() -> int:
@@ -83,36 +101,18 @@ def fds() -> int:
 
 
 async def test_claims_stay_fast_on_a_sixty_thousand_row_backlog(client, conn):
+    await client.set_limit("service", running=1000)
     await client.store.publish_types(conn, [sleep_task.spec])
     await client.store.publish_types(conn, [workers.limited_task.spec])
     await bulk(conn, "sleep", 40_000)
     await bulk(conn, "limited", 20_000)
     await conn.execute("ANALYZE fronta.tasks")
-    cur = await conn.execute(
-        sql.SQL("EXPLAIN (FORMAT JSON) ") + postgres._CANDIDATE,
-        {
-            "types": ["sleep", "limited"],
-            "skip": [],
-            "skip_keys": [],
-            "skip_types": [],
-            "skip_key_types": [],
-            "count": 1,
-        },
-    )
-    plan = (await cur.fetchone())[0][0]["Plan"]
 
-    def nodes(node):
-        yield node
-        for child in node.get("Plans", []):
-            yield from nodes(child)
+    async def claim():
+        claim = await client.store.claim(conn, ["sleep", "limited"], "w", 30, 10)
+        assert len(claim.tasks) == 10
 
-    assert any(n.get("Index Name") == "tasks_type_queue_idx" for n in nodes(plan))
-    # PostgreSQL may expose the inner alias in the global merge's sort key.
-    # It must sort only bounded candidates, never the whole per-type backlog.
-    sorts = [n for n in nodes(plan) if any("priority" in k for k in n.get("Sort Key", []))]
-    assert sorts
-    # The mutually exclusive head and per-type branches contribute estimates of 1 and 2.
-    assert all(n["Plan Rows"] <= 3 for n in sorts), plan
+    assert await rows_read(conn, claim) < 100
     durations = await timed_claims(client, conn, ["sleep", "limited"], 50)
     assert statistics.median(durations) < 0.05, statistics.median(durations)
     assert max(durations) < 0.5, max(durations)
@@ -121,31 +121,17 @@ async def test_claims_stay_fast_on_a_sixty_thousand_row_backlog(client, conn):
 @pytest.mark.parametrize("rows", [1_000, 40_000])
 async def test_an_idle_published_type_does_not_make_a_claim_read_the_backlog(client, conn, rows):
     """One probe for each type at every size: the planner picks other plans for small tables."""
+    await client.set_limit("service", running=2)
     await client.store.publish_types(conn, [sleep_task.spec])
     await client.store.publish_types(conn, [workers.limited_task.spec])  # nothing of it is queued
     await bulk(conn, "sleep", rows)
     await conn.execute("ANALYZE fronta.tasks")
-    cur = await conn.execute(
-        sql.SQL("EXPLAIN (ANALYZE, FORMAT JSON) ") + postgres._CANDIDATE,
-        {
-            "types": ["sleep"],
-            "skip": [],
-            "skip_keys": [],
-            "skip_types": [],
-            "skip_key_types": [],
-            "count": 10,
-        },
-    )
 
-    def rows_read(node):
-        own = node["Actual Rows"] + node.get("Rows Removed by Filter", 0)
-        if node.get("Relation Name") == "tasks" and own * node["Actual Loops"] > 0:
-            yield own * node["Actual Loops"]
-        for child in node.get("Plans", []):
-            yield from rows_read(child)
+    async def claim():
+        claim = await client.store.claim(conn, ["sleep", "limited"], "w", 30, 10)
+        assert len(claim.tasks) == 10
 
-    plan = (await cur.fetchone())[0][0]["Plan"]
-    assert sum(rows_read(plan)) < 100, plan
+    assert await rows_read(conn, claim) < 100
 
 
 async def test_claims_stay_fast_behind_thirty_thousand_higher_priority_tasks_due_later(
@@ -173,6 +159,7 @@ async def test_single_type_claims_skip_a_million_unrelated_higher_priority_rows(
     A generic queue scan, or a custom plan sorting all matching rows, was measured at roughly
     200 ms per claim here. The type-specific ordered path must avoid the unrelated backlog.
     """
+    await client.set_limit("service", running=2)
     await client.store.publish_types(conn, [sleep_task.spec])
     await client.store.publish_types(conn, [workers.limited_task.spec])
     await bulk(conn, "limited", 1_000_000, priorities=0)
@@ -342,16 +329,16 @@ async def test_limits_hold_under_a_burst_of_six_hundred_keyed_tasks(client, conn
         "keyed_burst",
         input=In,
         output=Out,
-        max_concurrency=8,
-        max_concurrency_per_key=1,
+        limit="burst",
     )
     async def keyed_burst(ctx: Any, inp: In) -> Out:
         return await workers._timed_sleep(ctx, inp)
 
+    await client.set_limit("burst", running=8, running_per_key=1)
     await client.store.publish_types(conn, [keyed_burst.spec])
     async with conn.cursor() as cur:
         await cur.executemany(
-            "INSERT INTO fronta.tasks (type, state, input, concurrency_key, max_attempts)"
+            "INSERT INTO fronta.tasks (type, state, input, limit_key, max_attempts)"
             " VALUES ('keyed_burst', 'queued', %s, %s, 3)",
             [
                 (f'{{"n": {i}, "sleep_s": 0.02, "key": "k{i % 30}"}}', f"k{i % 30}")
@@ -392,14 +379,23 @@ async def test_listing_and_pagination_stay_fast_on_a_hundred_thousand_row_table(
         "state": TaskFilter(state=State.FAILED, limit=200),
         "type+state": TaskFilter(type="limited", state=State.QUEUED, limit=200),
         "deep page": TaskFilter(state=State.SUCCEEDED, before=5_000, limit=200),
+        "succeeded behind a backlog": TaskFilter(state=State.SUCCEEDED, limit=200),
+        "type": TaskFilter(type="sleep", limit=200),
+        "deep page of a type": TaskFilter(type="sleep", before=5_000, limit=200),
         "key": TaskFilter(key="the-one", limit=200),
+        "rare: no failed task of the type": TaskFilter(type="limited", state=State.FAILED),
+        "rare: nothing runs": TaskFilter(state=State.RUNNING),
     }
     for name, flt in queries.items():
+
+        async def list_tasks(name=name, flt=flt):
+            rows = await client.store.list_tasks(conn, flt)
+            assert bool(rows) != name.startswith("rare"), name
+
         started = time.perf_counter()
-        rows = await client.store.list_tasks(conn, flt)
-        elapsed = time.perf_counter() - started
-        assert rows, name
-        assert elapsed < 0.1, (name, elapsed)
+        # From about the tenth call on, the plan of the prepared statement does not know the values.
+        assert await rows_read(conn, list_tasks, calls=12) <= 5 * flt.limit, name
+        assert time.perf_counter() - started < 1.2, name
     started = time.perf_counter()
     page = await stress_api.get("/tasks", params={"state": "queued", "limit": 200})
     assert page.status_code == 200
@@ -439,7 +435,7 @@ async def _own_connections_only(conn):
     return (await cur.fetchone())[0] == 0
 
 
-@task("keyed_scale", input=In, output=Out, max_concurrency_per_key=1)
+@task("keyed_scale", input=In, output=Out, limit="keyed")
 async def keyed_scale(ctx: Any, inp: In) -> Out:
     return await workers._timed_sleep(ctx, inp)
 
@@ -447,7 +443,8 @@ async def keyed_scale(ctx: Any, inp: In) -> Out:
 async def test_claims_stay_fast_behind_a_saturated_higher_priority_type(client, conn):
     """A saturated type's whole backlog sits ahead in the index: skipping it must not recount the
     running tasks for every rejected row (measured ~120 ms -> ~25 ms for 50k rows)."""
-    await client.store.publish_types(conn, [workers.limited_task.spec])  # max_concurrency 2
+    await client.set_limit("service", running=2)
+    await client.store.publish_types(conn, [workers.limited_task.spec])
     await client.store.publish_types(conn, [sleep_task.spec])
     await bulk(conn, "limited", 2, state="running")
     await bulk(conn, "limited", 30_000, priorities=0)
@@ -464,6 +461,7 @@ async def test_claims_stay_fast_behind_a_saturated_higher_priority_type(client, 
 
 async def test_claims_stay_fast_with_thousands_of_saturated_keys(client, conn):
     """Per-key saturation is one small hashed set per claim, however many keys are saturated."""
+    await client.set_limit("keyed", running_per_key=1)
     await client.store.publish_types(conn, [keyed_scale.spec])
     await bulk(conn, "keyed_scale", 2_000, state="running", keys=100_000)
     await bulk(conn, "keyed_scale", 20_000, keys=100_000)

@@ -41,14 +41,14 @@ async def test_ids_are_monotonic(client, conn):
 async def test_enqueue_stores_the_json_input_and_the_options(client, conn):
     await publish(client, conn, sleep_task)
     task_id = await client.enqueue(
-        sleep_task, In(n=7, key="k"), priority=3, concurrency_key="ck", retries=4
+        sleep_task, In(n=7, key="k"), priority=3, limit_key="ck", retries=4
     )
     row = await client.get_task(task_id)
     assert row is not None
     assert row.state is State.QUEUED
     assert row.input == {"n": 7, "sleep_s": 0.0, "key": "k"}
     assert row.priority == 3
-    assert row.concurrency_key == "ck"
+    assert row.limit_key == "ck"
     assert (row.attempt, row.max_attempts, row.reason) == (0, 5, None)
     assert row.token is None
 
@@ -91,8 +91,8 @@ async def test_oversized_key_and_type_are_rejected_before_the_insert(client, con
     await publish(client, conn, sleep_task)
     with pytest.raises(ValueError, match="key must be"):
         await client.enqueue(sleep_task, In(), key="k" * 1025)
-    with pytest.raises(ValueError, match="concurrency_key must be"):
-        await client.enqueue(sleep_task, In(), concurrency_key="")
+    with pytest.raises(ValueError, match="limit_key must be"):
+        await client.enqueue(sleep_task, In(), limit_key="")
     with pytest.raises(ValueError, match="name must be"):
         await client.store.enqueue(conn, NewTask("t" * 256, "{}"), notify=False)
 
@@ -163,7 +163,8 @@ async def test_dedupe_returns_the_existing_id_while_active_and_a_new_one_after_t
     first = await client.enqueue(sleep_task, In(n=1), key="k")
     assert await client.enqueue(sleep_task, In(n=2), key="k") == first
     row = (
-        await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=1) or [None]
+        (await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=1)).tasks
+        or [None]
     )[0]
     assert row is not None
     assert await client.enqueue(sleep_task, In(n=3), key="k") == first  # running still dedupes
@@ -207,7 +208,7 @@ async def test_priority_and_key_bounds_are_enforced_before_the_insert(client, co
         ({"retries": 1.5}, "retries"),
         ({"key": "é" * 513}, "key must be"),
         ({"key": "a\x00b"}, "NUL"),
-        ({"concurrency_key": "\udcff"}, "Unicode"),
+        ({"limit_key": "\udcff"}, "Unicode"),
     ]:
         with pytest.raises(InvalidInput, match=message):
             await client.enqueue(sleep_task, In(), **kwargs)

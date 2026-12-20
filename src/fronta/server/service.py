@@ -54,6 +54,20 @@ class Service:
         async with self.client.store.short() as tx:
             return [asdict(row) for row in await self.client.store.get_task_types(tx)]
 
+    async def set_paused(self, task_type: str, paused: bool) -> dict[str, bool]:
+        """Answers with the state of the type: a pause of one of its tags can still hold it."""
+        await self._task_type(task_type)  # a wrong name is an error here: nobody reads the log
+        await (self.client.pause if paused else self.client.resume)(task=task_type)
+        return {"paused": (await self._task_type(task_type)).paused}
+
+    async def _task_type(self, name: str) -> TaskTypeRow:
+        async with self.client.store.short() as tx:
+            row = await self.client.store.get_task_type(tx, name)
+        if row is None:
+            msg = f"unknown task type {name!r}"
+            raise UnknownTaskType(msg)
+        return row
+
     async def enqueue(  # noqa: PLR0913  # the operation's parameters, as specified
         self,
         task_type: str,
@@ -63,7 +77,7 @@ class Service:
         priority: int = 0,
         run_at: datetime | None = None,
         key: str | None = None,
-        concurrency_key: str | None = None,
+        limit_key: str | None = None,
         metadata: JSON = None,
     ) -> int:
         try:
@@ -79,15 +93,10 @@ class Service:
             priority=priority,
             run_at=run_at,
             key=key,
-            concurrency_key=concurrency_key,
+            limit_key=limit_key,
             metadata_json=encode_metadata(metadata, self.settings.progress_cap),
         )
-        async with self.client.store.short() as tx:
-            row = await self.client.store.get_task_type(tx, task_type)
-        if row is None:
-            msg = f"unknown task type {task_type!r}"
-            raise UnknownTaskType(msg)
-        self._validate(row, input)
+        self._validate(await self._task_type(task_type), input)
         return await self.client._enqueue(new)
 
     def _validate(self, row: TaskTypeRow, input: dict[str, Any]) -> None:

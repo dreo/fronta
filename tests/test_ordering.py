@@ -21,7 +21,7 @@ async def setup(client, conn, n=1, retries=2):
     ]
     rows = [
         (
-            await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=1)
+            (await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=1)).tasks
             or [None]
         )[0]
         for _ in ids
@@ -50,7 +50,7 @@ async def test_completion_before_reap_stands_and_reap_finds_nothing(client, conn
 async def test_reap_before_completion_rejects_the_stale_completion(client, conn):
     (row,) = await setup(client, conn)
     await expire(conn, row.id)
-    assert await client.store.reap(conn) == [(row.id, "sleep", State.QUEUED)]
+    assert await client.store.reap(conn) == [(row.id, "sleep", State.QUEUED, None)]
     assert not await settle(client, conn, row, "succeed", "1")
     assert await settle(client, conn, row, Reason.ERROR, "{}") is None
     assert await settle(client, conn, row, "release") is None
@@ -69,7 +69,8 @@ async def test_stale_writer_cannot_touch_the_replacement_attempt(client, conn):
     await expire(conn, first.id)
     await client.store.reap(conn)
     second = (
-        await client.store.claim(conn, types=["sleep"], worker="w2", lease_s=30, count=1) or [None]
+        (await client.store.claim(conn, types=["sleep"], worker="w2", lease_s=30, count=1)).tasks
+        or [None]
     )[0]
     assert second.id == first.id
     assert second.attempt == 2
@@ -127,7 +128,7 @@ async def test_reap_with_a_pending_cancel_cancels(client, conn):
     (row,) = await setup(client, conn)
     await client.store.request_cancel(conn, row.id)
     await expire(conn, row.id)
-    assert await client.store.reap(conn) == [(row.id, "sleep", State.CANCELLED)]
+    assert await client.store.reap(conn) == [(row.id, "sleep", State.CANCELLED, None)]
     final = await client.get_task(row.id)
     assert final.reason is Reason.CANCELLED
     assert "did not renew its lease" in final.error["message"]  # how the last attempt ended
@@ -136,7 +137,7 @@ async def test_reap_with_a_pending_cancel_cancels(client, conn):
 async def test_reap_exhausting_the_budget_fails_the_task(client, conn):
     (row,) = await setup(client, conn, retries=0)
     await expire(conn, row.id)
-    assert await client.store.reap(conn) == [(row.id, "sleep", State.FAILED)]
+    assert await client.store.reap(conn) == [(row.id, "sleep", State.FAILED, None)]
     final = await client.get_task(row.id)
     assert final.finished_at is not None
     assert final.reason is Reason.WORKER_LOST

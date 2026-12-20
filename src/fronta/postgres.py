@@ -12,8 +12,9 @@ import contextlib
 import json
 import logging
 import math
-import re
 import time
+from dataclasses import asdict
+from datetime import timedelta
 from importlib import resources
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, TypedDict
 from uuid import uuid4
@@ -32,30 +33,32 @@ from fronta.errors import (
     NotRequeueable,
     ResultSerializationError,
     TaskNotFound,
-    UnknownTaskType,
 )
 from fronta.hints import CHANNELS, Hints
 from fronta.model import (
     Applied,
+    Claim,
     Completion,
     Executor,
     Hint,
+    LimitRow,
+    Published,
     Reason,
     State,
     TaskEvent,
     TaskRow,
     TaskSummary,
     TaskTypeRow,
+    Waiting,
 )
 from fronta.silence import AnswerLimit
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable
-    from datetime import timedelta
     from uuid import UUID
 
     from fronta.config import Settings
-    from fronta.model import NewTask, TaskFilter, TaskTypeSpec
+    from fronta.model import NewLimit, NewTask, TaskFilter, TaskTypeSpec
 
 log = logging.getLogger(__name__)
 
@@ -63,8 +66,8 @@ type Conn = psycopg.AsyncConnection[Any]
 """Any connection. SQL that runs on a caller's connection must set its own row factory; Fronta's
 own connections return tuples."""
 
-SCHEMA_VERSION = 3
-"""Raise it with every change of `schema.sql` or the claim function. Clients require exactly it."""
+SCHEMA_VERSION = 4
+"""Raise it with every change of the tables or functions. Clients require exactly it."""
 
 _OTHER_SCHEMA = (
     "install the Fronta release that matches the database, or stop all clients, drop the schema"
@@ -84,20 +87,20 @@ class Backfill(TypedDict):
 
 
 _TASK_COLUMNS = (
-    "id", "type", "state", "reason", "priority", "key", "concurrency_key", "input", "result",
+    "id", "type", "state", "reason", "priority", "key", "limit_key", "input", "result",
     "error", "progress", "attempt", "max_attempts", "token", "lease_until", "worker",
     "cancel_requested_at", "created_at", "run_at", "started_at", "finished_at", "metadata",
 )  # fmt: skip
 
 _SUMMARY_COLUMNS = (
-    "id", "type", "state", "reason", "priority", "key", "concurrency_key", "attempt",
+    "id", "type", "state", "reason", "priority", "key", "limit_key", "attempt",
     "max_attempts", "worker", "cancel_requested_at", "created_at", "run_at", "started_at",
     "finished_at",
 )  # fmt: skip
 
 _TASK_TYPE_COLUMNS = (
-    "name", "executor", "input_schema", "output_schema", "max_concurrency",
-    "max_concurrency_per_key", "fingerprint", "updated_at", "paused",
+    "name", "executor", "input_schema", "output_schema", "tags", "limit_name", "paused",
+    "fingerprint", "updated_at",
 )  # fmt: skip
 
 
@@ -135,9 +138,9 @@ def _with_events(query: sql.SQL | sql.Composed, columns: str, *, where: str = ""
 
 
 _INSERT = sql.SQL("""
-INSERT INTO fronta.tasks (type, state, priority, key, concurrency_key, input, max_attempts, run_at,
+INSERT INTO fronta.tasks (type, state, priority, key, limit_key, input, max_attempts, run_at,
     metadata)
-VALUES (%(type)s, 'queued', %(priority)s, %(key)s, %(concurrency_key)s, %(input)s::jsonb,
+VALUES (%(type)s, 'queued', %(priority)s, %(key)s, %(limit_key)s, %(input)s::jsonb,
     %(max_attempts)s, coalesce(%(run_at)s, now()), %(metadata)s::jsonb)
 ON CONFLICT (type, key) WHERE key IS NOT NULL AND state IN ('queued', 'running') DO NOTHING
 RETURNING id, type, state, attempt, reason
@@ -152,8 +155,6 @@ SELECT id FROM fronta.tasks
 WHERE type = %(type)s AND key = %(key)s AND state IN ('queued', 'running')
 """)
 
-# Shared by the server-side claim function and the benchmark EXPLAINs.
-_CANDIDATE = sql.SQL(resources.files("fronta").joinpath("claim_candidate.sql").read_text())
 _CLAIM = sql.SQL("""
 SELECT {cols} FROM fronta.claim(
     %(types)s::text[], %(worker)s::text, %(lease_s)s::float8, %(deadline_s)s::float8,
@@ -161,8 +162,12 @@ SELECT {cols} FROM fronta.claim(
 """).format(cols=_columns(_TASK_COLUMNS))
 
 
+def _resource(name: str) -> str:
+    return resources.files("fronta").joinpath(name).read_text()
+
+
 def _completion_statement(outcomes: str) -> sql.Composed:
-    return sql.SQL(resources.files("fronta").joinpath("complete.sql").read_text()).format(
+    return sql.SQL(_resource("complete.sql")).format(
         outcomes=sql.SQL(outcomes),
         backoff=sql.SQL(_BACKOFF),
         published=sql.SQL(_PUBLISHED),
@@ -176,12 +181,12 @@ _COMPLETE = _completion_statement("""
 _AWAIT_CLAIM = "SELECT pg_advisory_xact_lock(hashtextextended(%(token)s::text, 0))"
 _RELEASE_CLAIM = _completion_statement("""
     SELECT id, token, 'release' AS kind, NULL AS reason, NULL AS data FROM fronta.tasks
-    WHERE token = %(token)s AND state = 'running'
+    WHERE token = %(token)s AND state = 'running' AND state <> 'succeeded'
 """)
 _REAP = _completion_statement("""
     SELECT id, token, 'fail' AS kind, 'worker_lost' AS reason, jsonb_build_object('message',
         'worker ' || worker || ' did not renew its lease; perhaps the handler ran')::text AS data
-    FROM fronta.tasks WHERE state = 'running' AND lease_until < now()
+    FROM fronta.tasks WHERE state = 'running' AND state <> 'succeeded' AND lease_until < now()
     ORDER BY lease_until LIMIT %(limit)s FOR UPDATE SKIP LOCKED
 """)
 
@@ -220,7 +225,7 @@ _REQUEST_CANCEL = _with_events(_REQUEST_CANCEL, "state", where=" WHERE a.state =
 
 _REQUEUE = _with_events(
     sql.SQL("""
-UPDATE fronta.tasks SET state = 'queued', reason = NULL, run_at = now(),
+UPDATE fronta.tasks SET state = 'queued', parked = false, reason = NULL, run_at = now(),
     max_attempts = attempt + 1, cancel_requested_at = NULL, finished_at = NULL
 WHERE id = %(id)s AND state IN ('failed', 'cancelled')
 RETURNING id, type, state, attempt, reason
@@ -231,9 +236,11 @@ RETURNING id, type, state, attempt, reason
 _STATS = sql.SQL("""
 SELECT jsonb_build_object(
     'types', coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY x.type) FROM (
-        SELECT ty.name AS type,
+        SELECT ty.name AS type, ty.tags, ty.limit_name AS limit,
+            fronta.blocked(ty) AS waiting,  -- why its due tasks cannot start now
             count(t.id) FILTER (WHERE t.state='queued' AND t.run_at <= now()) AS queued_due,
             count(t.id) FILTER (WHERE t.state='queued' AND t.run_at > now()) AS queued_scheduled,
+            count(t.id) FILTER (WHERE t.parked AND t.state='queued') AS queued_parked,
             count(t.id) FILTER (WHERE t.state='running') AS running,
             extract(epoch FROM now() - min(t.run_at) FILTER (
                 WHERE t.state='queued' AND t.run_at <= now())) AS oldest_due_age_s
@@ -255,7 +262,7 @@ WITH ins AS (
     SELECT %(name)s, t.id, t.type, t.state, t.attempt,
         CASE WHEN t.state <> 'running' THEN t.reason END
     FROM fronta.tasks t
-    WHERE t.state = %(state)s AND t.id > %(after)s
+    WHERE {state} AND t.id > %(after)s
       AND (%(types)s::text[] IS NULL OR t.type = ANY(%(types)s::text[]))
       AND (%(since)s::timestamptz IS NULL OR t.finished_at >= %(since)s)
     ORDER BY t.id LIMIT %(limit)s RETURNING task_id)
@@ -290,24 +297,60 @@ ON CONFLICT (name) DO UPDATE SET states = EXCLUDED.states, types = EXCLUDED.type
 RETURNING generation, backfill
 """)
 
-_PUBLISH = sql.SQL("""
-INSERT INTO fronta.task_types (name, executor, input_schema, output_schema,
-    max_concurrency, max_concurrency_per_key, fingerprint, updated_at)
-SELECT t.name, t.executor, t.input_schema::jsonb, t.output_schema::jsonb,
-    t.max_concurrency, t.max_concurrency_per_key, t.fingerprint, now()
-FROM unnest(%(name)s::text[], %(executor)s::text[], %(input_schema)s::text[],
-    %(output_schema)s::text[], %(max_concurrency)s::integer[],
-    %(max_concurrency_per_key)s::integer[], %(fingerprint)s::text[])
-    AS t(name, executor, input_schema, output_schema, max_concurrency, max_concurrency_per_key,
-        fingerprint)
-ORDER BY t.name  -- one order of the row locks for all workers
-ON CONFLICT (name) DO UPDATE SET
-    executor = EXCLUDED.executor, input_schema = EXCLUDED.input_schema,
-    output_schema = EXCLUDED.output_schema, max_concurrency = EXCLUDED.max_concurrency,
-    max_concurrency_per_key = EXCLUDED.max_concurrency_per_key,
-    fingerprint = EXCLUDED.fingerprint, updated_at = now()
-RETURNING name,
-    (SELECT t.fingerprint FROM fronta.task_types t WHERE t.name = fronta.task_types.name)
+_SET_PAUSED = sql.SQL("""
+UPDATE fronta.task_types ty SET paused = fronta.is_paused(ty.name, ty.tags)
+WHERE CASE %(kind)s WHEN 'task' THEN ty.name = %(name)s ELSE %(name)s = ANY(ty.tags) END
+RETURNING ty.name, ty.paused
+""")
+
+_SET_LIMIT = sql.SQL("""
+INSERT INTO fronta.limits (name, rate, per_s, burst, running, running_per_key)
+VALUES (%(name)s, %(rate)s, %(per_s)s, %(burst)s, %(running)s, %(running_per_key)s)
+ON CONFLICT (name) DO UPDATE SET rate = EXCLUDED.rate, per_s = EXCLUDED.per_s,
+    burst = EXCLUDED.burst, running = EXCLUDED.running,
+    running_per_key = EXCLUDED.running_per_key, updated_at = now()
+""")
+_LIMITS = sql.SQL("""
+SELECT name, rate, per_s, burst, running, running_per_key, updated_at FROM fronta.limits
+ORDER BY name
+""")
+
+_UNPARK_UNLIMITED = sql.SQL("""
+WITH returned AS (
+    UPDATE fronta.tasks SET parked = false WHERE id = ANY(ARRAY(
+        SELECT q.id
+        FROM fronta.task_types ty LEFT JOIN fronta.limits l ON l.name = ty.limit_name
+        CROSS JOIN LATERAL (
+            SELECT q.id FROM fronta.tasks q
+            WHERE q.type = ty.name AND q.state = 'queued' AND q.parked
+            ORDER BY q.limit_key LIMIT 1000 FOR UPDATE SKIP LOCKED) q
+        WHERE l.running_per_key IS NULL LIMIT 1000))
+    RETURNING type)
+SELECT type, count(*) FROM returned GROUP BY type
+""")
+_REPAIR_CLOCK = (
+    "UPDATE fronta.limits SET empty_at = clock_timestamp() WHERE empty_at > clock_timestamp()"
+)
+_FREE_KEYS = sql.SQL("""
+WITH RECURSIVE parked(type, limit_key) AS (  -- one index step for each key, however many tasks
+    (SELECT type, limit_key FROM fronta.tasks WHERE state = 'queued' AND parked
+        ORDER BY type, limit_key LIMIT 1)
+    UNION ALL
+    SELECT n.type, n.limit_key FROM parked p CROSS JOIN LATERAL (
+        SELECT t.type, t.limit_key FROM fronta.tasks t WHERE t.state = 'queued' AND t.parked
+            AND (t.type, t.limit_key) > (p.type, p.limit_key)
+        ORDER BY t.type, t.limit_key LIMIT 1) n
+), busy AS MATERIALIZED (
+    SELECT ty.limit_name, t.limit_key, count(*) AS n
+    FROM fronta.tasks t JOIN fronta.task_types ty ON ty.name = t.type
+    WHERE t.state = 'running' AND t.limit_key IS NOT NULL GROUP BY ty.limit_name, t.limit_key
+)
+SELECT min(p.type), p.limit_key  -- one type is enough: unpark() looks at all types of the limit
+FROM parked p JOIN fronta.task_types ty ON ty.name = p.type
+    JOIN fronta.limits l ON l.name = ty.limit_name
+    LEFT JOIN busy b ON b.limit_name = l.name AND b.limit_key = p.limit_key
+WHERE coalesce(b.n, 0) < l.running_per_key
+GROUP BY l.name, p.limit_key
 """)
 
 _GET_TASK_TYPES = sql.SQL("SELECT {cols} FROM fronta.task_types ORDER BY name").format(
@@ -316,12 +359,46 @@ _GET_TASK_TYPES = sql.SQL("SELECT {cols} FROM fronta.task_types ORDER BY name").
 _GET_TASK_TYPE = sql.SQL("SELECT {cols} FROM fronta.task_types WHERE name = %(name)s").format(
     cols=_columns(_TASK_TYPE_COLUMNS)
 )
-_GET_TASK = sql.SQL("SELECT {cols} FROM fronta.tasks WHERE id = %(id)s").format(
-    cols=_columns(_TASK_COLUMNS)
-)
+_GET_TASK = sql.SQL(
+    "SELECT {cols}, fronta.waiting(t) AS waiting FROM fronta.tasks t WHERE id = %(id)s"
+).format(cols=_columns(_TASK_COLUMNS))
 _LIST_TASKS = sql.SQL(
     "SELECT {cols} FROM fronta.tasks WHERE {conditions} ORDER BY id DESC LIMIT %(limit)s"
 )
+# The newest tasks of a state as one range of an index with the order (state, id). With
+# `state = ... ORDER BY id`, the planner can walk the primary key, and then it reads all newer tasks
+# of other states, or the whole table when the state has no task. `state >=` ends the range.
+_LIST_STATE = sql.SQL("""
+SELECT {cols} FROM fronta.tasks t
+WHERE {range} AND t.state >= {state}
+    AND (t.state, t.id) < ({state}, coalesce(%(before)s, 9223372036854775807))
+ORDER BY t.state DESC, t.id DESC LIMIT %(limit)s
+""")
+_LIST_STATE_OF_ALL_TYPES = _LIST_STATE.format(
+    cols=_columns(_SUMMARY_COLUMNS),
+    range=sql.SQL("t.state <> 'succeeded'"),
+    state=sql.SQL("%(state)s"),
+)
+# Merges one such range for each type and state.
+_LIST_RANGES = sql.SQL("""
+SELECT t.* FROM (
+    SELECT %(type)s::text UNION ALL SELECT name FROM fronta.task_types WHERE %(type)s::text IS NULL
+) ty(type) CROSS JOIN unnest(%(states)s::text[]) s(state) CROSS JOIN LATERAL (
+    {one_range}
+) t ORDER BY t.id DESC LIMIT %(limit)s
+""").format(
+    one_range=_LIST_STATE.format(
+        cols=_columns(_SUMMARY_COLUMNS),
+        range=sql.SQL("t.type = ty.type"),
+        state=sql.SQL("s.state"),
+    )
+)
+
+
+def _in_state(state: str) -> sql.SQL:
+    """The index of the states is partial, and a prepared statement knows only its text."""
+    partial = "" if state == State.SUCCEEDED else " AND state <> 'succeeded'"
+    return sql.SQL("state = %(state)s" + partial)
 
 
 def _reason(value: str | None) -> Reason | None:
@@ -329,7 +406,15 @@ def _reason(value: str | None) -> Reason | None:
 
 
 def _task(rec: dict[str, Any]) -> TaskRow:
-    return TaskRow(**{**rec, "state": State(rec["state"]), "reason": _reason(rec["reason"])})
+    waiting = rec.get("waiting")  # only `get_task` asks for it
+    return TaskRow(
+        **{
+            **rec,
+            "state": State(rec["state"]),
+            "reason": _reason(rec["reason"]),
+            "waiting": None if waiting is None else Waiting(waiting),
+        }
+    )
 
 
 def _summary(rec: dict[str, Any]) -> TaskSummary:
@@ -340,8 +425,8 @@ def _task_type(rec: dict[str, Any]) -> TaskTypeRow:
     return TaskTypeRow(**{**rec, "executor": Executor(rec["executor"])})
 
 
-def _applied(records: list[tuple[int, str, str]]) -> list[Applied]:
-    return [Applied(task_id, task_type, State(state)) for task_id, task_type, state in records]
+def _applied(records: list[tuple[int, str, str, str | None]]) -> list[Applied]:
+    return [Applied(id, type, State(state), limit) for id, type, state, limit in records]
 
 
 def _refused(completion: Completion, exc: psycopg.DataError) -> Completion:
@@ -374,31 +459,31 @@ async def _require_transaction(conn: Conn) -> None:
         raise psycopg.errors.InFailedSqlTransaction(msg)
 
 
-def candidate_sql() -> str:
-    names = {
-        "types": "p_types",
-        "skip": "v_skip",
-        "skip_keys": "v_skip_keys",
-        "skip_types": "v_skip_types",
-        "skip_key_types": "v_skip_key_types",
-        "count": "(v_cap - cardinality(v_ids))",
-    }
-    return re.sub(r"%\((\w+)\)s", lambda match: names[match[1]], _CANDIDATE.as_string())
+# One index step for each priority that the type uses, highest first. A claim reads one range of due
+# tasks for each, so scheduled tasks of a higher priority cost it nothing.
+_PRIORITIES = """priorities(priority) AS (
+    (SELECT t.priority FROM fronta.tasks t
+        WHERE t.type = ty.name AND t.state = 'queued' AND NOT t.parked
+        ORDER BY t.priority DESC LIMIT 1)
+    UNION ALL
+    SELECT (SELECT t.priority FROM fronta.tasks t
+        WHERE t.type = ty.name AND t.state = 'queued' AND NOT t.parked AND t.priority < p.priority
+        ORDER BY t.priority DESC LIMIT 1)
+    FROM priorities p WHERE p.priority IS NOT NULL)"""
 
 
 def schema_sql() -> str:
-    ddl = resources.files("fronta").joinpath("schema.sql").read_text()
-    function = resources.files("fronta").joinpath("claim.sql").read_text()
-    function = function.replace("{candidate}", candidate_sql()).replace("{published}", _PUBLISHED)
-    return (
-        ddl.replace("{version}", str(SCHEMA_VERSION)).replace("{advice}", _OTHER_SCHEMA)
-        + "\n"
-        + function
-        + "\n"
-        "INSERT INTO fronta.meta (key, value) "
-        f"VALUES ('schema_version', '{SCHEMA_VERSION}') "
-        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;\n"
-    )
+    """The complete DDL. It can run again on a database that has this version."""
+    parts = {
+        "{version}": str(SCHEMA_VERSION),
+        "{advice}": _OTHER_SCHEMA,
+        "{priorities}": _PRIORITIES,
+        "{published}": _PUBLISHED,
+    }
+    ddl = "\n".join(_resource(name) for name in ("schema.sql", "limits.sql", "claim.sql"))
+    for placeholder, text in parts.items():
+        ddl = ddl.replace(placeholder, text)
+    return ddl
 
 
 async def init_schema(conn: Conn) -> None:
@@ -454,6 +539,12 @@ class PostgresStore:
     def _pool(
         self, name: str, max_size: int, timeout_s: float | None = None
     ) -> AsyncConnectionPool[Any]:
+        kwargs = self._connection_kwargs(name, timeout_s)
+        if name != "fronta-transaction":  # there, the application runs its own SQL
+            # Every statement of Fronta reads a short part of an index. A plan made while the table
+            # was empty would read all of it: 200 ms for a claim after 200,000 new tasks,
+            # until the next ANALYZE. And JIT needs 25 ms before such a statement can begin.
+            kwargs["options"] += " -c enable_seqscan=off -c jit=off"
         return AsyncConnectionPool(
             self._dsn,
             min_size=1,
@@ -463,7 +554,7 @@ class PostgresStore:
             # The pause between two tries doubles until this time is over, then the next user starts
             # a new series. With the default (5 min), an outage of 20 s ends a lease of 30 s.
             reconnect_timeout=self.settings.connect_timeout_s,
-            kwargs=self._connection_kwargs(name, timeout_s),
+            kwargs=kwargs,
         )
 
     async def _connect(self, name: str) -> Conn:
@@ -580,8 +671,9 @@ class PostgresStore:
             self._open.hints.add(hints)
 
     async def listen(self, on_hint: Callable[[Hint], None]) -> None:
-        kinds: dict[str, Literal["task", "cancel"]] = {
+        kinds: dict[str, Literal["task", "limit", "cancel"]] = {
             CHANNELS["task"]: "task",
+            CHANNELS["limit"]: "limit",
             CHANNELS["cancel"]: "cancel",
         }
         while True:
@@ -604,7 +696,7 @@ class PostgresStore:
             "type": task.type,
             "priority": task.priority,
             "key": task.key,
-            "concurrency_key": task.concurrency_key,
+            "limit_key": task.limit_key,
             "input": task.input_json,
             "max_attempts": 1 + task.retries,
             "run_at": task.run_at,
@@ -640,8 +732,7 @@ class PostgresStore:
         count: int,
         *,
         token: UUID | None = None,
-    ) -> list[TaskRow]:
-        """Claim bounded, globally ordered candidates across accepted types, skipping busy rows."""
+    ) -> Claim:
         params = {
             "types": types,
             "worker": worker,
@@ -652,7 +743,9 @@ class PostgresStore:
         }
         async with conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(_CLAIM, params, binary=True)
-            return [_task(rec) for rec in await cur.fetchall()]
+            rows = await cur.fetchall()
+        again = bool(rows) and rows[-1]["id"] is None
+        return Claim([_task(rec) for rec in (rows[:-1] if again else rows)], again)
 
     async def complete(self, conn: Conn, completions: list[Completion]) -> list[Applied]:
         if len(completions) > 256 or len({c.id for c in completions}) != len(completions):  # noqa: PLR2004
@@ -740,43 +833,46 @@ class PostgresStore:
             return None if rec is None else _task(rec)
 
     async def list_tasks(self, conn: Conn, flt: TaskFilter) -> list[TaskSummary]:
-        conditions = [sql.SQL("TRUE")]
-        params: dict[str, Any] = {"limit": flt.limit}
-        if flt.type is not None:
-            conditions.append(sql.SQL("type = %(type)s"))
-            params["type"] = flt.type
-        if flt.state is not None:
-            conditions.append(sql.SQL("state = %(state)s"))
-            params["state"] = flt.state.value
-        if flt.key is not None:
-            conditions.append(sql.SQL("key = %(key)s"))
-            params["key"] = flt.key
-        if flt.before is not None:
-            conditions.append(sql.SQL("id < %(before)s"))
-            params["before"] = flt.before
-        query = _LIST_TASKS.format(
-            cols=_columns(_SUMMARY_COLUMNS), conditions=sql.SQL(" AND ").join(conditions)
-        )
+        params: dict[str, Any] = asdict(flt)
+        if flt.key is not None or (flt.type is None and flt.state is None):
+            conditions = [sql.SQL("TRUE")] + [
+                sql.SQL(f"{name} = %({name})s")
+                for name in ("type", "state", "key")
+                if params[name] is not None
+            ]
+            if flt.before is not None:
+                conditions.append(sql.SQL("id < %(before)s"))
+            query = _LIST_TASKS.format(
+                cols=_columns(_SUMMARY_COLUMNS), conditions=sql.SQL(" AND ").join(conditions)
+            )
+        elif flt.type is None and flt.state != State.SUCCEEDED:
+            query = _LIST_STATE_OF_ALL_TYPES
+        else:
+            query = _LIST_RANGES
+            params["states"] = list(State) if flt.state is None else [flt.state]
         async with conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(query, params)
             return [_summary(rec) for rec in await cur.fetchall()]
 
     # ------------------------------------------------------------------ operation
 
-    async def publish_types(self, conn: Conn, specs: list[TaskTypeSpec]) -> dict[str, str]:
-        params = {
-            "name": [s.name for s in specs],
-            "executor": [s.executor.value for s in specs],
-            "input_schema": [json.dumps(s.input_schema) for s in specs],
-            "output_schema": [
-                None if s.output_schema is None else json.dumps(s.output_schema) for s in specs
-            ],
-            "max_concurrency": [s.max_concurrency for s in specs],
-            "max_concurrency_per_key": [s.max_concurrency_per_key for s in specs],
-            "fingerprint": [s.fingerprint for s in specs],
-        }
-        published = await (await conn.execute(_PUBLISH, params)).fetchall()
-        return {name: previous for name, previous in published if previous is not None}
+    async def publish_types(self, conn: Conn, specs: list[TaskTypeSpec]) -> list[Published]:
+        types = [
+            {
+                "name": s.name,
+                "executor": s.executor.value,
+                "input_schema": s.input_schema,
+                "output_schema": s.output_schema,
+                "tags": s.tags,
+                "limit_name": s.limit_name,
+                "fingerprint": s.fingerprint,
+            }
+            for s in specs
+        ]
+        cur = await conn.execute(
+            "SELECT * FROM fronta.publish_types(%s::jsonb)", (json.dumps(types),)
+        )
+        return [Published(*rec) for rec in await cur.fetchall()]
 
     async def get_task_types(self, conn: Conn) -> list[TaskTypeRow]:
         async with conn.cursor(row_factory=dict_row) as cur:
@@ -789,12 +885,49 @@ class PostgresStore:
             rec = await cur.fetchone()
             return None if rec is None else _task_type(rec)
 
-    async def set_paused(self, conn: Conn, task_type: str, paused: bool) -> None:
-        cur = await conn.execute(
-            "UPDATE fronta.task_types SET paused = %s WHERE name = %s", (paused, task_type)
+    async def set_paused(
+        self, conn: Conn, kind: Literal["task", "tag"], name: str, paused: bool
+    ) -> dict[str, bool]:
+        change = (
+            "INSERT INTO fronta.pauses (kind, name) VALUES (%s, %s) ON CONFLICT DO NOTHING"
+            if paused
+            else "DELETE FROM fronta.pauses WHERE kind = %s AND name = %s"
         )
-        if cur.rowcount == 0:
-            raise UnknownTaskType(f"unknown task type {task_type!r}")
+        async with conn.transaction():
+            await conn.execute("LOCK TABLE fronta.pauses IN SHARE ROW EXCLUSIVE MODE")
+            await conn.execute(change, (kind, name))
+            # It waits for the claims that have locked one of these types.
+            cur = await conn.execute(_SET_PAUSED, {"kind": kind, "name": name})
+            return dict(await cur.fetchall())
+
+    async def set_limit(self, conn: Conn, limit: NewLimit) -> None:
+        params = {
+            "name": limit.name,
+            "rate": limit.rate,
+            "per_s": limit.per.total_seconds(),
+            "burst": limit.burst,
+            "running": limit.running,
+            "running_per_key": limit.running_per_key,
+        }
+        await conn.execute(_SET_LIMIT, params)
+
+    async def limits(self, conn: Conn) -> list[LimitRow]:
+        return [
+            LimitRow(name, rate, timedelta(seconds=per_s), *numbers)
+            for name, rate, per_s, *numbers in await (await conn.execute(_LIMITS)).fetchall()
+        ]
+
+    async def unpark_unlimited(self, conn: Conn) -> dict[str, int]:
+        return dict(await (await conn.execute(_UNPARK_UNLIMITED)).fetchall())
+
+    async def check_limits(self, conn: Conn) -> list[tuple[str, str]]:
+        await conn.execute(_REPAIR_CLOCK)
+        return await (await conn.execute(_FREE_KEYS)).fetchall()
+
+    async def unpark(self, conn: Conn, keys: list[tuple[str, str]]) -> dict[str, int]:
+        types, limit_keys = [type for type, _ in keys], [key for _, key in keys]
+        cur = await conn.execute("SELECT * FROM fronta.unpark(%s, %s)", (types, limit_keys))
+        return dict(await cur.fetchall())
 
     async def stats(self, conn: Conn) -> dict[str, Any]:
         row = await (await conn.execute(_STATS)).fetchone()
@@ -964,7 +1097,7 @@ class PostgresStore:
                 after = pending[state]
                 inserted = await (
                     await conn.execute(
-                        _BACKFILL,
+                        _BACKFILL.format(state=_in_state(state)),
                         {
                             "name": name,
                             "state": state,

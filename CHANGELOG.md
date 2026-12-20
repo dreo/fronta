@@ -8,7 +8,7 @@ follow each release's database initialization instructions.
 
 ## [Unreleased]
 
-The schema version is now 3 and there is no migration from an older one: let the old workers empty
+The schema version is now 4 and there is no migration from an older one: let the old workers empty
 the queue, stop all old clients, drop the schema `fronta` (or take a new database) and run
 `fronta db init`. [Procedure](REFERENCE.md#initialization-and-upgrades).
 
@@ -17,7 +17,7 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - `fronta.Client(dsn)`: everything goes through one object for one database, and nothing is global.
   Two clients for two databases can live in one process. `async with client:` (or `open()` and
   `close()`), `init`, `enqueue`, `transaction`, `bind`, `get_task`, `list_tasks`, `cancel`, `requeue`,
-  `pause(task=)`, `resume(task=)`, `stats`, `subscribe` and `unsubscribe`.
+  `pause`, `resume`, `set_limit`, `limits`, `stats`, `subscribe` and `unsubscribe`.
 - `client.transaction()` commits tasks and your own SQL together without a connection of your own. It
   commits or raises: also when your code has caught the error of a failed statement.
 - `batch.enqueue()` adds tasks to the transaction of a feed batch.
@@ -25,6 +25,15 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - `retries=` on every enqueue call (Python, REST, MCP, dashboard). A task starts at most `1 + retries`
   times, plus once for each `requeue`. The default is 0: a task never starts twice, also not after a
   shutdown or the loss of its worker.
+- Limits: a task type names one with `limit=`, several types can share it, and `client.set_limit(name,
+  rate=, per=, burst=, running=, running_per_key=)` or `fronta limit set` gives its numbers. New are the
+  rate, and a change while the tasks wait. Many waiting tasks of one `limit_key` no longer slow down the
+  claims. `client.limits()` and `fronta limit list` show all limits. Tasks wait until their limit is set.
+- Tags: `tags=[...]` of a task type, and `client.pause(tag=)`. After a pause has returned, no worker
+  starts such a task, also of a type that a worker publishes later.
+- `fronta pause` and `fronta resume`, each with `--task` or `--tag`.
+- `waiting` in `get_task` and `stats()` says why a task does not start: `scheduled`, `paused`,
+  `limit_not_set`, `key_limit`, `parallel_limit` or `rate_limit`.
 - `reason` says why the last attempt ended: `error`, `non_retryable`, `invalid_input`,
   `invalid_result`, `timeout`, `shutdown`, `worker_lost` or `cancelled`. It is in `get_task`,
   `list_tasks`, events, REST, MCP, the dashboard and the column `fronta.tasks.reason`.
@@ -82,8 +91,11 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   task that was claimed but not started still goes back, and no longer counts as an attempt.
 - A retry after `shutdown` or `worker_lost` starts at once, without the backoff.
 - `requeue` permits exactly one more start, without retries.
-- The task types of `GET /api/v1/task-types` and `list_task_types` have `max_concurrency` and
-  `max_concurrency_per_key` in place of `policy`.
+- The task types of `GET /api/v1/task-types` and `list_task_types` have `tags` and `limit_name` in place
+  of `policy`, and the task types of `stats()` have also `tags`, `limit`, `waiting` and `queued_parked`.
+- `pause` and `resume` accept a name that no worker has published yet, with a warning in the log.
+- `POST /api/v1/tasks` refuses unknown fields with 422. Before, it ignored them.
+- A list by type, or of succeeded tasks, stays fast with a million tasks in other states.
 - `Worker(client, tasks, *, lifespan=None)` and `fronta.server.create_app(client)` take a client in
   place of `settings`. In a handler, `ctx.client` replaces `ctx.enqueue`.
 - `application_name` is `fronta-client` in place of `fronta-worker`, `fronta-server` and `fronta-sdk`.
@@ -112,6 +124,14 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   | `@task(..., backoff=Backoff(...))` | `FRONTA_BACKOFF_S` of the worker; factor 2, at most one hour |
   | `failures` | `attempt` (starts so far) and `max_attempts` |
   | the error types `AttemptTimeout` and `LeaseExpired` | the reasons `timeout` and `worker_lost` |
+
+- The limits of the task definition, with their columns:
+
+  | Before | Now |
+  |---|---|
+  | `@task(..., max_concurrency=4)` | `@task(..., limit="name")` and `set_limit("name", running=4)` |
+  | `@task(..., max_concurrency_per_key=2)` | the same, with `running_per_key=2` |
+  | `concurrency_key=` of an enqueue call (Python, REST, MCP) | `limit_key=` |
 
 - `fronta db init --prune` and versioned claim functions (`claim_v1` is now `claim`): they served
   mixed-version operation, which is not supported.

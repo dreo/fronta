@@ -28,12 +28,9 @@ def payload_text(config):
 
 
 def definition(config, name="stress"):
-    @task(
-        name,
-        input=Input,
-        max_concurrency=config.get("type_limit"),
-        max_concurrency_per_key=config.get("key_limit"),
-    )
+    limited = config.get("type_limit") or config.get("key_limit")
+
+    @task(name, input=Input, limit=name if limited else None)
     async def handler(ctx, inp):
         for step in range(config.get("progress", 0)):
             await ctx.progress({"step": step})
@@ -71,16 +68,16 @@ async def main():
             async def wrapped(*args, **kwargs):
                 begin = time.monotonic()
                 result = await fn(*args, **kwargs)
+                count = int(bool(result))
                 if operation in ("claim", "complete", "renew"):
-                    batch_sizes[operation].append(len(result))
+                    count = len(result.tasks if operation == "claim" else result)
+                    batch_sizes[operation].append(count)
                 observations[operation].append(
                     [
                         begin,
                         time.monotonic() - begin,
-                        bool(result) if operation == "claim" else True,
-                        len(result)
-                        if operation in ("claim", "complete", "renew")
-                        else int(bool(result)),
+                        count > 0 if operation == "claim" else True,
+                        count,
                     ]
                 )
                 return result

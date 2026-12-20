@@ -9,7 +9,7 @@ DECLARE existing text;
 BEGIN
     SELECT string_agg(format('%I.%I', n.nspname, c.relname), ', ' ORDER BY c.oid) INTO existing
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = 'fronta' AND c.relname IN ('meta', 'task_types', 'tasks', 'subscriptions', 'events')
+    WHERE n.nspname = 'fronta' AND c.relname IN ('meta', 'limits', 'pauses', 'task_types', 'tasks', 'subscriptions', 'events')
       AND c.relkind = 'r';
     IF existing IS NULL THEN RETURN; END IF;
     LOOP
@@ -41,17 +41,37 @@ $fronta$;
 
 CREATE TABLE IF NOT EXISTS fronta.meta (key text PRIMARY KEY, value text NOT NULL);
 
-CREATE TABLE IF NOT EXISTS fronta.task_types (
-    name                    text PRIMARY KEY CHECK (octet_length(name) BETWEEN 1 AND 255),
-    executor                text NOT NULL CHECK (executor IN ('asyncio', 'process')),
-    input_schema            jsonb NOT NULL,
-    output_schema           jsonb,                                           -- NULL = any JSON value
-    max_concurrency         integer CHECK (max_concurrency > 0),             -- authoritative limits,
-    max_concurrency_per_key integer CHECK (max_concurrency_per_key > 0),     -- enforced by the claim
-    paused                  boolean NOT NULL DEFAULT false,
-    fingerprint             text NOT NULL,
-    updated_at              timestamptz NOT NULL DEFAULT now()
+CREATE TABLE IF NOT EXISTS fronta.limits (
+    name            text PRIMARY KEY CHECK (octet_length(name) BETWEEN 1 AND 255),
+    rate            double precision CHECK (rate > 0),                       -- starts in `per_s` seconds
+    per_s           double precision NOT NULL CHECK (per_s > 0),
+    burst           integer CHECK (burst >= 1),                              -- set if `rate` is set
+    running         integer CHECK (running >= 1),                            -- tasks at once
+    running_per_key integer CHECK (running_per_key >= 1),                    -- tasks at once for each limit_key
+    empty_at        timestamptz NOT NULL DEFAULT '-infinity',                -- the bucket of `rate` was empty then
+    updated_at      timestamptz NOT NULL DEFAULT now()
+) WITH (fillfactor = 50);
+
+CREATE TABLE IF NOT EXISTS fronta.pauses (
+    kind       text NOT NULL CHECK (kind IN ('task', 'tag')),
+    name       text NOT NULL CHECK (octet_length(name) BETWEEN 1 AND 255),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (kind, name)
 );
+
+CREATE TABLE IF NOT EXISTS fronta.task_types (
+    name          text PRIMARY KEY CHECK (octet_length(name) BETWEEN 1 AND 255),
+    executor      text NOT NULL CHECK (executor IN ('asyncio', 'process')),
+    input_schema  jsonb NOT NULL,
+    output_schema jsonb,                                                     -- NULL = any JSON value
+    tags          text[] NOT NULL,
+    limit_name    text,                                                      -- its row in `limits` can be missing
+    paused        boolean NOT NULL,                                          -- derived from `pauses`
+    fingerprint   text NOT NULL,
+    updated_at    timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS task_types_limit_idx ON fronta.task_types (limit_name) WHERE limit_name IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS fronta.tasks (
     id                  bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -60,7 +80,7 @@ CREATE TABLE IF NOT EXISTS fronta.tasks (
     reason              text,                                                -- why the last attempt stopped
     priority            integer NOT NULL DEFAULT 0,
     key                 text CHECK (octet_length(key) BETWEEN 1 AND 1024),
-    concurrency_key     text CHECK (octet_length(concurrency_key) BETWEEN 1 AND 1024),
+    limit_key           text CHECK (octet_length(limit_key) BETWEEN 1 AND 1024),
     input               jsonb NOT NULL,
     result              jsonb,
     error               jsonb,
@@ -68,6 +88,7 @@ CREATE TABLE IF NOT EXISTS fronta.tasks (
     metadata            jsonb,
     attempt             integer NOT NULL DEFAULT 0,                          -- starts so far
     max_attempts        integer NOT NULL CHECK (max_attempts >= 1),          -- 1 + retries; requeue: attempt + 1
+    parked              boolean NOT NULL DEFAULT false,                      -- waits for a slot of its limit_key
     token               uuid,                                                -- execution token, only while running
     lease_until         timestamptz,
     worker              text,
@@ -84,17 +105,20 @@ CREATE TABLE IF NOT EXISTS fronta.tasks (
 
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_active_key_uidx ON fronta.tasks (type, key)
     WHERE key IS NOT NULL AND state IN ('queued', 'running');
-CREATE INDEX IF NOT EXISTS tasks_queue_idx ON fronta.tasks (priority DESC, run_at, id) WHERE state = 'queued';
--- A worker accepting one type can seek directly into that type's claim order, even behind a
--- large higher-priority backlog belonging to other workers. Keep the global index for fleets
--- accepting multiple types, which must retain priority/run_at/id order across those types.
+-- The claim order of each type. Types that cannot start (paused, limit reached) cost a claim nothing,
+-- and the waiting tasks of a key without a free slot are parked: they leave this index.
 CREATE INDEX IF NOT EXISTS tasks_type_queue_idx ON fronta.tasks (type, priority DESC, run_at, id)
-    WHERE state = 'queued';
-CREATE INDEX IF NOT EXISTS tasks_running_key_idx ON fronta.tasks (type, concurrency_key) WHERE state = 'running';
+    WHERE state = 'queued' AND NOT parked;
+CREATE INDEX IF NOT EXISTS tasks_limit_key_idx ON fronta.tasks (type, limit_key, priority DESC, run_at, id)
+    WHERE state = 'queued' AND NOT parked AND limit_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS tasks_parked_idx ON fronta.tasks (type, limit_key, priority DESC, run_at, id)
+    WHERE state = 'queued' AND parked;
+CREATE INDEX IF NOT EXISTS tasks_running_key_idx ON fronta.tasks (type, limit_key) WHERE state = 'running';
 CREATE INDEX IF NOT EXISTS tasks_finished_idx ON fronta.tasks (finished_at)
     WHERE state IN ('succeeded', 'failed', 'cancelled');
 CREATE INDEX IF NOT EXISTS tasks_type_state_idx ON fronta.tasks (type, state, id);
-CREATE INDEX IF NOT EXISTS tasks_state_idx ON fronta.tasks (state, id);
+-- Nearly all tasks succeed. A query that uses this index repeats its condition in its text.
+CREATE INDEX IF NOT EXISTS tasks_state_idx ON fronta.tasks (state, id) WHERE state <> 'succeeded';
 CREATE INDEX IF NOT EXISTS tasks_key_idx ON fronta.tasks (key, id) WHERE key IS NOT NULL;  -- list by key over history
 
 CREATE TABLE IF NOT EXISTS fronta.subscriptions (

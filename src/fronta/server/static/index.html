@@ -110,6 +110,7 @@
       <p class="muted">
         attempt <span x-text="task && task.attempt"></span> of <span x-text="task && task.max_attempts"></span>,
         reason <span data-testid="task-reason" x-text="task && (task.reason || '-')"></span>,
+        waits for <span data-testid="task-waiting" x-text="task && (task.waiting || '-')"></span>,
         worker <span x-text="task && (task.worker || '-')"></span>,
         run at <span x-text="task && when(task.run_at)"></span>,
         finished <span x-text="task && when(task.finished_at)"></span>
@@ -124,12 +125,13 @@
   <section x-show="tab === 'types'" aria-label="Task types">
     <div class="table-wrap">
       <table data-testid="task-types">
-        <thead><tr><th>name</th><th>executor</th><th>max concurrency</th><th>per key</th><th>updated</th></tr></thead>
+        <thead><tr><th>name</th><th>executor</th><th>limit</th><th>tags</th><th>paused</th><th>updated</th></tr></thead>
         <tbody>
           <template x-for="t in types" :key="t.name">
             <tr>
               <td class="wrap" x-text="t.name"></td><td x-text="t.executor"></td>
-              <td x-text="t.max_concurrency ?? '-'"></td><td x-text="t.max_concurrency_per_key ?? '-'"></td>
+              <td class="wrap" x-text="t.limit_name ?? '-'"></td><td class="wrap" x-text="t.tags.join(', ') || '-'"></td>
+              <td x-text="t.paused ? 'yes' : 'no'"></td>
               <td class="muted" x-text="when(t.updated_at)"></td>
             </tr>
           </template>
@@ -151,8 +153,8 @@
       <input id="enqueue-retries" type="number" min="0" x-model.number="form.retries" style="width:110px">
       <label for="enqueue-key" class="sr-only">Dedupe key</label>
       <input id="enqueue-key" placeholder="key (dedupe)" x-model="form.key">
-      <label for="enqueue-concurrency-key" class="sr-only">Concurrency key</label>
-      <input id="enqueue-concurrency-key" placeholder="concurrency key" x-model="form.concurrency_key">
+      <label for="enqueue-limit-key" class="sr-only">Limit key</label>
+      <input id="enqueue-limit-key" placeholder="limit key" x-model="form.limit_key">
       <label for="enqueue-run-at" class="sr-only">Run at (ISO 8601 with offset)</label>
       <input id="enqueue-run-at" placeholder="run at (ISO 8601 with offset)" x-model="form.run_at" style="width:260px">
     </div>
@@ -171,7 +173,7 @@ function dashboard() {
     types: [], tasks: [], next: null, task: null, selectedId: null,
     states: ['queued', 'running', 'succeeded', 'failed', 'cancelled'],
     filters: { type: '', state: '', key: '' },
-    form: { type: '', input: '{}', retries: 0, priority: 0, key: '', concurrency_key: '', run_at: '' },
+    form: { type: '', input: '{}', retries: 0, priority: 0, key: '', limit_key: '', run_at: '' },
     enqueued: '', submitting: false,
     // Generation counters: a response that a newer request superseded is discarded, so an
     // out-of-order reply can never show a stale list or detail. One refresh timer, created once.
@@ -267,7 +269,7 @@ function dashboard() {
       try { input = JSON.parse(this.form.input); } catch (e) { this.error = 'input is not valid JSON'; return; }
       const body = { type: this.form.type, input, retries: this.form.retries || 0, priority: this.form.priority || 0 };
       if (this.form.key) body.key = this.form.key;
-      if (this.form.concurrency_key) body.concurrency_key = this.form.concurrency_key;
+      if (this.form.limit_key) body.limit_key = this.form.limit_key;
       if (this.form.run_at) body.run_at = this.form.run_at;
       this.submitting = true;
       try { const r = await this.api('POST', '/api/v1/tasks', body); this.enqueued = 'enqueued task ' + r.id; this.error = ''; }

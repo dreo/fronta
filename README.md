@@ -162,6 +162,28 @@ deduplicates only while a task with that key is queued or running; it is not per
 idempotency. Handlers must honor `asyncio.CancelledError` and, if you enqueue with retries, be safe
 to run twice.
 
+## Limits and pauses
+
+A website permits 50 calls per second, and each customer 3 at the same time:
+
+```python
+@fronta.task("fetch", input=Page, limit="website", tags=["external"])
+async def fetch(ctx, page: Page) -> None: ...
+
+
+await client.set_limit("website", rate=50, running_per_key=3)  # once, e.g. at deployment
+await client.enqueue(fetch, Page(url=url), limit_key=customer_id)
+```
+
+A limit belongs to the database, and several task types can share it. All workers together stay below
+it. `running=` limits the tasks that run at once. The waiting tasks of one busy customer do not delay
+the others. Until somebody sets the limit, its tasks wait, so a wrong name cannot overload the website;
+`fronta limit list` shows it. `fronta limit set website --rate 20` changes the limit while tasks wait.
+
+In an incident, `await client.pause(tag="external")` or `fronta pause --tag external` stops all task
+types with this tag: after the call, no worker starts such a task. `resume` ends the pause.
+[All rules](REFERENCE.md#limits-and-pauses).
+
 ## Sandboxed processes
 
 Run an executable in any language. The worker defines the command; callers supply only data.
@@ -175,7 +197,6 @@ uppercase = fronta.process_task(
     ["/usr/bin/jq", "-r", ".text | ascii_upcase"],
     input=Text,
     sandbox=fronta.Sandbox(memory_bytes=128 << 20, cpu_time_s=10, max_pids=16),
-    max_concurrency=4,
 )
 
 worker = fronta.Worker(client, [word_count, uppercase])

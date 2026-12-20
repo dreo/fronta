@@ -104,7 +104,9 @@ async def test_renewal_batches_fence_each_row_and_report_cancellation(client, co
     await client.store.publish_types(conn, [sleep_task.spec])
     for _ in range(3):
         await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
-    rows = await client.store.claim(conn, types=["sleep"], worker="batch", lease_s=30, count=3)
+    rows = (
+        await client.store.claim(conn, types=["sleep"], worker="batch", lease_s=30, count=3)
+    ).tasks
     await client.store.request_cancel(conn, rows[1].id)
     result = await client.store.renew(
         conn, [(rows[0].id, rows[0].token), (rows[1].id, rows[1].token), (rows[2].id, uuid4())], 30
@@ -121,7 +123,7 @@ async def test_expired_attempt_does_not_consume_healthy_renewal_budget(
     await client.store.publish_types(conn, [sleep_task.spec])
     for _ in range(2):
         await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
-    rows = await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=2)
+    rows = (await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=2)).tasks
     worker = Worker(client, [sleep_task])
     expired, healthy = [Attempt(worker, row) for row in rows]
     expired.started = healthy.started = True
@@ -151,7 +153,9 @@ async def test_renewal_loop_splits_more_than_one_thousand_attempts_oldest_first(
     rows = []
     while len(rows) < 1001:
         rows.extend(
-            await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=256)
+            (
+                await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=256)
+            ).tasks
         )
     await client.store.request_cancel(conn, rows[-1].id)
     slow = Client(settings=settings.model_copy(update={"heartbeat_s": 10, "lease_s": 30}))

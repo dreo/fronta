@@ -220,7 +220,7 @@ async def test_keyboard_only_workflow_and_a_small_viewport(dash):
     # Enqueue from the form by keyboard: nav, type, input, submit.
     await page.locator("nav >> text=Enqueue").focus()
     await page.keyboard.press("Enter")
-    labels = ("Task type", "Priority", "Retries", "Dedupe key", "Concurrency key")
+    labels = ("Task type", "Priority", "Retries", "Dedupe key", "Limit key")
     for label in (*labels, "Input (JSON object)"):
         assert await page.get_by_label(label, exact=True).count() == 1, label
     await page.get_by_label("Task type", exact=True).select_option("sleep")

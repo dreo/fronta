@@ -29,7 +29,7 @@ async def thing_v1(ctx: Any, inp: ThingV1) -> dict[str, Any]:
     return {"v": 1, "a": inp.a}
 
 
-@task("thing_v2", input=ThingV2, max_concurrency=3)
+@task("thing_v2", input=ThingV2, limit="things")
 async def thing_v2(ctx: Any, inp: ThingV2) -> dict[str, Any]:
     del ctx
     return {"v": 2, "a": inp.a, "b": inp.b}
@@ -45,6 +45,7 @@ async def _all_succeeded(conn, ids):
 async def test_versioned_names_route_each_input_to_a_capable_worker(client, conn, run_worker):
     old = Worker(client, [thing_v1])
     new = Worker(client, [thing_v2])
+    await client.set_limit("things", running=3)
     async with run_worker(old):
         before = [await client.enqueue(thing_v1, ThingV1(a=i)) for i in range(3)]  # old producers
         async with run_worker(new):  # the new fleet joins; producers switch over
@@ -69,16 +70,16 @@ async def test_versioned_names_route_each_input_to_a_capable_worker(client, conn
         pass
     published = {row.name: row for row in await client.store.get_task_types(conn)}
     assert published["thing_v2"].fingerprint == thing_v2.spec.fingerprint
-    assert published["thing_v2"].max_concurrency == 3
+    assert published["thing_v2"].limit_name == "things"
     assert published["thing_v2"].input_schema["required"] == ["a", "b"]
 
 
-async def test_dedupe_and_concurrency_keys_are_scoped_by_name(client, conn):
+async def test_dedupe_keys_are_scoped_by_name(client, conn):
     """Versioning splits the key domains: the same key in both names is two tasks."""
     for definition in (thing_v1, thing_v2):
         await client.store.publish_types(conn, [definition.spec])
-    first = await client.enqueue(thing_v1, ThingV1(a=1), key="k", concurrency_key="c")
-    second = await client.enqueue(thing_v2, ThingV2(a=1, b="x"), key="k", concurrency_key="c")
+    first = await client.enqueue(thing_v1, ThingV1(a=1), key="k")
+    second = await client.enqueue(thing_v2, ThingV2(a=1, b="x"), key="k")
     assert first != second
     assert await client.enqueue(thing_v1, ThingV1(a=2), key="k") == first
     assert await client.enqueue(thing_v2, ThingV2(a=2, b="y"), key="k") == second

@@ -9,7 +9,7 @@ from fronta import Client, State, Worker, task
 from fronta.hints import Hints
 from fronta.model import Hint
 from tests.conftest import wait_until
-from tests.workers import In, sleep_task
+from tests.workers import In, limited_task, sleep_task
 
 
 @pytest_asyncio.fixture
@@ -149,3 +149,14 @@ async def test_bind_to_an_autocommit_connection_wakes_at_once(client, conn, dsn)
         await client.bind(conn).enqueue(sleep_task, In())
         notices = [n.payload async for n in listener.notifies(timeout=2, stop_after=1)]
     assert notices == ["sleep"]
+
+
+async def test_a_new_limit_and_the_end_of_a_limited_task_wake_the_workers(client, dsn, run_worker):
+    async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as listener:
+        await listener.execute("LISTEN fronta_limit")
+        await client.set_limit("service", running=1)
+        assert [n.payload async for n in listener.notifies(timeout=2, stop_after=1)] == ["service"]
+        async with run_worker(Worker(client, [limited_task])):
+            await client.enqueue(limited_task, In())
+            notices = [n.payload async for n in listener.notifies(timeout=5, stop_after=1)]
+        assert notices == ["service"]

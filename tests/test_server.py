@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -112,7 +113,7 @@ async def test_list_task_types_returns_the_published_definitions(api):
     assert row["executor"] == "asyncio"
     assert row["input_schema"]["properties"]["n"]["type"] == "integer"
     assert row["output_schema"]["properties"]["n"]["type"] == "integer"
-    assert row["max_concurrency"] is row["max_concurrency_per_key"] is None
+    assert (row["limit_name"], row["tags"], row["paused"]) == (None, [], False)
     assert row["fingerprint"] == sleep_task.spec.fingerprint
 
 
@@ -125,7 +126,7 @@ async def test_enqueue_get_and_cancel_through_rest(client, api):
             "input": {"n": 5},
             "priority": 2,
             "key": "k",
-            "concurrency_key": "c",
+            "limit_key": "c",
             "retries": 2,
         },
     )
@@ -138,7 +139,7 @@ async def test_enqueue_get_and_cancel_through_rest(client, api):
     assert body["input"] == {"n": 5}  # server-side enqueue stores the JSON as given
     assert body["priority"] == 2
     assert body["key"] == "k"
-    assert body["concurrency_key"] == "c"
+    assert body["limit_key"] == "c"
     assert (body["attempt"], body["max_attempts"], body["reason"]) == (0, 3, None)
     assert body["token"] is None
     assert body["result"] is None
@@ -426,7 +427,8 @@ async def test_invalid_arguments_are_422_and_insert_nothing(api, conn):
         {"type": "sleep", "input": {}, "retries": 2**31 - 1},
         {"type": "sleep", "input": {}, "priority": -(2**31) - 1},
         {"type": "sleep", "input": {}, "key": "a\x00b"},
-        {"type": "sleep", "input": {}, "concurrency_key": "\udcff"},
+        {"type": "sleep", "input": {}, "limit_key": "\udcff"},
+        {"type": "sleep", "input": {}, "limitkey": "customer"},
         {"type": "sleep", "input": {"key": "\udcff"}},
         {"type": "sleep", "input": {}, "key": "é" * 513},
     ]
@@ -548,7 +550,8 @@ async def test_operator_rest_operations_and_metadata(api):
         "/tasks", json={"type": "sleep", "input": {}, "metadata": {"trace": "rest"}}
     )
     task_id = created.json()["id"]
-    assert (await api.get(f"/tasks/{task_id}")).json()["metadata"] == {"trace": "rest"}
+    body = (await api.get(f"/tasks/{task_id}")).json()
+    assert (body["metadata"], body["waiting"]) == ({"trace": "rest"}, "paused")
     assert (await api.post(f"/tasks/{task_id}/requeue")).status_code == 409
     await api.post(f"/tasks/{task_id}/cancel")
     assert (await api.post(f"/tasks/{task_id}/requeue")).json()["state"] == "queued"
@@ -561,6 +564,14 @@ async def test_operator_rest_operations_and_metadata(api):
         "/tasks", json={"type": "sleep", "input": {}, "metadata": "x" * (64 * 1024)}
     )
     assert huge.status_code == 413
+
+
+async def test_a_resume_tells_that_a_tag_still_holds_the_type(client, conn, api):
+    await client.store.publish_types(conn, [replace(sleep_task.spec, tags=("external",))])
+    await client.pause(tag="external")
+    assert (await api.post("/task-types/sleep/resume")).json() == {"paused": True}
+    await client.resume(tag="external")
+    assert (await api.post("/task-types/sleep/resume")).json() == {"paused": False}
 
 
 @pytest.mark.usefixtures("published")

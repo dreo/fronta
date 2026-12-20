@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import sys
 from datetime import timedelta
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Literal, Self
 from weakref import WeakValueDictionary
 
 from fronta import codec
 from fronta.cleanup import finish_cleanup
 from fronta.config import Settings
 from fronta.errors import InvalidInput, NotCancellable, PayloadTooLarge, TaskNotFound
-from fronta.model import Hint, NewTask, State, TaskFilter, check_name
+from fronta.model import Hint, NewLimit, NewTask, State, TaskFilter, check_name
 from fronta.postgres import PostgresStore
 
 if TYPE_CHECKING:
@@ -25,8 +26,13 @@ if TYPE_CHECKING:
     from pydantic import BaseModel
 
     from fronta.definitions import TaskDefinition
-    from fronta.model import JSON, Applied, TaskEvent, TaskRow, TaskSummary
+    from fronta.model import JSON, Applied, LimitRow, TaskEvent, TaskRow, TaskSummary
     from fronta.store import Store
+
+log = logging.getLogger(__name__)
+
+_UNPARK_KEYS = 500
+"""In one transaction, so that a check with many keys does not hold many locks for long."""
 
 
 class Transaction:
@@ -52,7 +58,7 @@ class Transaction:
         priority: int = 0,
         run_at: datetime | None = None,
         key: str | None = None,
-        concurrency_key: str | None = None,
+        limit_key: str | None = None,
         metadata: JSON = None,
     ) -> int:
         """`Client.enqueue` as a part of this transaction."""
@@ -67,7 +73,7 @@ class Transaction:
             priority=priority,
             run_at=run_at,
             key=key,
-            concurrency_key=concurrency_key,
+            limit_key=limit_key,
             metadata=metadata,
         )
         task_id = await self._client.store.enqueue(self.conn, new, notify=not self._owned)
@@ -224,7 +230,7 @@ class Client:
         priority: int = 0,
         run_at: datetime | None = None,
         key: str | None = None,
-        concurrency_key: str | None = None,
+        limit_key: str | None = None,
         metadata: JSON = None,
     ) -> int:
         """Add a task and commit. Returns its id, or the id of the active task with this `key`.
@@ -241,7 +247,7 @@ class Client:
                 priority=priority,
                 run_at=run_at,
                 key=key,
-                concurrency_key=concurrency_key,
+                limit_key=limit_key,
                 metadata=metadata,
             )
         )
@@ -279,12 +285,14 @@ class Client:
         self.store.wake(hints)
 
     def _announce(self, applied: Iterable[Applied]) -> None:
-        """After a commit of the worker: the new states for feeds, the queued tasks for workers."""
+        """After a commit of the worker: new states for feeds, queued tasks and free limits."""
         hints = set()
         for task in applied:
             hints.add(Hint("feed", task.state))
             if task.state is State.QUEUED:
                 hints.add(Hint("task", task.type))
+            if task.limit is not None:
+                hints.add(Hint("limit", task.limit))
         self._wake(hints)
 
     # ------------------------------------------------------------------ tasks
@@ -331,19 +339,79 @@ class Client:
 
     # ------------------------------------------------------------------ operation
 
-    async def pause(self, *, task: str) -> None:
-        """Start no more tasks of this type. Running tasks continue."""
-        await self._set_paused(task, True)
+    async def pause(self, *, task: str | None = None, tag: str | None = None) -> None:
+        """Start no more tasks of this type, or of all types with this tag. Running tasks continue.
 
-    async def resume(self, *, task: str) -> None:
-        """Start tasks of this type again."""
-        await self._set_paused(task, False)
-        self._wake([Hint("task", task)])
+        From the return of this call on, no worker starts such a task, also of a type that is
+        published later.
+        """
+        await self._set_paused(task, tag, paused=True)
 
-    async def _set_paused(self, task: str, paused: bool) -> None:
-        check_name(task)
+    async def resume(self, *, task: str | None = None, tag: str | None = None) -> None:
+        """End one pause. A type runs again when neither its name nor one of its tags is paused."""
+        await self._set_paused(task, tag, paused=False)
+
+    async def _set_paused(self, task: str | None, tag: str | None, *, paused: bool) -> None:
+        name = tag if task is None else task
+        if name is None or (task is not None and tag is not None):
+            msg = "give exactly one of `task` and `tag`"
+            raise TypeError(msg)
+        check_name(name, "tag" if task is None else "task type name")
+        kind: Literal["task", "tag"] = "tag" if task is None else "task"
         async with self.store.short() as conn:
-            await self.store.set_paused(conn, task, paused)
+            types = await self.store.set_paused(conn, kind, name, paused)
+        if not types:
+            log.warning("no worker has published a task type with the %s %r yet", kind, name)
+        self._wake([Hint("task", type) for type, stopped in types.items() if not stopped])
+
+    async def set_limit(  # noqa: PLR0913  # the public signature: one keyword for each number
+        self,
+        name: str,
+        *,
+        rate: float | None = None,
+        per: timedelta = timedelta(seconds=1),
+        burst: int | None = None,
+        running: int | None = None,
+        running_per_key: int | None = None,
+    ) -> None:
+        """Set the limit for all task types that name it. It replaces all values of the limit.
+
+        `rate` tasks start in each `per`, and up to `burst` at the same moment (default: 100 ms of
+        the rate, at least 1). `running` tasks run at once, and `running_per_key` for each
+        `limit_key`. A limit without numbers does not restrict its tasks.
+
+        Call it from a deployment script or with `fronta limit set`. At each start of the
+        application it would overwrite a value that an operator has changed.
+        """
+        limit = NewLimit(name, rate, per, burst, running, running_per_key)
+        async with self.store.short() as conn:
+            await self.store.set_limit(conn, limit)
+        self._wake([Hint("limit", name)])
+        await self._return_parked()
+
+    async def limits(self) -> list[LimitRow]:
+        """All limits, by name."""
+        async with self.store.short() as conn:
+            return await self.store.limits(conn)
+
+    async def _return_parked(self) -> int:
+        """Return the parked tasks that no completion returns. Without rare events: none."""
+        store, returned = self.store, 0
+        while True:
+            async with store.short() as conn:
+                types = await store.unpark_unlimited(conn)
+            if not types:
+                break
+            returned += sum(types.values())
+            self._wake([Hint("task", type) for type in types])
+        async with store.short() as conn:
+            keys = await store.check_limits(conn)
+        for start in range(0, len(keys), _UNPARK_KEYS):
+            async with store.short() as conn:
+                limits = await store.unpark(conn, keys[start : start + _UNPARK_KEYS])
+            returned += sum(limits.values())
+            self._wake([Hint("limit", name) for name in limits])
+        return returned
 
     async def stats(self) -> dict[str, Any]:
         """Queue counts by task type and the backlog of each subscription."""
@@ -405,7 +473,7 @@ def _new_task[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
     priority: int,
     run_at: datetime | None,
     key: str | None,
-    concurrency_key: str | None,
+    limit_key: str | None,
     metadata: JSON,
 ) -> NewTask:
     return NewTask(
@@ -415,7 +483,7 @@ def _new_task[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
         priority=priority,
         run_at=run_at,
         key=key,
-        concurrency_key=concurrency_key,
+        limit_key=limit_key,
         metadata_json=encode_metadata(metadata, settings.progress_cap),
     )
 

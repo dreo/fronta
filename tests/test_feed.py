@@ -41,7 +41,9 @@ async def test_buffered_hints_coalesce_before_querying_empty_backlog(client, con
 
 async def claim(client, conn):
     return (
-        await client.store.claim(conn, types=["sleep"], worker="feed-test", lease_s=30, count=1)
+        (
+            await client.store.claim(conn, types=["sleep"], worker="feed-test", lease_s=30, count=1)
+        ).tasks
         or [None]
     )[0]
 

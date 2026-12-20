@@ -23,7 +23,8 @@ async def publish(client, conn, *definitions):
 
 async def claim(client, conn, *types):
     return (
-        await client.store.claim(conn, types=list(types), worker="w", lease_s=30, count=1) or [None]
+        (await client.store.claim(conn, types=list(types), worker="w", lease_s=30, count=1)).tasks
+        or [None]
     )[0]
 
 
@@ -148,9 +149,11 @@ async def _all_in(conn, ids, state):
 
 
 async def batch_claims(client, conn, count=16, types=None):
-    return await client.store.claim(
-        conn, types=types or ["sleep"], worker="batch", lease_s=30, count=count
-    )
+    return (
+        await client.store.claim(
+            conn, types=types or ["sleep"], worker="batch", lease_s=30, count=count
+        )
+    ).tasks
 
 
 async def batch_seed(client, conn, definition=sleep_task, count=16):
@@ -174,6 +177,7 @@ async def batch_all_done(conn, ids):
 async def test_multiple_types_merge_global_order_and_skip_locked_heads(
     client, conn, dsn, priorities
 ):
+    await client.set_limit("service", running=2)
     for definition in (sleep_task, limited_task):
         await client.store.publish_types(conn, [definition.spec])
     due = datetime.now(UTC) - timedelta(seconds=1)
@@ -199,9 +203,9 @@ async def test_claim_byte_budget_admits_at_least_one_and_bounds_large_batches(cl
         payload = codec.encode({"n": 1, "data": secrets.token_hex(100 * 1024)})
         for _ in range(32):
             await client.store.enqueue(conn, NewTask("sleep", payload), notify=False)
-        rows = await client.store.claim(
-            conn, types=["sleep"], worker="bytes", lease_s=30, count=256
-        )
+        rows = (
+            await client.store.claim(conn, types=["sleep"], worker="bytes", lease_s=30, count=256)
+        ).tasks
         assert len(rows) == 2
         total = (
             await (
@@ -218,9 +222,9 @@ async def test_claim_byte_budget_admits_at_least_one_and_bounds_large_batches(cl
             NewTask("sleep", codec.encode({"data": "x" * (9 * 1024 * 1024)})),
             notify=False,
         )
-        rows = await client.store.claim(
-            conn, types=["sleep"], worker="bytes", lease_s=30, count=256
-        )
+        rows = (
+            await client.store.claim(conn, types=["sleep"], worker="bytes", lease_s=30, count=256)
+        ).tasks
         assert [r.id for r in rows] == [task_id]
     finally:
         await conn.execute("ALTER TABLE fronta.tasks ALTER COLUMN input SET STORAGE EXTENDED")
@@ -252,6 +256,7 @@ async def test_batch_claim_refills_past_a_fully_locked_head_in_priority_order(cl
 @pytest.mark.parametrize("accepted", [["sleep"], ["sleep", "fail"]])
 async def test_a_claim_never_locks_rows_of_a_type_it_does_not_accept(client, conn, dsn, accepted):
     """Locked rows are invisible to other claims: they would look like an empty queue there."""
+    await client.set_limit("service", running=2)
     await publish(client, conn, sleep_task, fail_task, limited_task)
     for _ in range(5):
         await client.store.enqueue(conn, NewTask("limited", "{}", priority=10), notify=False)
@@ -259,20 +264,20 @@ async def test_a_claim_never_locks_rows_of_a_type_it_does_not_accept(client, con
         await client.store.enqueue(conn, NewTask(name, "{}"), notify=False)
     args = {"lease_s": 30, "count": 10}
     async with await psycopg.AsyncConnection.connect(dsn) as busy:
-        rows = await client.store.claim(busy, types=accepted, worker="one", **args)
+        rows = (await client.store.claim(busy, types=accepted, worker="one", **args)).tasks
         assert sorted(r.type for r in rows) == sorted(accepted)
         # `busy` still holds its locks: its transaction is open.
-        other = await client.store.claim(conn, types=["limited"], worker="two", **args)
-        assert len(other) == limited_task.max_concurrency
+        other = (await client.store.claim(conn, types=["limited"], worker="two", **args)).tasks
+        assert len(other) == 2
 
 
 async def test_workers_that_share_types_do_not_hide_rows_from_each_other(client, conn, dsn):
     """An idle foreign type must not make a claim lock more rows than it takes."""
     await publish(client, conn, sleep_task, fail_task, limited_task)  # `limited` has no task
-    for name in ("sleep", "fail"):
-        await client.store.enqueue(conn, NewTask(name, "{}"), notify=False)
-    args = {"types": ["sleep", "fail"], "lease_s": 30, "count": 1}
+    names = ["sleep", "fail", "sleep", "fail"]
+    ids = [await client.store.enqueue(conn, NewTask(n, "{}"), notify=False) for n in names]
+    args = {"types": ["sleep", "fail"], "lease_s": 30, "count": 2}
     async with await psycopg.AsyncConnection.connect(dsn) as busy:
-        [first] = await client.store.claim(busy, worker="one", **args)
-        [second] = await client.store.claim(conn, worker="two", **args)
-        assert {first.type, second.type} == {"sleep", "fail"}
+        for worker, connection in (("one", busy), ("two", conn)):
+            rows = (await client.store.claim(connection, worker=worker, **args)).tasks
+            assert [row.id for row in rows] == [ids.pop(0), ids.pop(0)]

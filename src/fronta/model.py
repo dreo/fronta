@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
+from datetime import timedelta
 from enum import StrEnum
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
@@ -20,14 +21,16 @@ type JSON = dict[str, Any] | list[Any] | str | int | float | bool | None
 """Any JSON value. `Any` inside containers is the honest type of decoded JSON."""
 
 MAX_NAME_BYTES = 255
-"""Task type names travel in NOTIFY payloads and indexes."""
+"""Names of task types, limits and tags travel in NOTIFY payloads and indexes."""
 
 MAX_KEY_BYTES = 1024
-"""Dedupe and concurrency keys are indexed; B-tree entries must stay small."""
+"""`key` and `limit_key` are indexed; B-tree entries must stay small."""
+
+MAX_INTEGER = 2**31 - 1
+"""`priority` and the numbers of a limit are 32-bit integers."""
 
 MIN_PRIORITY = -(2**31)
-MAX_PRIORITY = 2**31 - 1
-"""`priority` is a 32-bit integer."""
+MAX_PRIORITY = MAX_INTEGER
 
 MAX_RETRIES = 2**31 - 2
 """`max_attempts` (1 + retries) is a 32-bit integer."""
@@ -48,8 +51,8 @@ def _check_text(value: str, what: str, max_bytes: int) -> None:
         raise InvalidInput(msg)
 
 
-def check_name(name: str) -> None:
-    _check_text(name, "task type name", MAX_NAME_BYTES)
+def check_name(name: str, what: str = "task type name") -> None:
+    _check_text(name, what, MAX_NAME_BYTES)
 
 
 def check_key(value: str | None, what: str) -> None:
@@ -85,6 +88,18 @@ class Reason(StrEnum):
     CANCELLED = "cancelled"
 
 
+class Waiting(StrEnum):
+    """Why a queued task cannot start now."""
+
+    SCHEDULED = "scheduled"
+    PAUSED = "paused"
+    LIMIT_NOT_SET = "limit_not_set"
+    """Nobody has called `set_limit` for the limit that the task type names."""
+    KEY_LIMIT = "key_limit"
+    PARALLEL_LIMIT = "parallel_limit"
+    RATE_LIMIT = "rate_limit"
+
+
 class Executor(StrEnum):
     ASYNCIO = "asyncio"
     PROCESS = "process"
@@ -111,15 +126,18 @@ class Applied(NamedTuple):
     id: int
     type: str
     state: State
+    limit: str | None = None
+    """The limit of the task, if it was reached until now: waiting tasks can start under it."""
 
 
 class Hint(NamedTuple):
     """News after a commit. It can get lost, so it only makes somebody look at the rows earlier.
 
-    The value is a task type, the id of a task with a cancel request, or a new state for feeds.
+    The value is a task type, a limit, the id of a task with a cancel request, or a new state for
+    feeds.
     """
 
-    kind: Literal["task", "cancel", "feed"]
+    kind: Literal["task", "limit", "cancel", "feed"]
     value: str
 
 
@@ -137,7 +155,11 @@ class TaskEvent:
 
 @dataclass(frozen=True, slots=True)
 class TaskRow:
-    """One row of `fronta.tasks`. `reason` and `error` tell how the last ended attempt stopped."""
+    """One task. `reason` and `error` tell how the last ended attempt stopped.
+
+    `waiting` tells why a queued task cannot start now. Without it, the task is only waiting for a
+    free worker that has its type.
+    """
 
     id: int
     type: str
@@ -145,7 +167,7 @@ class TaskRow:
     reason: Reason | None
     priority: int
     key: str | None
-    concurrency_key: str | None
+    limit_key: str | None
     input: dict[str, Any]
     result: JSON
     error: dict[str, Any] | None
@@ -161,6 +183,15 @@ class TaskRow:
     started_at: datetime | None
     finished_at: datetime | None
     metadata: JSON = None
+    waiting: Waiting | None = None
+
+
+class Claim(NamedTuple):
+    """Tasks that start now."""
+
+    tasks: list[TaskRow]
+    again: bool = False
+    """Less than asked for, and something that was busy can give more in a moment."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,7 +204,7 @@ class TaskSummary:
     reason: Reason | None
     priority: int
     key: str | None
-    concurrency_key: str | None
+    limit_key: str | None
     attempt: int
     max_attempts: int
     worker: str | None
@@ -192,11 +223,11 @@ class TaskTypeRow:
     executor: Executor
     input_schema: dict[str, Any]
     output_schema: dict[str, Any] | None
-    max_concurrency: int | None
-    max_concurrency_per_key: int | None
+    tags: list[str]
+    limit_name: str | None
+    paused: bool
     fingerprint: str
     updated_at: datetime
-    paused: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,8 +238,8 @@ class TaskTypeSpec:
     executor: Executor
     input_schema: dict[str, Any]
     output_schema: dict[str, Any] | None
-    max_concurrency: int | None
-    max_concurrency_per_key: int | None
+    tags: tuple[str, ...] = ()
+    limit_name: str | None = None
 
     @property
     def fingerprint(self) -> str:
@@ -218,13 +249,79 @@ class TaskTypeSpec:
                 "executor": self.executor.value,
                 "input_schema": self.input_schema,
                 "output_schema": self.output_schema,
-                "max_concurrency": self.max_concurrency,
-                "max_concurrency_per_key": self.max_concurrency_per_key,
+                "tags": self.tags,
+                "limit_name": self.limit_name,
             },
             sort_keys=True,
             separators=(",", ":"),
         )
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+class Published(NamedTuple):
+    """What the publication of a definition found."""
+
+    name: str
+    replaced: str | None
+    """The fingerprint before, if the type was known."""
+    moved: bool
+    """The type had another limit."""
+    unset: bool
+    """The type names a limit that nobody has set: its tasks wait."""
+
+
+@dataclass(frozen=True, slots=True)
+class LimitRow:
+    """One limit, as `Client.set_limit` describes it. `None` is no restriction."""
+
+    name: str
+    rate: float | None
+    per: timedelta
+    burst: int | None
+    running: int | None
+    running_per_key: int | None
+    updated_at: datetime
+
+
+_MAX_STARTS_PER_S = 1e9
+_MAX_FILL_S = 100 * 365 * 86400
+"""Every claim calculates with these values. Outside the range of the database, all would fail."""
+
+
+@dataclass(frozen=True, slots=True)
+class NewLimit:
+    """A checked limit. `burst` gets its default value here."""
+
+    name: str
+    rate: float | None = None
+    per: timedelta = timedelta(seconds=1)
+    burst: int | None = None
+    running: int | None = None
+    running_per_key: int | None = None
+
+    def __post_init__(self) -> None:
+        check_name(self.name, "limit name")
+        for what in ("burst", "running", "running_per_key"):
+            if getattr(self, what) is not None:
+                _check_integer(getattr(self, what), what, 1, MAX_INTEGER)
+        per_s = self.per.total_seconds()
+        if per_s <= 0:
+            msg = f"per must be positive, got {self.per!r}"
+            raise InvalidInput(msg)
+        if self.rate is None:
+            if self.burst is not None:
+                msg = "burst needs a rate"
+                raise InvalidInput(msg)
+            return
+        per_second = self.rate / per_s
+        if not 0 < per_second <= _MAX_STARTS_PER_S:
+            msg = f"rate must be a positive number of at most 1e9 per second, got {self.rate!r}"
+            raise InvalidInput(msg)
+        burst = max(1, int(per_second / 10)) if self.burst is None else self.burst
+        if burst / per_second > _MAX_FILL_S:
+            msg = f"with this rate, a burst of {burst} needs more than 100 years"
+            raise InvalidInput(msg)
+        object.__setattr__(self, "burst", burst)
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,13 +334,13 @@ class NewTask:
     priority: int = 0
     run_at: datetime | None = None
     key: str | None = None
-    concurrency_key: str | None = None
+    limit_key: str | None = None
     metadata_json: str | None = None
 
     def __post_init__(self) -> None:
         check_name(self.type)
         check_key(self.key, "key")
-        check_key(self.concurrency_key, "concurrency_key")
+        check_key(self.limit_key, "limit_key")
         _check_integer(self.retries, "retries", 0, MAX_RETRIES)
         _check_integer(self.priority, "priority", MIN_PRIORITY, MAX_PRIORITY)
         if self.run_at is not None and self.run_at.tzinfo is None:

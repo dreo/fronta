@@ -21,7 +21,8 @@ async def test_queued_task_is_cancelled_at_once(client, conn):
     assert row.cancel_requested_at is not None
     assert row.attempt == 0
     assert (
-        await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=1) or [None]
+        (await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=1)).tasks
+        or [None]
     )[0] is None
 
 

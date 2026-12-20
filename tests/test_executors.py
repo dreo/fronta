@@ -38,7 +38,7 @@ def _row() -> TaskRow:
         reason=None,
         priority=0,
         key=None,
-        concurrency_key=None,
+        limit_key=None,
         input={},
         result=None,
         error=None,

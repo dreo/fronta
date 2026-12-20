@@ -39,7 +39,7 @@ from fronta.errors import (
     ResultSerializationError,
 )
 from fronta.executors import AsyncioExecution, Execution, ProcessExecution, ProcessFailed
-from fronta.model import Completion, Hint, Reason, State
+from fronta.model import Claim, Completion, Hint, Reason, State
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -62,6 +62,8 @@ of an unexpected error: the worker shut down in order and leaves the restart to 
 _TRANSITION_RETRY_S = 1.0
 _TRANSITION_RETRY_MAX_S = 10.0
 _WATCHDOG_TICK_S = 0.5
+_BUSY_RETRY_S = 0.01
+"""Another worker held a limit for the few milliseconds of its claim."""
 _FINAL_ERRORS = {
     NonRetryableError: Reason.NON_RETRYABLE,
     InputValidationError: Reason.INVALID_INPUT,
@@ -461,6 +463,7 @@ class Worker[StateT]:
                 msg = f"duplicate task type {definition.name!r}"
                 raise ConfigurationError(msg)
             self.definitions[definition.name] = definition
+        self._limits = {d.limit for d in tasks if d.limit is not None}
         self.client = client
         self.lifespan = lifespan
         self.state: StateT = cast("StateT", None)
@@ -554,16 +557,26 @@ class Worker[StateT]:
             pass
         specs = [definition.spec for definition in self.definitions.values()]
         async with store.short() as tx:
-            replaced = await store.publish_types(tx, specs)
-        for spec in specs:
-            previous = replaced.get(spec.name, spec.fingerprint)
-            if previous != spec.fingerprint:
+            published = await store.publish_types(tx, specs)
+        fingerprints = {spec.name: spec.fingerprint for spec in specs}
+        for name, replaced, _, unset in published:
+            if replaced not in (None, fingerprints[name]):
                 log.warning(
                     "definition of %r changed (fingerprint %s -> %s): last writer wins",
-                    spec.name,
-                    previous[:12],
-                    spec.fingerprint[:12],
+                    name,
+                    replaced[:12],
+                    fingerprints[name][:12],
                 )
+            if unset:
+                limit = self.definitions[name].limit
+                log.warning(
+                    "tasks of %r wait: nobody has set their limit %r (`fronta limit set %s ...`)",
+                    name,
+                    limit,
+                    limit,
+                )
+        if any(p.moved for p in published):
+            await self.client._return_parked()
         probed: set[tuple[Any, ...]] = set()
         for definition in self.definitions.values():
             if isinstance(definition, ProcessTaskDefinition):
@@ -716,31 +729,34 @@ class Worker[StateT]:
         while not self._stopping.is_set():
             self._wake.clear()
             free = self.settings.concurrency - len(self.attempts)
-            if free > 0 and await self._claim_batch_and_dispatch(types, free):
+            claim = await self._claim_and_dispatch(types, free) if free > 0 else Claim([])
+            if claim.tasks:
                 delay = initial
                 continue
             if self._stopping.is_set():
                 return
-            timeout = min(ceiling, delay * random.uniform(0.8, 1.2))  # noqa: S311  # poll jitter
+            pause = _BUSY_RETRY_S if claim.again else delay
+            timeout = min(ceiling, pause * random.uniform(0.8, 1.2))  # noqa: S311  # poll jitter
             try:
                 await asyncio.wait_for(self._wake.wait(), timeout)
                 delay = initial
             except TimeoutError:
-                delay = min(ceiling, delay * 2)
+                if not claim.again:
+                    delay = min(ceiling, delay * 2)
 
-    async def _claim_batch_and_dispatch(self, types: list[str], count: int) -> bool:
+    async def _claim_and_dispatch(self, types: list[str], count: int) -> Claim:
         token, claimed_at = uuid4(), time.monotonic()
         store, lease_s = self.client.store, self.settings.lease_s
         try:
             async with store.short() as tx:
-                rows = await store.claim(tx, types, self.worker_id, lease_s, count, token=token)
-            attempts = [Attempt(self, row, claimed_at=claimed_at) for row in rows]
+                claim = await store.claim(tx, types, self.worker_id, lease_s, count, token=token)
+            attempts = [Attempt(self, row, claimed_at=claimed_at) for row in claim.tasks]
             if attempts and not attempts[0].fresh:
                 log.warning("claim took %.1fs; renewing its leases", time.monotonic() - claimed_at)
                 await self._renew_attempts(attempts)
         except store.TEMPORARY_ERRORS:
             await self._release_claim(token)
-            return False
+            return Claim([])
         except asyncio.CancelledError:
             self._immediate.set()  # one try
             await self._release_claim(token)
@@ -748,12 +764,12 @@ class Worker[StateT]:
         except store.ERRORS as exc:
             log.warning("batch claim failed: %s", exc)
             await asyncio.sleep(_TRANSITION_RETRY_S)
-            return False
+            return Claim([])
         if attempts:
             self.client._wake([Hint("feed", State.RUNNING)])
         for attempt in attempts:
             self._start_attempt(attempt)
-        return bool(attempts)
+        return claim
 
     async def _release_claim(self, token: UUID) -> None:
         """The answer of a claim got lost: its tasks run nowhere, but have a lease."""
@@ -834,7 +850,9 @@ class Worker[StateT]:
             self.request_shutdown()
 
     def _on_hint(self, hint: Hint) -> None:
-        if hint.kind == "task" and hint.value in self.definitions:
+        if (hint.kind == "task" and hint.value in self.definitions) or (
+            hint.kind == "limit" and hint.value in self._limits
+        ):
             self._wake.set()
         elif hint.kind == "cancel":
             for attempt in self.attempts.values():
@@ -908,10 +926,12 @@ class Worker[StateT]:
                 async with store.short() as tx:
                     reaped = await store.reap(tx)
                 self.client._announce(reaped)
-                for task_id, task_type, state in reaped:
+                for task in reaped:
                     log.warning(
-                        "reaped task %s (%s): lease expired -> %s", task_id, task_type, state
+                        "reaped task %s (%s): lease expired -> %s", task.id, task.type, task.state
                     )
+                if returned := await self.client._return_parked():
+                    log.info("returned %d parked task(s) that no completion returned", returned)
                 if has_processes:
                     await self._scavenge()
             except failures as exc:

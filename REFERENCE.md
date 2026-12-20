@@ -6,16 +6,16 @@ security model. Pre-1.0, minor versions may change any of it; see the [changelog
 
 ## Scope and non-goals
 
-- Python client (enqueue, transactions, task lookup, cancel, durable event subscriptions,
+- Python client (enqueue, transactions, task lookup, cancel, durable event subscriptions, limits,
   pause/resume, requeue, stats),
   asyncio and sandboxed-process executors, PostgreSQL queue, `fronta worker`, `fronta server`
-  (REST + MCP + dashboard) and `fronta db`.
+  (REST + MCP + dashboard), `fronta db`, `fronta limit`, `fronta pause` and `fronta resume`.
 - Hosts: Linux and macOS for the client, the server and asyncio-only workers; Linux for workers
   containing process tasks.
 - Backward compatibility with older Fronta releases or schemas is not supported, and there is no
   migration ([upgrades](#initialization-and-upgrades)).
 - Non-goals: cron; workflows (no DAG engine, dependencies, automatic triggers, durable steps,
-  suspend or signals); inline execution; rate limits; priority aging; tenant fairness; task
+  suspend or signals); inline execution; priority aging; tenant fairness; task
   expiry; cancellation propagation to children; exactly-once external effects; global ordering;
   non-PostgreSQL backends; non-Linux sandboxing; result streaming; multi-tenancy; Windows.
   Task and event tables are unpartitioned; retention deletes old rows in batches.
@@ -36,8 +36,9 @@ security model. Pre-1.0, minor versions may change any of it; see the [changelog
   Timestamps come from the database clock; lease stamps use `clock_timestamp()` when the row is
   written, after any lock wait, so a claim never returns a partly consumed lease.
 - LISTEN/NOTIFY is only a wake-up hint; workers also poll, backing off from 50 ms to
-  `poll_interval_s` after empty claims with ±20% jitter. Channels: `fronta_wake` (new or
-  requeued work, payload = task type), `fronta_cancel` (payload = task id), `fronta_feed`
+  `poll_interval_s` after empty claims with ±20% jitter; a claim that found something busy looks again
+  after 10 ms. Channels: `fronta_wake` (new or requeued work, payload = task type), `fronta_limit`
+  (waiting tasks can start, payload = limit), `fronta_cancel` (payload = task id), `fronta_feed`
   (poll the durable outbox). Hints coalesce per client and are sent after the durable commit on a
   lazy connection whose notify-only transactions use `synchronous_commit = off`; a crash can lose
   hints but never task or feed rows. Workers that share the client wake directly.
@@ -80,19 +81,21 @@ a module can create its client at import time; `dsn` replaces the DSN of the set
 
 ### Definitions
 
-- `fronta.task(name, input=Model, output=Model | None, max_concurrency, max_concurrency_per_key)`
-  decorates `async def handler(ctx, input) -> output`.
-- `fronta.process_task(name, argv, input=Model, sandbox=Sandbox(...), max_concurrency,
-  max_concurrency_per_key)` runs an executable ([sandbox](#sandboxed-processes)).
+- `fronta.task(name, input=Model, output=Model | None, limit=None, tags=())` decorates
+  `async def handler(ctx, input) -> output`.
+- `fronta.process_task(name, argv, input=Model, sandbox=Sandbox(...), limit=None, tags=())` runs an
+  executable ([sandbox](#sandboxed-processes)).
+- `limit` names a limit and `tags` are names for `pause` ([limits and pauses](#limits-and-pauses)).
 - A definition has no retry rules: the number of retries belongs to the
   [enqueue call](#retries-and-reasons), and the timeout and the backoff are settings of the worker.
 - There is no global registry: `fronta.Worker(client, [...], lifespan=asynccontextmanager)` lists
   the accepted task types explicitly. The lifespan yields application resources (pools,
   clients), exposed to handlers as `ctx.state`. The worker opens the client and closes it again.
 - On start, a worker checks the installed schema version, then publishes each definition to
-  `task_types` (name, executor, JSON schemas, limits, fingerprint, paused) in one transaction.
-  Publication preserves the pause flag. The same name with a different fingerprint: last writer
-  wins, with a warning.
+  `task_types` (name, executor, JSON schemas, tags, limit name, fingerprint, paused) in one
+  transaction. A pause of the name or of a tag holds from the publication on. The same name with a
+  different fingerprint: last writer wins, with a warning. Another warning names each limit that
+  nobody has set.
 
 ### Inputs and results
 
@@ -126,7 +129,7 @@ over-cap `progress()` raises in the task, and error metadata is truncated.
 ### Enqueue
 
 `await client.enqueue(task, input, *, retries=0, priority=0, run_at=None, key=None,
-concurrency_key=None, metadata=None) -> int` commits the task and returns its id (a monotonic
+limit_key=None, metadata=None) -> int` commits the task and returns its id (a monotonic
 bigint). `input` is the input model or a mapping that the model accepts. `retries` is 0 to 2147483646
 ([retries](#retries-and-reasons)); `priority` is a 32-bit integer; names are 1..255 and keys 1..1024
 UTF-8 bytes without NUL or lone surrogates; `run_at` must be timezone-aware. An invalid argument raises `InvalidInput`
@@ -218,7 +221,7 @@ a success and after a `requeue`.
 | Event | Requires | New state | Effects |
 |---|---|---|---|
 | enqueue | no queued/running row with the same type + key, else return its id | queued | `max_attempts = 1 + retries`; wake after commit |
-| claim | queued, `run_at <= now`, accepted/published/unpaused type, limits not saturated | running | attempt+1, new token, lease set |
+| claim | queued, `run_at <= now`, accepted/published/unpaused type, its [limit](#limits-and-pauses) permits it | running | attempt+1, new token, lease set |
 | heartbeat | token | running | lease extended; returns `cancel_requested_at`; 0 rows: the worker stops the task and discards its outcome |
 | progress | token | running | progress stored |
 | the handler returns | token | succeeded | result, `finished_at`, no reason |
@@ -227,20 +230,20 @@ a success and after a `requeue`.
 | `non_retryable`, `invalid_input`, `invalid_result` | token | failed | error |
 | `shutdown`: still running after the grace period | token | queued if `attempt < max_attempts` else failed; cancelled if cancel pending | error, `run_at = now` |
 | `worker_lost`: lease expired, found by a reaper | running, lease expired | as `shutdown` | as `shutdown` |
-| release: claimed, but the handler never started | token | queued; cancelled if cancel pending | attempt-1, `started_at` cleared, `run_at` kept |
+| release: claimed, but the handler never started | token | queued; cancelled if cancel pending | attempt-1, `started_at` cleared, `run_at` kept, its rate limit gets the start back |
 | cancel request | queued | cancelled | reason `cancelled`, `finished_at` |
 | cancel request | running | running | `cancel_requested_at`; cancel hint after commit |
 | `cancelled`: stopped after a cancel request | token | cancelled | `finished_at` |
 | requeue | failed or cancelled; no active dedupe-key conflict | queued | `max_attempts = attempt + 1`, run now, reason/cancel/finish cleared, error and attempt kept; wake hint |
-| pause / resume | published type | unchanged | type `paused` set/cleared; resume hints workers |
+| pause / resume | a name of a task type or a tag | unchanged | types `paused` set/cleared; resume hints workers |
 | purge | terminal, `finished_at < now - retention` | deleted | batched |
 
 Every state-changing row in this table inserts matching feed rows in the same statement;
 heartbeat, progress, a running cancellation request, pause/resume and purge do not.
 
 - **Claim order** is best-effort among unlocked eligible rows: priority desc, `run_at` asc, id
-  asc. A task whose limit is saturated is skipped and does not block lower-priority tasks; the
-  saturated types and keys are computed once per claim.
+  asc. A task that its limit does not permit now is skipped and does not block the tasks behind it.
+  Between task types that different workers claim at the same moment, the order is approximate.
 - **Dispatch:** each claim takes up to the worker's free slots and 256 rows, bounded by 512 KiB
   of stored input (`pg_column_size`); the first candidate is always admitted. The worker renews the
   leases of a claim whose answer took long. The last decision comes in the same step of the event
@@ -317,45 +320,96 @@ again by itself; it cannot tell you whether the work is done. Check the external
 call `requeue`. A claimed task whose worker still lives and knows that the handler did not start goes
 back to the queue without using an attempt.
 
-### Concurrency limits
+### Limits and pauses
 
-- A limit is `(task type, key)`: key null for the cluster-wide type limit (`max_concurrency`),
-  or the enqueue `concurrency_key` for `max_concurrency_per_key`. Keys are scoped per task type;
-  a task without a key is subject only to the type limit.
-- The published values in `task_types` are authoritative; a worker's own definition only feeds
-  the publish (last writer wins), so every worker enforces the same limits and a change takes
-  effect at the next claim. Lowering a limit below existing occupancy admits nothing until it
-  drops; existing valid leases are not revoked.
-- A worker that can currently run every published type reads a bounded global queue head. If it
-  cannot, or a row in that head is not eligible, the query takes bounded ordered index seeks per
-  eligible type and merges candidates globally. A claim therefore never locks, and so never
-  hides, queued rows of a published type that its worker does not accept. The function then
-  locks task rows with `FOR UPDATE SKIP LOCKED`. As each type is encountered, it locks its
-  policy row with `FOR SHARE SKIP LOCKED` (unlimited types) or `FOR UPDATE SKIP LOCKED` (limited
-  types); a concurrent policy change is rechecked after the lock, and a limit introduced
-  meanwhile upgrades the lock without waiting or skips the type. Raw SQL updates and publication
-  therefore both coordinate with claims.
-- Limited claims serialize per type and recount under a fresh read-committed snapshot,
-  including admissions pending in the same batch. Busy or paused types are skipped for the call;
-  type locks never wait, so claimers cannot deadlock.
-- The limit bounds valid leases, not live processes: after a false lease expiry, a stalled
-  worker may still execute until its next token check.
+A task type names a limit with `limit=`. The numbers belong to the database:
+
+```python
+await client.set_limit(name, *, rate=None, per=timedelta(seconds=1), burst=None, running=None, running_per_key=None)
+```
+
+| Argument | Meaning |
+|---|---|
+| `rate`, `per` | `rate` tasks start in each period. In any time `t`, at most `rate * t / per + burst` tasks start. |
+| `burst` | Tasks that start at the same moment after a quiet time. Default: 100 ms of the rate, at least 1. |
+| `running` | Tasks that run at once. |
+| `running_per_key` | Tasks that run at once for each `limit_key` of the enqueue call. A task without a key is not counted here. |
+
+- All numbers count over all workers and over all task types that name the limit. The same `limit_key`
+  under two limits is two keys.
+- Each call replaces all values. A limit without numbers does not restrict its tasks.
+- **Until somebody sets the limit, its tasks wait.** The worker warns at its start, `stats()` and
+  `get_task` say `limit_not_set`, and `fronta limit list` shows the name. So a wrong name never starts
+  tasks without their limit.
+- Call `set_limit` from a deployment script, or use `fronta limit set NAME --rate 50 --per 1 --burst 5
+  --running 10 --running-per-key 3`. At each start of the application, it would overwrite what an
+  operator has changed.
+- A change is exact from the return of the call: it waits for the claims that use the old numbers. After
+  a lower `running`, nothing starts until enough tasks have ended; running tasks are not stopped.
+- `await client.limits()` returns all limits: `name`, `rate`, `per`, `burst`, `running`,
+  `running_per_key`, `updated_at`.
+- A task type has the limit of its last publication, also in workers that know an older definition.
+- `running` and `running_per_key` count valid leases, not live processes: a worker that stalled for
+  longer than its lease can still execute until its next token check. `rate` counts claims, also those
+  of retries; a claimed task whose handler never started gives its start back.
+- A handler begins some milliseconds after its claim. So a service can see a few calls more than the
+  rate permits: at 300 per second up to 8, at 50 at most one. If it counts strictly, use a lower rate.
+- A worker learns by polling that the rate permits the next task, so a start can be up to
+  `poll_interval_s` late. Measured: rates of 50 and 300 per second are used completely, but of one task
+  per second, one worker uses 60% and four workers use 90%.
+
+`await client.pause(task=type)` or `pause(tag=tag)` stops starts: when the call returns, no worker starts
+a task of this type, or of any type with this tag. This includes a type that a worker publishes later.
+Running tasks continue. `resume(task=...)` or `resume(tag=...)` ends one pause; a type runs again when
+neither its name nor one of its tags is paused. A name that no published type has is accepted, with a
+warning in the log. `fronta pause --tag external` and `fronta resume` do the same and print the paused types.
+
+A queued task says why it waits, in `waiting` of `get_task`, and `stats()` says it for each type:
+
+| `waiting` | Meaning |
+|---|---|
+| `scheduled` | `run_at` is in the future (only for a task) |
+| `paused` | its type or one of its tags is paused |
+| `limit_not_set` | nobody has called `set_limit` for its limit |
+| `key_limit` | `running_per_key` tasks with its key run (only for a task) |
+| `parallel_limit` | `running` tasks of the limit run |
+| `rate_limit` | the rate permits the next start later |
+| null | it waits for a free worker that has the type |
+
+How it works:
+
+- A claim first locks the limits that have capacity and a due task, best task first, and not more limits
+  than it wants tasks. Then it counts under these locks, so the numbers are exact. A limit that another
+  claim holds is left out, and the worker looks again after 10 ms. No claim waits for a lock, so claims
+  cannot block each other.
+- One limit therefore has one claim at a time. Claims of other limits, and of types without a limit,
+  run beside it. To start many short tasks under one limit, use workers with a high
+  `FRONTA_CONCURRENCY`: one claim starts up to 256 tasks.
+- When a key has no free slot, a claim takes the waiting tasks of the key out of the queue index (column
+  `parked`), at most 1,000 in one claim. The end of a task returns as many tasks as the key has free
+  slots. So 100,000 waiting tasks of one customer cost the claims nothing. Each such task is
+  written two times more, and with many types on one limit per key, more tasks than one return for each
+  end: 5 types cost 5 kB of WAL for each task, 20 types 16 kB.
+- The reaper repairs what a completion cannot see, for example a limit that was changed with SQL. It logs
+  the number of returned tasks; normally there is nothing to return.
+- A claim reads one index range for each priority that a type uses. Up to 10 cost nothing; 1,000 make a
+  claim 3 to 10 times slower. So do not use a time stamp as the priority.
 
 ### Operator actions
 
-- `await client.get_task(id)` returns the latest durable row (not an event snapshot) and raises
-  `TaskNotFound` when it is absent or purged. `await client.list_tasks(type=, state=, key=,
+- `await client.get_task(id)` returns the latest durable row (not an event snapshot), with
+  [`waiting`](#limits-and-pauses) for a queued task, and raises `TaskNotFound` when it is absent or
+  purged. `await client.list_tasks(type=, state=, key=,
   before=, limit=50)` returns summaries, newest first; `before` is the last id of the previous page.
 - `await client.cancel(id)` cancels a queued task at once or asks a running one to stop, and returns
   the state; a finished task raises `NotCancellable`.
-- `await client.pause(task=type)` stops future claims after the operation commits; running attempts
-  continue, and worker publication preserves the flag. `resume(task=type)` clears it and wakes
-  workers. A type that no worker has published raises `UnknownTaskType`.
+- `pause`, `resume`, `set_limit` and `limits`: [limits and pauses](#limits-and-pauses).
 - `await client.requeue(id)` starts a failed or cancelled task once more, now. This start has no
   retries: if it fails, the task is `failed` again. The last error and the attempt count stay; the
   reason and the cancel request are cleared. Missing rows raise
   `TaskNotFound`; other states or an active dedupe-key conflict raise `NotRequeueable`.
-- `await client.stats()` returns `types` (`type`, `queued_due`, `queued_scheduled`, `running`,
+- `await client.stats()` returns `types` (`type`, `tags`, `limit`, `waiting`, `queued_due`,
+  `queued_scheduled`, `queued_parked` (a part of `queued_due`: their key has no free slot), `running`,
   `oldest_due_age_s`) and `subscriptions` (`name`, `backlog`, `oldest_event_age_s`,
   `backfill_pending`). Empty ages are null. These scan active tasks and unacknowledged events;
   cost grows with both backlogs.
@@ -523,11 +577,11 @@ It needs only the database.
 | Operation | REST | MCP tool |
 |---|---|---|
 | list task types | `GET /api/v1/task-types` | `list_task_types` |
-| enqueue | `POST /api/v1/tasks` `{type, input, retries?, priority?, run_at?, key?, concurrency_key?, metadata?}` → 201 `{id}` | `enqueue` |
+| enqueue | `POST /api/v1/tasks` `{type, input, retries?, priority?, run_at?, key?, limit_key?, metadata?}` → 201 `{id}` | `enqueue` |
 | get task | `GET /api/v1/tasks/{id}` | `get_task` |
 | list tasks | `GET /api/v1/tasks?type&state&key&before&limit` → `{items, next}` | `list_tasks` |
 | cancel | `POST /api/v1/tasks/{id}/cancel` → `{id, state}` | `cancel` |
-| pause / resume type | `POST /api/v1/task-types/{type}/pause` or `/resume` | `pause` / `resume` |
+| pause / resume type | `POST /api/v1/task-types/{type}/pause` or `/resume` → `{paused}`; true after a resume: one of its tags is paused | `pause` / `resume` |
 | requeue | `POST /api/v1/tasks/{id}/requeue` → `{id, state}` | `requeue` |
 | stats | `GET /api/v1/stats` | `stats` |
 
@@ -535,7 +589,7 @@ Enqueue validates the input against the published JSON schema and the caps. List
 summaries without the JSON columns, newest first, keyset-paginated by id (`before`). Errors: 401
 missing/invalid token, 404 unknown type or id, 409 not cancellable or not requeueable, 413 over
 the cap, 422 invalid input (schema mismatch, `priority` or `retries` outside their range, NUL or lone
-surrogates, an oversized key, a naive `run_at`). MCP reports the same cases as tool errors.
+surrogates, an oversized key, a naive `run_at`, for REST also an unknown field). MCP reports the same cases as tool errors.
 Request bodies over `payload_cap + progress_cap + 64 KiB` are refused with 413 before parsing.
 
 **Authentication:** `FRONTA_SERVER_TOKEN` is required; the server refuses to start without it,
@@ -612,7 +666,7 @@ no transactions therefore uses up to `pool_size + 3` connections.
 
 ### Initialization and upgrades
 
-`fronta db init` installs the tables, the claim function and `fronta.meta.schema_version` atomically
+`fronta db init` installs the tables, the functions and `fronta.meta.schema_version` atomically
 and idempotently. It defaults to a five-minute statement deadline including lock waits;
 `--timeout SECONDS` or `FRONTA_STATEMENT_TIMEOUT_S` overrides it. `fronta db sql` prints the same
 transactional DDL for administrator review. `fronta db init`, workers, servers and subscriptions
@@ -632,6 +686,9 @@ settings) are in the [changelog](CHANGELOG.md).
 (`fillfactor = 90`), so heartbeats are heap-only updates (measured 5000/5000 HOT, a third of the
 WAL). `tasks_key_idx (key, id) WHERE key IS NOT NULL` serves listing by key over history. The
 events table has an index on `created_at` so expiry checks never scan an unexpired backlog.
+
+`tasks_state_idx` does not contain succeeded tasks, because nearly all old tasks have succeeded. Your own
+query for another state uses it only if its text contains `state <> 'succeeded'`.
 
 ### PostgreSQL configuration
 
@@ -696,7 +753,7 @@ on the same device, and a host that swaps heavily cannot certify performance.
   the attempt before its lease ends. A database outage can still cause lease loss.
 - Every attempt belongs to its worker until settled, including when `Worker.run()` is cancelled
   or a background loop dies.
-- Concurrency limits bound valid leases, not live processes.
+- `running` and `running_per_key` of a limit bound valid leases, not live processes.
 - With an idle worker and a responsive database, hints wake claims promptly; polling and fenced
   heartbeat replies recover lost hints. A cancellation hint requests a durable check and cannot
   cancel a newer attempt by itself.

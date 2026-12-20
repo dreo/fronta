@@ -135,7 +135,7 @@ async def test_a_claim_that_lands_after_the_shutdown_signal_is_released_not_star
 
     async def claim_then_stop(*args, **kwargs):
         row = await original(*args, **kwargs)
-        if row:
+        if row.tasks:
             holder["worker"].request_shutdown()  # the signal lands while the claim is in flight
         return row
 
@@ -234,7 +234,9 @@ async def test_a_failing_scavenger_does_not_stop_the_reaper(
     await client.store.publish_types(conn, [sleep_task.spec])
     task_id = await client.store.enqueue(conn, NewTask("sleep", "{}", retries=1), notify=False)
     stale = (
-        await client.store.claim(conn, types=["sleep"], worker="ghost", lease_s=0.1, count=1)
+        (
+            await client.store.claim(conn, types=["sleep"], worker="ghost", lease_s=0.1, count=1)
+        ).tasks
         or [None]
     )[0]
     assert stale is not None
@@ -303,7 +305,7 @@ async def test_the_release_of_an_unstarted_claim_retries_through_an_outage(
 
     async def claim_then_stop(*args, **kwargs):
         row = await original_claim(*args, **kwargs)
-        if row:
+        if row.tasks:
             holder["worker"].request_shutdown()
         return row
 
@@ -333,7 +335,7 @@ async def test_a_worker_cancelled_during_a_claim_gives_the_tasks_back(client, mo
 
     async def claim(*args, **kwargs):
         rows = await original(*args, **kwargs)
-        if rows:
+        if rows.tasks:
             claimed.set()
             await asyncio.sleep(60)  # the answer is on its way
         return rows
@@ -401,7 +403,7 @@ async def test_an_immediate_shutdown_cuts_a_stuck_unstarted_release_short(
 
     async def claim_then_stop_twice(*args, **kwargs):
         row = await original_claim(*args, **kwargs)
-        if row:
+        if row.tasks:
             holder["worker"].request_shutdown()
             holder["worker"].request_shutdown()
         return row
@@ -435,9 +437,11 @@ async def _has_task_marker(task_id):
 
 
 async def batch_claims(client, conn, count=16, types=None):
-    return await client.store.claim(
-        conn, types=types or ["sleep"], worker="batch", lease_s=30, count=count
-    )
+    return (
+        await client.store.claim(
+            conn, types=types or ["sleep"], worker="batch", lease_s=30, count=count
+        )
+    ).tasks
 
 
 async def batch_seed(client, conn, definition=sleep_task, count=16):

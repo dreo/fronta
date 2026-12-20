@@ -66,7 +66,7 @@ def make_mcp(service: Service) -> MCPServer[Any]:
         priority: Annotated[int, Field(strict=True)] = 0,
         run_at: str | None = None,
         key: str | None = None,
-        concurrency_key: str | None = None,
+        limit_key: str | None = None,
         metadata: JSON = None,
     ) -> dict[str, int]:
         with _tool_errors():
@@ -77,7 +77,7 @@ def make_mcp(service: Service) -> MCPServer[Any]:
                 priority=priority,
                 run_at=_parse_run_at(run_at),
                 key=key,
-                concurrency_key=concurrency_key,
+                limit_key=limit_key,
                 metadata=metadata,
             )
         return {"id": task_id}
@@ -112,14 +112,12 @@ def make_mcp(service: Service) -> MCPServer[Any]:
     @mcp.tool(name="pause", description="Pause new admissions of a task type.")
     async def pause(type: str) -> dict[str, bool]:
         with _tool_errors():
-            await service.client.pause(task=type)
-        return {"paused": True}
+            return await service.set_paused(type, True)
 
     @mcp.tool(name="resume", description="Resume admissions of a task type.")
     async def resume(type: str) -> dict[str, bool]:
         with _tool_errors():
-            await service.client.resume(task=type)
-        return {"paused": False}
+            return await service.set_paused(type, False)
 
     @mcp.tool(
         name="requeue",

@@ -59,13 +59,7 @@ async def sleep_task(ctx: Context[Any], inp: In) -> Out:
     return await _timed_sleep(ctx, inp)
 
 
-@task(
-    "limited",
-    input=In,
-    output=Out,
-    max_concurrency=2,
-    max_concurrency_per_key=1,
-)
+@task("limited", input=In, output=Out, limit="service")
 async def limited_task(ctx: Context[Any], inp: In) -> Out:
     return await _timed_sleep(ctx, inp)
 

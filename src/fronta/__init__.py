@@ -28,6 +28,7 @@ from fronta.errors import (
 )
 from fronta.model import (
     Executor,
+    LimitRow,
     Reason,
     Sandbox,
     State,
@@ -35,6 +36,7 @@ from fronta.model import (
     TaskRow,
     TaskSummary,
     TaskTypeRow,
+    Waiting,
 )
 from fronta.worker import Worker
 
@@ -50,6 +52,7 @@ __all__ = [
     "FrontaError",
     "InputValidationError",
     "InvalidInput",
+    "LimitRow",
     "NonRetryableError",
     "NotCancellable",
     "NotRequeueable",
@@ -70,6 +73,7 @@ __all__ = [
     "TaskTypeRow",
     "Transaction",
     "UnknownTaskType",
+    "Waiting",
     "Worker",
     "__version__",
     "process_task",

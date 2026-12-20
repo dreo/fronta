@@ -79,7 +79,7 @@ def dsn(test_dsn: str) -> str:
     with psycopg.connect(test_dsn, autocommit=True) as conn:
         conn.execute(
             "TRUNCATE fronta.tasks, fronta.task_types, fronta.events, "
-            "fronta.subscriptions RESTART IDENTITY"
+            "fronta.subscriptions, fronta.limits, fronta.pauses RESTART IDENTITY"
         )
     return test_dsn
 

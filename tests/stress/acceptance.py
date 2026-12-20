@@ -23,7 +23,7 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from fronta import Client, Settings, Worker, task
-from fronta.model import Hint
+from fronta.model import Hint, NewLimit
 from tests.conftest import running_all, wait_until
 from tests.stress.__main__ import db_snapshot, rows, scalar, seed, source_fingerprint
 from tests.stress.backfill import measure as backfill
@@ -89,16 +89,16 @@ async def contention(conn, dsn, duration):
     definitions = []
     for name in ("contention_a", "contention_b", "contention_c"):
 
-        @task(name, input=Input, max_concurrency=8, max_concurrency_per_key=2)
+        @task(name, input=Input, limit=name)
         async def handler(ctx, _inp):
             row = ctx._attempt.row
-            keys = (row.type, (row.type, row.concurrency_key))
+            keys = (row.type, (row.type, row.limit_key))
             for key in keys:
                 active[key] += 1
                 peaks[key] = max(peaks[key], active[key])
             try:
                 assert active[row.type] <= 8
-                assert active[row.type, row.concurrency_key] <= 2
+                assert active[row.type, row.limit_key] <= 2
                 await asyncio.sleep(0.01)
             finally:
                 for key in keys:
@@ -115,6 +115,8 @@ async def contention(conn, dsn, duration):
     fleet = [Worker(Client(settings=settings), definitions) for _ in range(20)]
     client = Client(dsn)
     await client.store.publish_types(conn, [d.spec for d in definitions])
+    for name in config["types"]:
+        await client.store.set_limit(conn, NewLimit(name, running=8, running_per_key=2))
     await seed(conn, config, 10000)
     before = await db_snapshot(conn)
     samples, submitted = [], 10000

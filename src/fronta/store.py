@@ -11,7 +11,7 @@ write that comes too late changes nothing and is missing in the answer.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -20,9 +20,13 @@ if TYPE_CHECKING:
 
     from fronta.model import (
         Applied,
+        Claim,
         Completion,
         Hint,
+        LimitRow,
+        NewLimit,
         NewTask,
+        Published,
         State,
         TaskEvent,
         TaskFilter,
@@ -75,7 +79,7 @@ class Store[TxT](Protocol):
         """Tell the other processes after a commit. Never blocks and never fails."""
 
     async def listen(self, on_hint: Callable[[Hint], None]) -> None:
-        """Pass on the task and cancel hints of all processes until cancelled; survive outages."""
+        """Pass on the hints of all processes, except `feed`, until cancelled; survive outages."""
 
     # ------------------------------------------------------------------ tasks
 
@@ -94,8 +98,11 @@ class Store[TxT](Protocol):
         count: int,
         *,
         token: UUID | None = None,
-    ) -> list[TaskRow]:
+    ) -> Claim:
         """Start up to `count` due tasks with a full lease, in queue order.
+
+        Only tasks whose type is not paused and whose limit permits one more start. It waits for no
+        other worker.
 
         `token` fences all attempts of this claim and must be new for each one. A caller that makes
         it can give the tasks back if the answer gets lost.
@@ -137,14 +144,37 @@ class Store[TxT](Protocol):
 
     # ------------------------------------------------------------------ operation
 
-    async def publish_types(self, tx: TxT, specs: list[TaskTypeSpec]) -> dict[str, str]:
-        """Publish all definitions or none: name -> the fingerprint that was replaced."""
+    async def publish_types(self, tx: TxT, specs: list[TaskTypeSpec]) -> list[Published]:
+        """Publish all definitions or none."""
 
     async def get_task_types(self, tx: TxT) -> list[TaskTypeRow]: ...
 
     async def get_task_type(self, tx: TxT, name: str) -> TaskTypeRow | None: ...
 
-    async def set_paused(self, tx: TxT, task_type: str, paused: bool) -> None: ...
+    async def set_paused(
+        self, tx: TxT, kind: Literal["task", "tag"], name: str, paused: bool
+    ) -> dict[str, bool]:
+        """Returns the known types with this name or tag: type -> whether it is paused now.
+
+        After the commit no claim starts a task of a paused type.
+        """
+
+    async def set_limit(self, tx: TxT, limit: NewLimit) -> None:
+        """Create a limit or replace all its values. The used part of the rate stays used."""
+
+    async def limits(self, tx: TxT) -> list[LimitRow]: ...
+
+    async def unpark_unlimited(self, tx: TxT) -> dict[str, int]:
+        """Return up to 1000 parked tasks of types without a limit per key: type -> number."""
+
+    async def check_limits(self, tx: TxT) -> list[tuple[str, str]]:
+        """Find what no completion repairs: the (type, limit_key) of parked tasks with a free slot.
+
+        Also corrects the buckets after the clock of the database was set back.
+        """
+
+    async def unpark(self, tx: TxT, keys: list[tuple[str, str]]) -> dict[str, int]:
+        """Return the next tasks of these (type, limit_key) to the queue: limit -> number."""
 
     async def stats(self, tx: TxT) -> dict[str, Any]: ...
 

@@ -32,8 +32,8 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
 import fronta
-from fronta import Client, Settings, State, postgres
-from fronta.model import TaskFilter
+from fronta import Client, Settings, State
+from fronta.model import Executor, NewLimit, TaskFilter, TaskTypeSpec
 from tests.stress.worker import Input, definition, payload_text
 
 REPO = Path(__file__).resolve().parents[2]
@@ -82,7 +82,7 @@ async def seed(conn, config, n, *, state="queued", task_type="stress", priority=
     payload = payload_text(config)
     task_types = config.get("types", [task_type]) if task_type == "stress" else [task_type]
     await conn.execute(
-        "INSERT INTO fronta.tasks (type, state, input, concurrency_key, priority, run_at,"
+        "INSERT INTO fronta.tasks (type, state, input, limit_key, priority, run_at,"
         " max_attempts, finished_at, token, lease_until)"
         " SELECT (%s::text[])[(g-1) %% cardinality(%s::text[])+1], %s,"
         " jsonb_build_object('n', g, 'payload', %s::text),"
@@ -139,13 +139,13 @@ async def wait_done(conn, expected, processes, timeout):
             if proc.poll() is not None:
                 raise RuntimeError(f"worker exited early: {proc.returncode}")
         # Counting all completed history every 100 ms becomes a material CPU load in long soaks.
-        # Materialized ordered LIMITs keep both probes on their small active-state indexes.
+        # Materialized ordered LIMITs keep both probes on the small index of the other states.
         active = await scalar(
             conn,
             "WITH queued AS MATERIALIZED (SELECT id FROM fronta.tasks"
-            " WHERE state='queued' ORDER BY priority DESC,run_at,id LIMIT 1),"
+            " WHERE state='queued' AND state<>'succeeded' ORDER BY id LIMIT 1),"
             " running AS MATERIALIZED (SELECT id FROM fronta.tasks"
-            " WHERE state='running' ORDER BY type,concurrency_key LIMIT 1)"
+            " WHERE state='running' AND state<>'succeeded' ORDER BY id LIMIT 1)"
             " SELECT EXISTS(SELECT FROM queued) OR EXISTS(SELECT FROM running)",
         )
         if not active:
@@ -331,6 +331,14 @@ async def drain(conn, dsn, config, directory):
     definitions = [definition(config, name) for name in config.get("types", ["stress"])]
     store = Client(dsn).store
     await store.publish_types(conn, [d.spec for d in definitions])
+    for d in definitions:
+        if d.limit is not None:
+            limit = NewLimit(
+                d.limit,
+                running=config.get("type_limit"),
+                running_per_key=config.get("key_limit"),
+            )
+            await store.set_limit(conn, limit)
     try:
         for i in range(config.get("workers", 1)):
             output = directory / f"worker-{i}.json"
@@ -502,7 +510,7 @@ async def live_produce(dsn, config, definitions, n):
             await client.enqueue(
                 definitions[i % len(definitions)],
                 Input(n=i, payload=payload),
-                concurrency_key=f"k{i % config['keys']}" if config.get("keys") else None,
+                limit_key=f"k{i % config['keys']}" if config.get("keys") else None,
             )
 
     async with Client(settings=Settings(dsn=dsn, pool_size=clients)) as client:
@@ -601,10 +609,10 @@ async def claims(conn, dsn, config, _directory):
     elif shape == "unrelated":
         await seed(conn, {}, backlog, task_type="other", priority=10)
     elif shape == "saturated":
-        await conn.execute(
-            "INSERT INTO fronta.task_types SELECT 'other', executor, input_schema,"
-            " output_schema, 1, NULL, fingerprint, updated_at, false FROM fronta.task_types"
+        await store.publish_types(
+            conn, [TaskTypeSpec("other", Executor.ASYNCIO, {}, None, limit_name="one")]
         )
+        await store.set_limit(conn, NewLimit("one", running=1))
         await seed(conn, {}, 1, state="running", task_type="other")
         await seed(conn, {}, backlog, task_type="other", priority=10)
     elif shape == "history":
@@ -614,19 +622,12 @@ async def claims(conn, dsn, config, _directory):
     await seed(conn, {}, config.get("eligible", 200))
     await conn.execute("VACUUM ANALYZE fronta.tasks")
     types = ["stress", "other"] if shape == "saturated" else ["stress"]
-    candidate_params = {
-        "types": types,
-        "skip": [],
-        "skip_types": [],
-        "skip_key_types": [],
-        "skip_keys": [],
-        "count": 1,
-    }
     async with conn.transaction():
         plan = await scalar(
             conn,
-            sql.SQL("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ") + postgres._CANDIDATE,
-            candidate_params,
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)"
+            " SELECT * FROM fronta.claim(%s::text[], 'probe', 30, 1, 1, gen_random_uuid())",
+            (types,),
         )
         raise psycopg.Rollback
     timings = []
@@ -634,17 +635,16 @@ async def claims(conn, dsn, config, _directory):
     start = time.monotonic()
     for _ in range(config.get("samples", 50)):
         begin = time.monotonic()
-        row = await store.claim(conn, types, "probe", lease_s=30, count=1)
+        claim = await store.claim(conn, types, "probe", lease_s=30, count=1)
         timings.append(time.monotonic() - begin)
-        assert len(row) == 1
-        assert row[0].type == "stress"
+        assert [row.type for row in claim.tasks] == ["stress"]
     end = time.monotonic()
     return {
         "start": start,
         "end": end,
         "elapsed_s": end - start,
         "claim_latency": percentiles(timings),
-        "candidate_plan": plan,
+        "claim_plan": plan,
         "correctness": {"claimed": len(timings)},
         "statements": await profile(conn),
     }

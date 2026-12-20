@@ -10,7 +10,7 @@ permanently at claim time.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Protocol
 
 from pydantic import BaseModel, ValidationError
@@ -72,20 +72,23 @@ class TaskDefinition[InputT: BaseModel, OutputT]:
         input_model: type[InputT],
         output_model: type[BaseModel] | None,
         handler: Handler[InputT, OutputT] | None,
-        max_concurrency: int | None,
-        max_concurrency_per_key: int | None,
+        limit: str | None,
+        tags: Sequence[str],
     ) -> None:
         check_name(name)
-        for limit in (max_concurrency, max_concurrency_per_key):
-            if limit is not None and not (isinstance(limit, int) and limit >= 1):
-                msg = f"a concurrency limit must be None or an integer >= 1, got {limit!r}"
-                raise ValueError(msg)
+        if limit is not None:
+            check_name(limit, "limit name")
+        if isinstance(tags, str):
+            msg = f"tags must be a sequence of names, got the single text {tags!r}"
+            raise InvalidInput(msg)
+        for tag in tags:
+            check_name(tag, "tag")
         self.name = name
         self.input_model = input_model
         self.output_model = output_model
         self.handler = handler
-        self.max_concurrency = max_concurrency
-        self.max_concurrency_per_key = max_concurrency_per_key
+        self.limit = limit
+        self.tags = tuple(sorted(set(tags)))
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self.name!r}>"
@@ -101,8 +104,8 @@ class TaskDefinition[InputT: BaseModel, OutputT]:
                 if self.output_model is None
                 else self.output_model.model_json_schema(mode="serialization")
             ),
-            max_concurrency=self.max_concurrency,
-            max_concurrency_per_key=self.max_concurrency_per_key,
+            tags=self.tags,
+            limit_name=self.limit,
         )
 
     def encode_input(self, input: InputT | Mapping[str, Any], cap: int) -> str:
@@ -145,8 +148,8 @@ class ProcessTaskDefinition[InputT: BaseModel](TaskDefinition[InputT, dict[str, 
         argv: tuple[str, ...],
         input_model: type[InputT],
         sandbox: Sandbox,
-        max_concurrency: int | None,
-        max_concurrency_per_key: int | None,
+        limit: str | None,
+        tags: Sequence[str],
     ) -> None:
         if not argv:
             msg = "argv must not be empty"
@@ -156,8 +159,8 @@ class ProcessTaskDefinition[InputT: BaseModel](TaskDefinition[InputT, dict[str, 
             input_model=input_model,
             output_model=None,
             handler=None,
-            max_concurrency=max_concurrency,
-            max_concurrency_per_key=max_concurrency_per_key,
+            limit=limit,
+            tags=tags,
         )
         self.argv = argv
         self.sandbox = sandbox
@@ -168,10 +171,14 @@ def task[InputT: BaseModel, OutputT](
     *,
     input: type[InputT],
     output: type[BaseModel] | None = None,
-    max_concurrency: int | None = None,
-    max_concurrency_per_key: int | None = None,
+    limit: str | None = None,
+    tags: Sequence[str] = (),
 ) -> Callable[[Handler[InputT, OutputT]], TaskDefinition[InputT, OutputT]]:
-    """Declare an asyncio task type. Decorates `async def handler(ctx, input) -> output`."""
+    """Declare an asyncio task type. Decorates `async def handler(ctx, input) -> output`.
+
+    `limit` names a limit that `Client.set_limit` sets; until then the tasks wait. Several types can
+    share one limit. `Client.pause` can stop all types that have one of these `tags`.
+    """
 
     def decorate(handler: Handler[InputT, OutputT]) -> TaskDefinition[InputT, OutputT]:
         return TaskDefinition(
@@ -179,8 +186,8 @@ def task[InputT: BaseModel, OutputT](
             input_model=input,
             output_model=output,
             handler=handler,
-            max_concurrency=max_concurrency,
-            max_concurrency_per_key=max_concurrency_per_key,
+            limit=limit,
+            tags=tags,
         )
 
     return decorate
@@ -192,8 +199,8 @@ def process_task[InputT: BaseModel](  # noqa: PLR0913  # one keyword per field
     *,
     input: type[InputT],
     sandbox: Sandbox | None = None,
-    max_concurrency: int | None = None,
-    max_concurrency_per_key: int | None = None,
+    limit: str | None = None,
+    tags: Sequence[str] = (),
 ) -> ProcessTaskDefinition[InputT]:
     """Declare a sandboxed process task type. `argv[0]` is resolved inside the sandbox."""
     return ProcessTaskDefinition(
@@ -201,6 +208,6 @@ def process_task[InputT: BaseModel](  # noqa: PLR0913  # one keyword per field
         argv=tuple(argv),
         input_model=input,
         sandbox=sandbox or Sandbox(),
-        max_concurrency=max_concurrency,
-        max_concurrency_per_key=max_concurrency_per_key,
+        limit=limit,
+        tags=tags,
     )

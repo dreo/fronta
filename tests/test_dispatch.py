@@ -16,7 +16,7 @@ import pytest
 
 from fronta import Client, Reason, Settings, State, Worker, task
 from fronta import worker as worker_module
-from fronta.model import Completion, NewTask
+from fronta.model import Claim, Completion, NewTask
 from fronta.worker import _Completions
 from tests.conftest import FAST, completion, settle, wait_until
 from tests.workers import In, limited_task, sleep_task
@@ -42,18 +42,18 @@ async def _remaining_lease(conn, task_id) -> float:
 
 
 async def test_a_claim_skips_a_locked_type_and_later_returns_a_full_lease(client, conn, dsn):
+    await client.set_limit("service", running=2)
     await client.store.publish_types(conn, [limited_task.spec])
     await client.store.enqueue(conn, NewTask("limited", "{}"), notify=False)
     async with await psycopg.AsyncConnection.connect(dsn) as holder:
         await holder.execute(LOCK_TYPE_ROW)
-        assert (
-            await asyncio.wait_for(
-                client.store.claim(conn, types=["limited"], worker="w", lease_s=2, count=16),
-                0.5,
-            )
-            == []
-        )
-    rows = await client.store.claim(conn, types=["limited"], worker="w", lease_s=2, count=16)
+        assert await asyncio.wait_for(
+            client.store.claim(conn, types=["limited"], worker="w", lease_s=2, count=16),
+            0.5,
+        ) == Claim([], again=True)
+    rows = (
+        await client.store.claim(conn, types=["limited"], worker="w", lease_s=2, count=16)
+    ).tasks
     assert len(rows) == 1
     assert await _remaining_lease(conn, rows[0].id) > 1.5
 
@@ -62,7 +62,8 @@ async def test_a_heartbeat_delayed_by_a_row_lock_carries_a_full_lease(client, co
     await client.store.publish_types(conn, [sleep_task.spec])
     task_id = await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
     row = (
-        await client.store.claim(conn, types=["sleep"], worker="w", lease_s=2.0, count=1) or [None]
+        (await client.store.claim(conn, types=["sleep"], worker="w", lease_s=2.0, count=1)).tasks
+        or [None]
     )[0]
     assert row is not None
     async with await psycopg.AsyncConnection.connect(dsn) as holder:
@@ -81,7 +82,7 @@ async def test_completion_locks_follow_renewal_id_order(client, conn, dsn, opera
     for _ in range(2):
         await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
     rows = sorted(
-        await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=2),
+        (await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=2)).tasks,
         key=lambda row: row.id,
     )
     low, high = rows
@@ -125,6 +126,7 @@ async def test_a_worker_behind_a_long_type_lock_runs_the_task_once_with_a_fresh_
 ):
     """The lock outlives the lease (1 s): claims give up at half a lease and retry; the eventual
     claim runs the task exactly once while the worker's own reaper keeps running."""
+    await client.set_limit("service", running=2)
     async with run_worker(Worker(client, [limited_task])):
         async with await psycopg.AsyncConnection.connect(dsn) as holder:
             await holder.execute(LOCK_TYPE_ROW)
@@ -150,7 +152,7 @@ async def test_a_claimed_row_starts_before_slower_sibling_claims_return(
         calls["n"] += 1
         if calls["n"] == 2:
             await asyncio.sleep(3.0)
-            return []
+            return Claim([])
         return await original(*args, **kwargs)
 
     monkeypatch.setattr(tuned.store, "claim", claim)
@@ -180,7 +182,7 @@ async def test_a_claim_returned_after_its_lease_expired_does_not_run(
 
     async def claim(*args, **kwargs):
         row = await original(*args, **kwargs)
-        if row and not delayed["done"]:
+        if row.tasks and not delayed["done"]:
             delayed["done"] = True
             await asyncio.sleep(3.0)  # the 1 s lease expires and the reaper acts meanwhile
         return row
@@ -291,9 +293,11 @@ async def test_a_handler_never_starts_with_an_old_lease_after_the_loop_was_block
 
 
 async def batch_claims(client, conn, count=16, types=None):
-    return await client.store.claim(
-        conn, types=types or ["sleep"], worker="batch", lease_s=30, count=count
-    )
+    return (
+        await client.store.claim(
+            conn, types=types or ["sleep"], worker="batch", lease_s=30, count=count
+        )
+    ).tasks
 
 
 async def batch_seed(client, conn, definition=sleep_task, count=16):
@@ -586,7 +590,7 @@ async def test_poll_backoff_resets_on_dispatch_and_wake(settings, monkeypatch, j
     async def claim(_types, _count):
         nonlocal claims
         claims += 1
-        return claims == 4
+        return Claim([object()] if claims == 4 else [])
 
     async def wait(coro, timeout):
         coro.close()
@@ -597,7 +601,7 @@ async def test_poll_backoff_resets_on_dispatch_and_wake(settings, monkeypatch, j
             worker._stopping.set()
         raise TimeoutError
 
-    monkeypatch.setattr(worker, "_claim_batch_and_dispatch", claim)
+    monkeypatch.setattr(worker, "_claim_and_dispatch", claim)
     monkeypatch.setattr(worker_module.random, "uniform", lambda _lo, _hi: jitter)
     monkeypatch.setattr(worker_module.asyncio, "wait_for", wait)
     await worker._claim_loop()

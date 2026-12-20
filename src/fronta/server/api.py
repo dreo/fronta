@@ -7,7 +7,7 @@ from datetime import datetime  # noqa: TC003  # pydantic evaluates the annotatio
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from fronta.model import JSON, MAX_PRIORITY, MAX_RETRIES, MIN_PRIORITY, State
 from fronta.server.service import Service, task_to_dict
@@ -42,13 +42,15 @@ router = APIRouter(prefix="/api/v1", dependencies=[Depends(require_auth)])
 
 
 class EnqueueRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")  # a wrong `limit_key` would start without its limit
+
     type: str = Field(min_length=1, max_length=255)
     input: dict[str, Any]
     retries: int = Field(0, strict=True, ge=0, le=MAX_RETRIES)
     priority: int = Field(0, strict=True, ge=MIN_PRIORITY, le=MAX_PRIORITY)
     run_at: datetime | None = None
     key: str | None = Field(None, min_length=1, max_length=1024)
-    concurrency_key: str | None = Field(None, min_length=1, max_length=1024)
+    limit_key: str | None = Field(None, min_length=1, max_length=1024)
     metadata: JSON = None
 
 
@@ -70,7 +72,7 @@ async def enqueue(
         priority=body.priority,
         run_at=body.run_at,
         key=body.key,
-        concurrency_key=body.concurrency_key,
+        limit_key=body.limit_key,
         metadata=body.metadata,
     )
     return {"id": task_id}
@@ -106,16 +108,14 @@ async def cancel(task_id: int, service: Annotated[Service, Depends(get_service)]
 async def pause(
     task_type: str, service: Annotated[Service, Depends(get_service)]
 ) -> dict[str, bool]:
-    await service.client.pause(task=task_type)
-    return {"paused": True}
+    return await service.set_paused(task_type, True)
 
 
 @router.post("/task-types/{task_type:path}/resume")
 async def resume(
     task_type: str, service: Annotated[Service, Depends(get_service)]
 ) -> dict[str, bool]:
-    await service.client.resume(task=task_type)
-    return {"paused": False}
+    return await service.set_paused(task_type, False)
 
 
 @router.post("/tasks/{task_id}/requeue")
