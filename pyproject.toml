@@ -45,12 +45,22 @@ Issues = "https://github.com/dreo/fronta/issues"
 Changelog = "https://github.com/dreo/fronta/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-# `fronta server` (REST + MCP + dashboard); workers and the SDK do not need it.
-server = [
+# The client, the worker and the CLI for the database need none of them. They repeat the packages of
+# `server`: deptry takes `fronta[server]` for an unused dependency.
+server = [                               # `fronta server`: REST and the dashboard
     "fastapi>=0.110,<1",                 # lifespan= and Annotated dependencies
-    "mcp>=2.2,<3",                       # 2.2: StreamableHTTP advisory fixes; streamable_http_app(max_request_body_size=)
-    "uvicorn>=0.31.1,<1",                  # timeout_graceful_shutdown=
+    "uvicorn>=0.31.1,<1",                # timeout_graceful_shutdown=
 ]
+dashboard = [                            # the same as `server`: the page has no package of its own
+    "fastapi>=0.110,<1",
+    "uvicorn>=0.31.1,<1",
+]
+mcp = [                                  # `server` with /mcp
+    "fastapi>=0.110,<1",
+    "mcp>=2.2,<3",                       # 2.2: StreamableHTTP advisory fixes; streamable_http_app(max_request_body_size=)
+    "uvicorn>=0.31.1,<1",
+]
+bubblewrap = []                          # process tasks: `bwrap` comes from the Linux distribution
 
 [project.scripts]
 fronta = "fronta.cli:main"
@@ -103,7 +113,7 @@ root_package = "fronta"
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Layers: cli > server | worker > delivery | executors > client : definitions : workflow > sandbox > postgres > postgres_runs | hints > silence > store | codec > model | config > errors | cleanup"
+name = "Layers: cli > server | worker > delivery | executors > client : definitions : workflow > sandbox > proxy | cgroup > postgres > postgres_runs | hints > silence > store | codec > model | config > errors | cleanup"
 type = "layers"
 layers = [
     "fronta.cli",
@@ -111,6 +121,7 @@ layers = [
     "fronta.delivery | fronta.executors",
     "fronta.client : fronta.definitions : fronta.workflow",  # each names the others in its types
     "fronta.sandbox",
+    "fronta.proxy | fronta.cgroup",
     "fronta.postgres",
     "fronta.postgres_runs | fronta.hints",
     "fronta.silence",
@@ -138,6 +149,8 @@ source_modules = [
     "fronta.delivery",
     "fronta.workflow",
     "fronta.sandbox",
+    "fronta.proxy",
+    "fronta.cgroup",
     "fronta.store",
     "fronta.codec",
     "fronta.model",
@@ -146,6 +159,36 @@ source_modules = [
     "fronta.cleanup",
 ]
 forbidden_modules = ["psycopg", "psycopg_pool"]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "Only the server knows the packages of the extra `server`"
+type = "forbidden"
+source_modules = [
+    "fronta.cli",
+    "fronta.worker",
+    "fronta.executors",
+    "fronta.client",
+    "fronta.definitions",
+    "fronta.sandbox",
+    "fronta.postgres",
+    "fronta.hints",
+    "fronta.silence",
+    "fronta.store",
+    "fronta.codec",
+    "fronta.model",
+    "fronta.config",
+    "fronta.errors",
+    "fronta.cleanup",
+]
+forbidden_modules = ["fastapi", "starlette", "uvicorn", "mcp"]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "The server works without the extra `mcp`"
+type = "forbidden"
+source_modules = ["fronta.server.app", "fronta.server.api", "fronta.server.service"]
+forbidden_modules = ["mcp"]
 allow_indirect_imports = true
 
 [tool.pytest.ini_options]

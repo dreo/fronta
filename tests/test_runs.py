@@ -343,9 +343,9 @@ async def test_errors_in_on_events_repeat_the_same_events(client, caplog, run_wo
         assert "a bug" in rows["raise"].error["traceback"]
         assert rows["raise"].state == {}
         assert rows["healthy"].state == {"seen": 1}
-        (backlog,) = (await client.stats())["workflows"]
-        assert (backlog["workflow"], backlog["events"], backlog["failing_runs"]) == ("Broken", 3, 3)
-        assert backlog["last_error"]["run"] in ("raise", "hang", "large")
+        (backlog,) = (await client.stats()).workflows
+        assert (backlog.workflow, backlog.events, backlog.failing_runs) == ("Broken", 3, 3)
+        assert backlog.last_error["run"] in ("raise", "hang", "large")
         workflow.broken = False
 
         async def repaired() -> bool:
@@ -355,7 +355,7 @@ async def test_errors_in_on_events_repeat_the_same_events(client, caplog, run_wo
             )
 
         await wait_until(repaired, timeout=20)
-        assert (await client.stats())["workflows"] == []
+        assert (await client.stats()).workflows == []
     assert STARTED[666] == 0
     assert "on_events of Broken failed for run 'raise'" in caplog.text
 
@@ -461,9 +461,9 @@ async def test_events_wait_for_a_worker_with_the_class(
 
     async with run_worker(Worker(client, [job_task])):
         await wait_until(warned)
-        (backlog,) = (await client.stats())["workflows"]
-        assert (backlog["events"], backlog["failing_runs"]) == (1, 0)
-        assert backlog["oldest_event_age_s"] > 1
+        (backlog,) = (await client.stats()).workflows
+        assert (backlog.events, backlog.failing_runs) == (1, 0)
+        assert backlog.oldest_event_age_s > 1
         # No retention time removes what is not delivered.
         await conn.execute("UPDATE fronta.tasks SET finished_at = now() - interval '1 year'")
         await conn.execute("UPDATE fronta.runs SET updated_at = now() - interval '1 year'")

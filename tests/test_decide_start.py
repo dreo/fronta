@@ -351,9 +351,9 @@ async def test_a_missing_class_holds_up_only_its_tasks(client, run_worker, caplo
     assert STARTED == [(3, 1)]
     row = await client.get_task(ids[0])
     assert (row.state, row.waiting) == ("queued", "workflow")
-    (backlog,) = (await client.stats())["workflows"]
-    assert (backlog["workflow"], backlog["queued_due"], backlog["events"]) == ("Gate", 2, 0)
-    assert backlog["oldest_due_age_s"] > 1
+    (backlog,) = (await client.stats()).workflows
+    assert (backlog.workflow, backlog.queued_due, backlog.events) == ("Gate", 2, 0)
+    assert backlog.oldest_due_age_s > 1
 
     class Simplified:
         """A later deployment removed the method: the tasks start without a question."""

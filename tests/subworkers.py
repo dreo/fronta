@@ -7,6 +7,7 @@ from tests.workers import (
     blocker_task,
     echo_proc,
     lifespan,
+    limited_program,
     long_proc,
     progress_task,
     sleep_task,
@@ -22,3 +23,4 @@ fatal_worker = Worker(client, [stubborn_task, sleep_task])
 blocker_worker = Worker(client, [blocker_task])
 e2e_worker = Worker(client, [sleep_task, progress_task, state_task], lifespan=lifespan)
 e2e_process_worker = Worker(client, [echo_proc])
+limited_worker = Worker(client, [limited_program])

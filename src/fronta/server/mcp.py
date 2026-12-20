@@ -1,4 +1,4 @@
-"""MCP tools (streamable HTTP), 1:1 with the REST operations."""
+"""MCP tools (streamable HTTP), 1:1 with the REST operations. Needs the extra `mcp`."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.tools import Tool
+from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field
 
 from fronta.errors import FrontaError
@@ -15,9 +17,38 @@ from fronta.model import JSON, State
 from fronta.server.service import task_to_dict
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
+    from starlette.types import ASGIApp
+
+    from fronta.config import Settings
     from fronta.server.service import Service
+
+_LOOPBACK_HOSTS = ("127.0.0.1:*", "localhost:*", "[::1]:*")
+_LOOPBACK_ORIGINS = ("http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*")
+
+
+def transport_security(settings: Settings) -> TransportSecuritySettings | None:
+    """DNS-rebinding protection for the MCP endpoint: loopback plus the configured public names.
+
+    With nothing configured the MCP SDK's own defaults apply: loopback hosts only on a loopback
+    bind, no check on other binds. `FRONTA_SERVER_ALLOWED_HOSTS` / `_ORIGINS` add the names a
+    reverse proxy forwards (a bare host also matches any port) while keeping the check enabled.
+    """
+    hosts = settings.allowed_hosts()
+    origins = settings.allowed_origins()
+    if not hosts and not origins:
+        return None
+    allowed_hosts = list(_LOOPBACK_HOSTS)
+    for host in hosts:
+        allowed_hosts.append(host)
+        if not host.endswith(":*") and ":" not in host.rsplit("]", 1)[-1]:
+            allowed_hosts.append(f"{host}:*")
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=allowed_hosts,
+        allowed_origins=[*_LOOPBACK_ORIGINS, *origins],
+    )
 
 
 @contextmanager
@@ -42,18 +73,34 @@ def _parse_run_at(value: str | None) -> datetime | None:
     return parsed
 
 
-def make_mcp(service: Service) -> MCPServer[Any]:
-    """The MCP server exposing the control plane over `service`."""
-    mcp: MCPServer[Any] = MCPServer(
-        "fronta",
-        instructions="Enqueue, inspect and cancel Fronta tasks. Task types list the input schema.",
-    )
+def _strict(tool: Tool) -> Tool:
+    """Refuse unknown arguments, also in the published schema.
 
-    @mcp.tool(name="list_task_types", description="Published task types with their input schemas.")
+    The SDK ignores them, and a task with a wrong `limit_key` would start without its limit.
+    """
+    arguments = tool.fn_metadata.arg_model
+    arguments.model_config["extra"] = "forbid"
+    arguments.model_rebuild(force=True)
+    tool.parameters = arguments.model_json_schema(by_alias=True)
+    return tool
+
+
+def make_mcp(service: Service, body_limit: int) -> tuple[MCPServer[Any], ASGIApp]:
+    """The MCP server over `service`, and its ASGI app, which answers exactly `/mcp`."""
+    tools: list[Tool] = []
+
+    def tool[**P, R](name: str, description: str) -> Callable[[Callable[P, R]], Callable[P, R]]:
+        def register(function: Callable[P, R]) -> Callable[P, R]:
+            tools.append(_strict(Tool.from_function(function, name, description=description)))
+            return function
+
+        return register
+
+    @tool(name="list_task_types", description="Published task types with their input schemas.")
     async def list_task_types() -> list[dict[str, Any]]:
         return await service.list_task_types()
 
-    @mcp.tool(
+    @tool(
         name="enqueue",
         description="Enqueue a task; returns its id (dedupe by key). It starts at most"
         " 1 + `retries` times.",
@@ -82,14 +129,16 @@ def make_mcp(service: Service) -> MCPServer[Any]:
             )
         return {"id": task_id}
 
-    @mcp.tool(
-        name="get_task", description="One task with its input, result, reason, error and progress."
+    @tool(
+        name="get_task",
+        description="One task with its input, result, error and progress. `reason`: why its last"
+        " attempt ended; `waiting`: why it cannot start now.",
     )
     async def get_task(id: int) -> dict[str, Any]:
         with _tool_errors():
             return task_to_dict(await service.client.get_task(id))
 
-    @mcp.tool(name="list_tasks", description="Task summaries, newest first; keyset by `before`.")
+    @tool(name="list_tasks", description="Task summaries, newest first; keyset by `before`.")
     async def list_tasks(
         type: str | None = None,
         state: str | None = None,
@@ -101,25 +150,34 @@ def make_mcp(service: Service) -> MCPServer[Any]:
             selected = None if state is None else State(state)
         except ValueError as exc:
             raise ToolError(f"invalid state {state!r}") from exc
-        return await service.list_tasks(type, selected, key, before, limit)
+        with _tool_errors():
+            return await service.list_tasks(type, selected, key, before, limit)
 
-    @mcp.tool(name="cancel", description="Cancel a queued task at once or a running one soon.")
+    @tool(name="cancel", description="Cancel a queued task at once or a running one soon.")
     async def cancel(id: int) -> dict[str, Any]:
         with _tool_errors():
             state = await service.client.cancel(id)
         return {"id": id, "state": state.value}
 
-    @mcp.tool(name="pause", description="Pause new admissions of a task type.")
-    async def pause(type: str) -> dict[str, bool]:
+    @tool(
+        name="pause",
+        description="Start no more tasks of one task type (`task`) or of all types with one"
+        " `tag`. Running tasks continue.",
+    )
+    async def pause(task: str | None = None, tag: str | None = None) -> dict[str, list[str]]:
         with _tool_errors():
-            return await service.set_paused(type, True)
+            return await service.set_paused(task=task, tag=tag, paused=True)
 
-    @mcp.tool(name="resume", description="Resume admissions of a task type.")
-    async def resume(type: str) -> dict[str, bool]:
+    @tool(
+        name="resume",
+        description="End one pause of a task type (`task`) or a `tag`. Returns the types that are"
+        " still paused.",
+    )
+    async def resume(task: str | None = None, tag: str | None = None) -> dict[str, list[str]]:
         with _tool_errors():
-            return await service.set_paused(type, False)
+            return await service.set_paused(task=task, tag=tag, paused=False)
 
-    @mcp.tool(
+    @tool(
         name="requeue",
         description="Start a failed or cancelled task once more, without further retries.",
     )
@@ -128,8 +186,56 @@ def make_mcp(service: Service) -> MCPServer[Any]:
             await service.client.requeue(id)
         return {"id": id, "state": "queued"}
 
-    @mcp.tool(name="stats", description="Queue counts, oldest due work and subscription backlog.")
-    async def stats() -> dict[str, Any]:
-        return await service.client.stats()
+    @tool(
+        name="limits",
+        description="All limits with their numbers and their use now. With `is_set` false, the"
+        " tasks of its `types` wait until somebody calls set_limit.",
+    )
+    async def limits() -> list[dict[str, Any]]:
+        return await service.limits()
 
-    return mcp
+    @tool(
+        name="set_limit",
+        description="Create a limit or replace ALL its values: `rate` starts in `per` seconds, up"
+        " to `burst` at the same moment; `running` tasks at once, `running_per_key` for each"
+        " limit_key. Without numbers: no restriction.",
+    )
+    async def set_limit(  # noqa: PLR0913  # the operation's parameters, as specified
+        name: str,
+        *,
+        rate: Annotated[float | None, Field(strict=True)] = None,
+        per: Annotated[float, Field(strict=True)] = 1.0,
+        burst: Annotated[int | None, Field(strict=True)] = None,
+        running: Annotated[int | None, Field(strict=True)] = None,
+        running_per_key: Annotated[int | None, Field(strict=True)] = None,
+    ) -> dict[str, Any]:
+        with _tool_errors():
+            return await service.set_limit(
+                name,
+                rate=rate,
+                per=per,
+                burst=burst,
+                running=running,
+                running_per_key=running_per_key,
+            )
+
+    @tool(
+        name="stats",
+        description="What the queue does now: for each task type its active tasks and why the due"
+        " ones wait, all pauses, and the backlog of each subscription.",
+    )
+    async def stats() -> dict[str, Any]:
+        return await service.stats()
+
+    mcp: MCPServer[Any] = MCPServer(
+        "fronta",
+        instructions="Enqueue, inspect and cancel Fronta tasks. Task types list the input schema.",
+        tools=tools,
+    )
+    app = mcp.streamable_http_app(
+        streamable_http_path="/mcp",
+        max_request_body_size=body_limit,
+        transport_security=transport_security(service.settings),
+        host=service.settings.server_host,
+    )
+    return mcp, app

@@ -37,12 +37,14 @@ from fronta.errors import (
 )
 from fronta.hints import CHANNELS, Hints
 from fronta.model import (
+    MIB,
     Applied,
     Claim,
     Completion,
     Executor,
     Hint,
     LimitRow,
+    PauseRow,
     Published,
     Reason,
     State,
@@ -56,7 +58,7 @@ from fronta.postgres_runs import PostgresRuns
 from fronta.silence import Connection
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
     from uuid import UUID
 
     from fronta.config import Settings
@@ -76,6 +78,10 @@ _OTHER_SCHEMA = (
     " `fronta` with all its tasks and run `fronta db init`"
 )
 """There is no migration."""
+
+_INSERT_ROWS = 1_000
+_INSERT_CHARS = 4 * MIB
+"""Of the inputs in one statement; a larger input has its own."""
 
 _LISTEN_RETRY_S = 1.0
 _BACKFILL_CHUNK = 5_000
@@ -165,6 +171,54 @@ _FIND_ACTIVE_BY_KEY = sql.SQL("""
 SELECT id, run_id FROM fronta.tasks
 WHERE type = %(type)s AND key = %(key)s AND state IN ('queued', 'running')
 """)
+
+# Tasks that differ only in input, key and limit key. The ids follow the list, so the tasks also
+# start in its order; the inserts follow the keys, as in every other call. A task that is missing in
+# `applied` has a taken key: the subquery finds the owner at the begin of the statement, or NULL if
+# the owner is newer, for example a task of the same insert.
+_INSERT_MANY = """
+WITH new AS MATERIALIZED (
+    SELECT n, coalesce(id, nextval('fronta.tasks_id_seq')) AS id, key, limit_key, input
+    FROM ROWS FROM (
+        jsonb_array_elements(%(inputs)s::jsonb),
+        unnest(%(keys)s::text[], %(limit_keys)s::text[], %(ids)s::bigint[])
+    ) WITH ORDINALITY AS i(input, key, limit_key, id, n)
+), applied AS (
+    INSERT INTO fronta.tasks (id, type, state, priority, key, limit_key, input, max_attempts,
+        run_at, metadata, run_id, workflow, gate)
+    OVERRIDING SYSTEM VALUE
+    SELECT id, %(type)s, 'queued', %(priority)s, key, limit_key, input, %(max_attempts)s,
+        coalesce(%(run_at)s, now()), %(metadata)s::jsonb, %(run_id)s, %(workflow)s,
+        coalesce(%(gate)s, '')
+    FROM new ORDER BY key COLLATE "C", n
+    ON CONFLICT (type, key) WHERE key IS NOT NULL AND state IN ('queued', 'running') DO NOTHING
+    RETURNING id, type, state, attempt, reason
+), published AS ({published})
+SELECT coalesce(a.id, (SELECT t.id FROM fronta.tasks t
+    WHERE t.type = %(type)s AND t.key = new.key AND t.state IN ('queued', 'running'))){notify}
+FROM new LEFT JOIN applied a ON a.id = new.id ORDER BY new.n
+"""
+_ENQUEUE_MANY = sql.SQL(_INSERT_MANY).format(published=sql.SQL(_PUBLISHED), notify=sql.SQL(""))
+_ENQUEUE_MANY_AND_NOTIFY = sql.SQL(_INSERT_MANY).format(
+    published=sql.SQL(_PUBLISHED),
+    notify=sql.SQL(
+        ", CASE WHEN a.id IS NOT NULL THEN pg_notify('fronta_wake', a.type) END,"
+        " CASE WHEN a.id IS NOT NULL THEN pg_notify('fronta_feed', 'queued') END"
+    ),
+)
+_NEW_IDS = "SELECT nextval('fronta.tasks_id_seq') FROM generate_series(1, %s)"
+
+# The active task, or else the last one that finished: it was active when the insert met its key.
+_FIND_BY_KEYS = sql.SQL("""
+SELECT DISTINCT ON (key) key, id FROM fronta.tasks
+WHERE type = %(type)s AND key = ANY(%(keys)s)
+ORDER BY key, state IN ('queued', 'running') DESC, finished_at DESC
+""")
+
+_FIND_FOREIGN = """
+SELECT id, key FROM fronta.tasks WHERE id = ANY(%(ids)s) AND run_id IS DISTINCT FROM %(run_id)s
+ORDER BY id LIMIT 1
+"""
 
 _CLAIM = sql.SQL("""
 SELECT {cols} FROM fronta.claim(
@@ -282,7 +336,9 @@ SELECT jsonb_build_object(
             count(t.id) FILTER (WHERE t.parked AND t.state='queued') AS queued_parked,
             count(t.id) FILTER (WHERE t.state='running') AS running,
             extract(epoch FROM now() - min(t.run_at) FILTER (
-                WHERE t.state='queued' AND t.run_at <= now())) AS oldest_due_age_s
+                WHERE t.state='queued' AND t.run_at <= now())) AS oldest_due_age_s,
+            extract(epoch FROM now() - min(t.lease_until) FILTER (
+                WHERE t.state='running' AND t.lease_until < now())) AS lease_ended_s
         FROM fronta.task_types ty LEFT JOIN fronta.tasks t
             ON t.type=ty.name AND t.state IN ('queued','running') GROUP BY ty.name
     ) x), '[]'::jsonb),
@@ -354,10 +410,31 @@ ON CONFLICT (name) DO UPDATE SET rate = EXCLUDED.rate, per_s = EXCLUDED.per_s,
     burst = EXCLUDED.burst, running = EXCLUDED.running,
     running_per_key = EXCLUDED.running_per_key, updated_at = clock_timestamp()
 """)
+# The bucket was empty at `empty_at`, so it has its first token `per_s / rate` later. The bucket of
+# a new limit was never empty.
 _LIMITS = sql.SQL("""
-SELECT name, rate, per_s, burst, running, running_per_key, updated_at FROM fronta.limits
-ORDER BY name
+WITH named AS (
+    SELECT limit_name AS name, array_agg(name ORDER BY name) AS types
+    FROM fronta.task_types WHERE limit_name IS NOT NULL GROUP BY limit_name
+), busy AS MATERIALIZED (
+    SELECT ty.limit_name, t.limit_key, count(*) AS n
+    FROM fronta.tasks t JOIN fronta.task_types ty ON ty.name = t.type
+    WHERE t.state = 'running' AND ty.limit_name IS NOT NULL GROUP BY ty.limit_name, t.limit_key
+)
+SELECT name, l.rate, coalesce(l.per_s, 1), l.burst, l.running, l.running_per_key, l.updated_at,
+    l.per_s IS NOT NULL, coalesce(n.types, '{}'),
+    (SELECT coalesce(sum(b.n), 0)::bigint FROM busy b WHERE b.limit_name = name),
+    (SELECT count(*) FROM busy b WHERE b.limit_name = name AND b.limit_key IS NOT NULL
+        AND b.n >= l.running_per_key),
+    CASE WHEN l.rate IS NOT NULL THEN greatest(extract(epoch FROM l.updated_at),
+        extract(epoch FROM l.empty_at) + l.per_s / l.rate)::float8
+        - extract(epoch FROM clock_timestamp())::float8 END
+FROM fronta.limits l FULL JOIN named n USING (name) ORDER BY name
 """)
+_PAUSES = """
+SELECT CASE kind WHEN 'task' THEN name END, CASE kind WHEN 'tag' THEN name END, created_at
+FROM fronta.pauses ORDER BY kind, name
+"""
 
 _UNPARK_UNLIMITED = sql.SQL("""
 WITH returned AS (
@@ -467,6 +544,43 @@ def _summary(rec: dict[str, Any]) -> TaskSummary:
 
 def _task_type(rec: dict[str, Any]) -> TaskTypeRow:
     return TaskTypeRow(**{**rec, "executor": Executor(rec["executor"])})
+
+
+def _key_in_use(id: int, type: str, key: str | None) -> KeyInUse:
+    return KeyInUse(
+        f"task {id} of type {type!r} has the key {key!r} and is not a task of this run, so the run"
+        " would never hear of it"
+    )
+
+
+def _shared_params(task: NewTask) -> dict[str, Any]:
+    """What the tasks of one insert have in common."""
+    return {
+        "type": task.type,
+        "priority": task.priority,
+        "max_attempts": 1 + task.retries,
+        "run_at": task.run_at,
+        "metadata": task.metadata_json,
+        "run_id": task.run_id,
+        "workflow": task.workflow,
+        "gate": task.gate,
+    }
+
+
+def _chunks(tasks: list[NewTask], places: list[int]) -> Iterator[list[int]]:
+    """Cut the places into inserts of a limited size, each one in the order of the list."""
+    chunk: list[int] = []
+    size, shared = 0, None
+    for n in places:
+        length, params = len(tasks[n].input_json), _shared_params(tasks[n])
+        size += length
+        if len(chunk) == _INSERT_ROWS or size > _INSERT_CHARS or params != shared:
+            if chunk:
+                yield sorted(chunk)
+            chunk, size, shared = [], length, params
+        chunk.append(n)
+    if chunk:
+        yield sorted(chunk)
 
 
 def _applied(records: list[tuple[int, str, str, str | None, str | None]]) -> list[Applied]:
@@ -749,17 +863,10 @@ class PostgresStore(PostgresRuns):
 
     async def enqueue(self, conn: Conn, task: NewTask, *, notify: bool) -> int:
         params = {
-            "type": task.type,
-            "priority": task.priority,
+            **_shared_params(task),
             "key": task.key,
             "limit_key": task.limit_key,
             "input": task.input_json,
-            "max_attempts": 1 + task.retries,
-            "run_at": task.run_at,
-            "metadata": task.metadata_json,
-            "run_id": task.run_id,
-            "workflow": task.workflow,
-            "gate": task.gate,
         }
         deadline = time.monotonic() + self.settings.statement_timeout_s
         cur = conn.cursor(row_factory=tuple_row)  # not the caller's: it may fail on our columns
@@ -777,16 +884,68 @@ class PostgresStore(PostgresRuns):
             existing = await cur.fetchone()
             if existing is not None:
                 if task.run_id is not None and existing[1] != task.run_id:
-                    msg = (
-                        f"task {existing[0]} of type {task.type!r} has the key {task.key!r} and is"
-                        " not a task of this run, so the run would never hear of it"
-                    )
-                    raise KeyInUse(msg)
+                    raise _key_in_use(existing[0], task.type, task.key)
                 return int(existing[0])
             # The conflicting row turned terminal between the two statements: insert again.
             if time.monotonic() > deadline:
                 msg = f"enqueue of {task.type!r} with key {task.key!r} kept losing the dedupe race"
                 raise TimeoutError(msg)
+
+    async def enqueue_many(self, conn: Conn, tasks: list[NewTask], *, notify: bool) -> list[int]:
+        names = [f"{task.type}\0{task.key or ''}" for task in tasks]  # no type contains NUL
+        chunks = list(_chunks(tasks, sorted(range(len(tasks)), key=names.__getitem__)))
+        new_ids: list[int | None] = [None] * len(tasks)
+        ids: dict[int, int] = {}
+        if len(chunks) > 1:  # with keys, each insert has tasks from everywhere in the list
+            # Not in the block below: on a connection of the application without autocommit, this
+            # begins its transaction. A block that begins one also commits it.
+            cur = conn.cursor(row_factory=tuple_row)
+            await cur.execute(_NEW_IDS, (len(tasks),))
+            new_ids = [id for (id,) in await cur.fetchall()]
+        perhaps_foreign = any(t.run_id is not None and t.key is not None for t in tasks)
+        block = len(chunks) > 1 or perhaps_foreign  # a run always has an open transaction
+        async with conn.transaction() if block else contextlib.nullcontext():
+            for chunk in chunks:
+                some, some_ids = [tasks[n] for n in chunk], [new_ids[n] for n in chunk]
+                found = await self._insert_many(conn, some, some_ids, notify=notify)
+                ids.update(zip(chunk, found, strict=True))
+        return [ids[n] for n in range(len(tasks))]
+
+    async def _insert_many(
+        self, conn: Conn, tasks: list[NewTask], ids: list[int | None], *, notify: bool
+    ) -> list[int]:
+        params = {
+            **_shared_params(tasks[0]),
+            "inputs": f"[{','.join(task.input_json for task in tasks)}]",
+            "keys": [task.key for task in tasks],
+            "limit_keys": [task.limit_key for task in tasks],
+            "ids": ids,
+        }
+        statement = _ENQUEUE_MANY_AND_NOTIFY if notify else _ENQUEUE_MANY
+        cur = conn.cursor(row_factory=tuple_row)  # not the caller's: it may fail on our columns
+        try:  # planned each time: a plan for an empty table would read all of a large one
+            await cur.execute(statement, params, prepare=False)
+        except psycopg.DataError as exc:  # backstop: the codec lets only known values pass
+            msg = f"the database refused a value of {tasks[0].type!r}: {exc}"
+            raise InvalidInput(msg) from exc
+        found = [rec[0] for rec in await cur.fetchall()]
+        newer = [n for n, id in enumerate(found) if id is None]
+        if newer:  # a second insert would break the order of the keys
+            keys = [tasks[n].key for n in newer]
+            await cur.execute(_FIND_BY_KEYS, {"type": tasks[0].type, "keys": keys}, prepare=False)
+            owners: dict[str | None, int] = dict(await cur.fetchall())
+            for n, key in zip(newer, keys, strict=True):
+                if key not in owners:
+                    msg = f"the task of {tasks[n].type!r} with key {key!r} was deleted meanwhile"
+                    raise TaskNotFound(msg)
+                found[n] = owners[key]
+        if tasks[0].run_id is not None and any(task.key is not None for task in tasks):
+            own = {"ids": found, "run_id": tasks[0].run_id}
+            await cur.execute(_FIND_FOREIGN, own, prepare=False)
+            foreign = await cur.fetchone()
+            if foreign is not None:
+                raise _key_in_use(foreign[0], tasks[0].type, foreign[1])
+        return found
 
     async def claim(  # noqa: PLR0913  # every argument is a distinct input of the claim
         self,
@@ -1002,9 +1161,12 @@ class PostgresStore(PostgresRuns):
 
     async def limits(self, conn: Conn) -> list[LimitRow]:
         return [
-            LimitRow(name, rate, timedelta(seconds=per_s), *numbers)
-            for name, rate, per_s, *numbers in await (await conn.execute(_LIMITS)).fetchall()
+            LimitRow(name, rate, timedelta(seconds=per_s), *values)
+            for name, rate, per_s, *values in await (await conn.execute(_LIMITS)).fetchall()
         ]
+
+    async def pauses(self, conn: Conn) -> list[PauseRow]:
+        return [PauseRow(*rec) for rec in await (await conn.execute(_PAUSES)).fetchall()]
 
     async def unpark_unlimited(self, conn: Conn) -> dict[str, int]:
         return dict(await (await conn.execute(_UNPARK_UNLIMITED)).fetchall())

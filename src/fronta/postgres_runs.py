@@ -11,7 +11,7 @@ from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row, tuple_row
 
 from fronta.errors import NotRequeueable, TaskNotFound
-from fronta.model import Reason, RunEvent, RunRow, State, WorkflowBacklog
+from fronta.model import Reason, RunEvent, RunRow, State, WorkflowStats
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -155,9 +155,9 @@ class PostgresRuns:
         query = _LIST.format(columns=_COLUMNS, where=where if conditions else sql.SQL(""))
         return await self._runs(conn, query, params)
 
-    async def workflow_backlog(self, conn: Conn, types: list[str]) -> list[WorkflowBacklog]:
+    async def workflow_backlog(self, conn: Conn, types: list[str]) -> list[WorkflowStats]:
         cur = await conn.execute("SELECT * FROM fronta.workflow_backlog(%s::text[])", (types,))
-        return [WorkflowBacklog(*row) for row in await cur.fetchall()]
+        return [WorkflowStats(*row) for row in await cur.fetchall()]
 
     async def purge_runs(
         self,

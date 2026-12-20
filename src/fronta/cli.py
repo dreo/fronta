@@ -1,13 +1,14 @@
-"""`fronta` command line: `db`, `worker`, `server`, `limit`, `pause`, `resume`."""
+"""`fronta` command line: `db`, `worker`, `server`, `stats`, `task`, `limit`, `pause`, `resume`."""
 
 from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import logging
 import os
 import sys
-from datetime import timedelta
+from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -16,19 +17,17 @@ from pydantic import ValidationError
 
 from fronta.client import Client
 from fronta.config import Settings
-from fronta.errors import ConfigurationError, InvalidInput
+from fronta.errors import ConfigurationError, FrontaError, InvalidInput
+from fronta.model import State, Waiting, period
 from fronta.postgres import schema_sql
 from fronta.worker import Worker
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 
     from fronta.model import LimitRow
 
 log = logging.getLogger(__name__)
-
-SERVER_EXTRA_MODULES = frozenset({"fastapi", "starlette", "uvicorn", "mcp"})
-"""Top-level modules provided by the `server` extra."""
 
 
 def configure_logging() -> None:
@@ -135,15 +134,14 @@ def worker(target: str) -> None:
 )
 @click.option("--port", default=None, type=int, help="Port (default FRONTA_SERVER_PORT or 8000).")
 def server(host: str | None, port: int | None) -> None:
-    """Serve the REST API, the MCP endpoint and the dashboard (needs `fronta[server]`)."""
+    """Serve the dashboard, the REST API and, with `fronta[mcp]`, the MCP endpoint."""
     configure_logging()
     try:
-        from fronta.server import serve  # noqa: PLC0415  # optional dependency, loaded on demand
-    except ImportError as exc:
-        if (exc.name or "").split(".")[0] not in SERVER_EXTRA_MODULES:
-            raise  # a genuine broken import, not a missing extra
-        msg = f"the server needs the optional dependencies: pip install 'fronta[server]' ({exc})"
-        raise click.ClickException(msg) from exc
+        from fronta.server import serve  # noqa: PLC0415  # the extra `server`
+    except ModuleNotFoundError:
+        raise  # a broken installation
+    except ImportError as exc:  # it names the extra
+        raise click.ClickException(str(exc)) from exc
     overrides = {
         k: v for k, v in {"server_host": host, "server_port": port}.items() if v is not None
     }
@@ -184,7 +182,7 @@ def _operate[T](dsn: str, operation: Callable[[Client], Awaitable[T]]) -> T:
         raise click.UsageError(str(exc)) from exc
     except unavailable as exc:
         raise click.ClickException(f"database error: {exc}") from exc
-    except ConfigurationError as exc:
+    except FrontaError as exc:
         raise click.ClickException(str(exc)) from exc
 
 
@@ -193,36 +191,41 @@ _dsn = click.option(
 )
 
 
-async def _limit_users(client: Client) -> dict[str, list[str]]:
-    """Limit -> the task types that name it."""
-    users: dict[str, list[str]] = {}
-    for task_type in (await client.stats())["types"]:
-        if task_type["limit"] is not None:
-            users.setdefault(task_type["limit"], []).append(task_type["type"])
-    return users
+def _clean(value: object) -> str:
+    """One line for the terminal: names and keys are data, and can hold control characters."""
+    return "".join(c if c.isprintable() else "\N{REPLACEMENT CHARACTER}" for c in str(value))
+
+
+def _table(head: Sequence[str], rows: Iterable[Sequence[object]]) -> None:
+    lines = [head, *([_clean("-" if v is None else v) for v in row] for row in rows)]
+    widths = [max(map(len, column)) for column in zip(*lines, strict=True)]
+    for line in lines:
+        click.echo("  ".join(v.ljust(w) for v, w in zip(line, widths, strict=True)).rstrip())
 
 
 def _describe(limit: LimitRow) -> str:
+    if not limit.is_set:
+        return "NOT SET, so its tasks wait"
     parts = []
     if limit.rate is not None:
+        wait = limit.next_start_s or 0
+        start = f"next in {wait:.3g} s" if wait > 0 else "can start now"
         per = f"{limit.per.total_seconds():g} s"
-        parts.append(f"{limit.rate:g} starts in {per}, burst {limit.burst}")
+        parts.append(f"{limit.rate:g} starts in {per}, burst {limit.burst} ({start})")
     if limit.running is not None:
-        parts.append(f"{limit.running} running")
+        parts.append(f"{limit.running} running (now {limit.running_now})")
     if limit.running_per_key is not None:
-        parts.append(f"{limit.running_per_key} running for each limit key")
-    return "; ".join(parts) or "no restriction"
+        parts.append(
+            f"{limit.running_per_key} running for each limit key (now {limit.full_keys} full)"
+        )
+    return "; ".join(parts) or f"no restriction (now {limit.running_now} running)"
 
 
 async def _show_limits(client: Client, name: str | None = None) -> None:
-    users = await _limit_users(client)
     for limit in await client.limits():
-        types = ", ".join(users.pop(limit.name, [])) or "no task type so far"
         if name in (None, limit.name):
-            click.echo(f"{limit.name}: {_describe(limit)} (used by: {types})")
-    if name is None:
-        for unset, waiting in users.items():
-            click.echo(f"{unset}: NOT SET, these task types wait: {', '.join(waiting)}")
+            types = ", ".join(limit.types) or "no task type so far"
+            click.echo(_clean(f"{limit.name}: {_describe(limit)}; used by: {types}"))
 
 
 @main.group()
@@ -254,7 +257,7 @@ def limit_set(  # noqa: PLR0913  # one parameter for each option
         await client.set_limit(
             name,
             rate=rate,
-            per=timedelta(seconds=per),
+            per=period(per),
             burst=burst,
             running=running,
             running_per_key=running_per_key,
@@ -283,12 +286,126 @@ def _pause_command(name: str, text: str) -> None:
 
         async def operation(client: Client) -> None:
             await (client.pause if name == "pause" else client.resume)(task=task, tag=tag)
-            types = (await client.stats())["types"]
-            paused = [t["type"] for t in types if t["waiting"] == "paused"]
-            click.echo(f"paused task types now: {', '.join(paused) or 'none'}")
+            types = (await client.stats()).types
+            paused = [t.type for t in types if t.waiting is Waiting.PAUSED]
+            click.echo(_clean(f"paused task types now: {', '.join(paused) or 'none'}"))
 
         _operate(dsn, operation)
 
 
 _pause_command("pause", "Start no more tasks of a type or a tag. Running tasks continue.")
 _pause_command("resume", "End one pause of a type or a tag.")
+
+
+def _age(seconds: float | None) -> str | None:
+    return None if seconds is None else f"{seconds:.0f} s"
+
+
+@main.command()
+@_dsn
+def stats(dsn: str) -> None:
+    """Show what each task type does now, why its tasks wait, pauses, feeds and workflows."""
+
+    async def operation(client: Client) -> None:
+        now = await client.stats()
+        _table(
+            ["type", "running", "due", "scheduled", "oldest due", "waiting", "limit", "tags"],
+            [
+                (t.type, t.running, t.queued_due, t.queued_scheduled, _age(t.oldest_due_age_s),
+                 t.waiting, t.limit, ", ".join(t.tags) or None)
+                for t in now.types
+            ],
+        )  # fmt: skip
+        for t in now.types:
+            if t.lease_ended_s is not None:
+                gone = f"{t.type}: the worker of a running task is gone for {t.lease_ended_s:.0f} s"
+                click.echo(_clean(f"{gone}; a worker that runs ends the task soon"))
+        for p in now.pauses:
+            what = f"tag {p.tag}" if p.task is None else f"task {p.task}"
+            click.echo(_clean(f"paused: {what}, since {p.created_at:%Y-%m-%d %H:%M:%S %Z}"))
+        if now.subscriptions:
+            click.echo()
+            _table(
+                ["subscription", "backlog", "oldest event"],
+                [(s.name, s.backlog, _age(s.oldest_event_age_s)) for s in now.subscriptions],
+            )
+        if now.workflows:
+            click.echo()
+            _table(
+                ["workflow", "events", "oldest event", "failing runs", "tasks to decide", "oldest"],
+                [
+                    (w.workflow, w.events, _age(w.oldest_event_age_s), w.failing_runs,
+                     w.queued_due, _age(w.oldest_due_age_s))
+                    for w in now.workflows
+                ],
+            )  # fmt: skip
+
+    _operate(dsn, operation)
+
+
+@main.group()
+def task() -> None:
+    """Look at tasks."""
+
+
+def _print_fields(fields: Mapping[str, object], prefix: str = "") -> None:
+    for name, value in fields.items():
+        label = _clean(prefix + name)
+        if value is None:
+            continue
+        if name == "error" and isinstance(value, dict):
+            _print_fields(value, "error.")
+        elif isinstance(value, dict | list) or "\n" in str(value):
+            is_text = isinstance(value, str)
+            text = str(value) if is_text else json.dumps(value, indent=2, ensure_ascii=False)
+            click.echo(f"{label}:")
+            for line in text.splitlines():
+                click.echo("  " + _clean(line))
+        else:
+            click.echo(f"{label}: {_clean(value)}")
+
+
+@task.command("get")
+@click.argument("id", type=int)
+@_dsn
+def task_get(dsn: str, id: int) -> None:
+    """Show the task ID: its data, why its last attempt ended and why it waits."""
+
+    async def operation(client: Client) -> None:
+        _print_fields({**asdict(await client.get_task(id)), "token": None})  # it is a secret
+
+    _operate(dsn, operation)
+
+
+@task.command("list")
+@click.option("--type", help="Only this task type.")
+@click.option("--state", type=click.Choice([s.value for s in State]), help="Only this state.")
+@click.option("--key", help="Only this key.")
+@click.option("--before", type=int, help="Only ids below this one: the next page.")
+@click.option("--limit", type=click.IntRange(1, 1000), default=50, show_default=True)
+@_dsn
+def task_list(  # noqa: PLR0913  # one parameter for each option
+    *,
+    dsn: str,
+    type: str | None,
+    state: str | None,
+    key: str | None,
+    before: int | None,
+    limit: int,
+) -> None:
+    """List tasks, newest first."""
+
+    async def operation(client: Client) -> None:
+        tasks = await client.list_tasks(type=type, state=state, key=key, before=before, limit=limit)
+        _table(
+            ["id", "type", "state", "reason", "attempt", "key", "limit key", "created"],
+            [
+                (t.id, t.type, t.state, t.reason, f"{t.attempt}/{t.max_attempts}", t.key,
+                 t.limit_key, f"{t.created_at:%Y-%m-%d %H:%M:%S}")
+                for t in tasks
+            ],
+        )  # fmt: skip
+        if len(tasks) == limit:
+            click.echo(f"more: --before {tasks[-1].id}")
+
+    _operate(dsn, operation)

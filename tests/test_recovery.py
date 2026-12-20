@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import signal
 import subprocess
@@ -17,7 +18,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from fronta import Client, Reason, Settings, State, Worker, hints, task
 from fronta.model import Applied, NewTask
-from tests.conftest import FAST, MAINT_DSN, REPO, wait_until, worker_env
+from tests.conftest import FAST, REPO, wait_until, worker_env
 from tests.workers import In, sleep_task
 
 
@@ -75,7 +76,7 @@ async def test_fencing_rejects_the_stale_completion_of_a_stopped_worker(
         stale.send_signal(signal.SIGCONT)
         await asyncio.sleep(2.0)  # the stale worker wakes up and tries to complete attempt 1
         stale.send_signal(signal.SIGTERM)
-        stale.wait(timeout=15)
+        await asyncio.to_thread(stale.wait, 15)  # `fresh` runs in this event loop
     final = await client.get_task(task_id)
     assert final.state is State.SUCCEEDED
     assert final.attempt == 2
@@ -103,6 +104,43 @@ async def test_worker_whose_heartbeat_is_rejected_stops_its_task(
     row = await client.get_task(task_id)
     assert row.state is State.RUNNING  # untouched: the outcome was discarded, not written
     assert row.attempt == 1
+
+
+@pytest.mark.parametrize("lost", [False, True])
+async def test_a_renewal_during_the_outcome_write_hides_no_loss_and_reports_no_false_one(
+    conn, dsn, run_worker, caplog, lost
+):
+    """It finds no lease, either because the outcome ended it or because another worker has it."""
+    own = Client(settings=Settings(dsn=dsn, **FAST))
+    renew, complete = own.store.renew, own.store.complete
+    storing, renewed = asyncio.Event(), []
+
+    async def late_renew(*args):
+        await storing.wait()
+        renewed.append(await renew(*args))
+        return renewed[-1]
+
+    async def complete_with_a_renewal(tx, completions):
+        if lost:
+            await conn.execute("UPDATE fronta.tasks SET token = gen_random_uuid()")
+        applied = await complete(tx, completions)
+        storing.set()  # the renewal waits for the row until this transaction commits
+        await asyncio.sleep(0.1)
+        return applied
+
+    own.store.renew, own.store.complete = late_renew, complete_with_a_renewal
+    async with run_worker(Worker(own, [sleep_task])) as worker:
+        task_id = await own.enqueue(sleep_task, In(sleep_s=own.settings.heartbeat_s * 1.2))
+
+        async def over():
+            return renewed and await _gone(worker, task_id)
+
+        await wait_until(over)
+        await asyncio.sleep(0.1)
+    assert renewed[0] == {}
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    rejected = f"[task={task_id} attempt=1 type=sleep] succeed rejected: token no longer valid"
+    assert warnings == ([rejected] if lost else [])
 
 
 async def test_listener_reconnects_after_its_backend_is_terminated(client, conn, dsn, run_worker):
@@ -525,7 +563,7 @@ async def test_many_slow_answers_are_not_one_silent_connection(client):
     assert answers >= 5
 
 
-async def test_a_client_connects_again_soon_after_an_outage(client):
+async def test_a_client_connects_again_soon_after_an_outage(client, maint_dsn):
     """The pause between two tries must not grow with the outage."""
     dsn = client.settings.dsn
     name = conninfo_to_dict(dsn)["dbname"]
@@ -537,7 +575,7 @@ async def test_a_client_connects_again_soon_after_an_outage(client):
 
     async with (
         Client(settings=Settings(dsn=dsn, connect_timeout_s=1.0)) as remote,
-        await psycopg.AsyncConnection.connect(MAINT_DSN, autocommit=True) as server,
+        await psycopg.AsyncConnection.connect(maint_dsn, autocommit=True) as server,
     ):
         await server.execute(f'ALTER DATABASE "{name}" ALLOW_CONNECTIONS false')
         await server.execute(

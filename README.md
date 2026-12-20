@@ -157,6 +157,14 @@ await client.bind(conn).enqueue(word_count, Text(text="hello"))  # you commit yo
 `bind` takes a psycopg `AsyncConnection`; [with SQLAlchemy](REFERENCE.md#transactions), pass its
 driver connection.
 
+For many tasks, use one call. It adds all of them in one commit, or none, and returns the ids in the
+order of the inputs. `key` and `limit_key` can have one value for each input:
+
+```python
+texts = [Text(text="hello"), Text(text="world")]
+ids = await client.enqueue_many(word_count, texts, key=["document:1", "document:2"])
+```
+
 Use `run_at=` with a timezone-aware datetime for scheduling. A `key`
 deduplicates only while a task with that key is queued or running; it is not permanent
 idempotency. Handlers must honor `asyncio.CancelledError` and, if you enqueue with retries, be safe
@@ -188,15 +196,14 @@ types with this tag: after the call, no worker starts such a task. `resume` ends
 
 Run an executable in any language. The worker defines the command; callers supply only data.
 The process receives the input as JSON on stdin; other interfaces need a small adapter. This
-example needs a Linux worker with `jq`, `bubblewrap`, `util-linux` and unprivileged user
-namespaces. Add it to `tasks.py`, replacing the final worker declaration:
+example needs a Linux worker with `jq`, `bubblewrap` and unprivileged user namespaces. Add it to `tasks.py`, replacing the final worker declaration:
 
 ```python
 uppercase = fronta.process_task(
     "uppercase",
     ["/usr/bin/jq", "-r", ".text | ascii_upcase"],
     input=Text,
-    sandbox=fronta.Sandbox(memory_bytes=128 << 20, cpu_time_s=10, max_pids=16),
+    sandbox=fronta.Sandbox(memory=128 << 20, max_seconds=10),
 )
 
 worker = fronta.Worker(client, [word_count, uppercase])
@@ -206,10 +213,23 @@ Enqueue with `await client.enqueue(uppercase, Text(text="hello world"))`. The re
 `exit_code`, `stdout`, `stderr` and `truncated`; here stdout is `"HELLO WORLD\n"`. Exit zero
 succeeds; other exits count as errors, which `retries` repeats.
 
-Sandboxes get a private `/work` and `/tmp`, allowlisted read-only host paths, a cleared
-environment and no network. CPU and address-space limits apply per process. Python handlers run
-in the worker's event loop without this isolation, so keep blocking or heavy CPU work out of
-them. [Sandbox contract and limits](REFERENCE.md#sandboxed-processes).
+Without any setting, a process has no network, sees only the system paths that a program needs, can
+write only to a private `/work`, `/tmp` and `/dev/shm`, and has limits for memory (2 GiB), CPU time
+(one hour), processes (256), disk and output. Open single hosts by name:
+
+```python
+sandbox = fronta.Sandbox(network=["api.example.com:443", "*.example.org:443"])
+```
+
+The worker runs an HTTP proxy for the sandbox, and `HTTPS_PROXY` points to it. All other hosts are
+closed, also private addresses behind a listed name. The error of the task then says why:
+`exit code 1; example.net:443 is not on the network list`.
+
+If systemd or the container gives the worker its own cgroup, the limits count for all processes of a
+sandbox together; otherwise memory and CPU time count for each process. A sandbox shares the kernel
+with the host: [what it does not protect against](REFERENCE.md#what-the-sandbox-does-not-do). Python
+handlers run in the worker's event loop without this isolation, so keep blocking or heavy CPU work
+out of them. [Sandbox contract and limits](REFERENCE.md#sandboxed-processes).
 
 ## Workflows
 
@@ -309,9 +329,12 @@ live events can overlap backfill, so real side effects need idempotency.
 ## Server
 
 Install `fronta[server]`, set `FRONTA_SERVER_TOKEN`, and run `uv run fronta server`. It serves
-the dashboard at `/`, REST under `/api/v1` and MCP at `/mcp` on `127.0.0.1:8000`. REST and MCP
-require `Authorization: Bearer <token>` and expose enqueue, lookup, listing, cancellation,
-pause/resume, requeue and statistics. [Endpoints and reverse proxy setup](REFERENCE.md#server).
+the dashboard at `/` and REST under `/api/v1` on `127.0.0.1:8000`; with `fronta[mcp]` also MCP at `/mcp`.
+The dashboard first says if the system is healthy, and if not, what blocks. REST and MCP require
+`Authorization: Bearer <token>` and expose enqueue, lookup, listing, cancellation, limits,
+pause/resume, requeue and statistics. [Endpoints, extras and reverse proxy setup](REFERENCE.md#server).
+
+In a terminal, `fronta stats`, `fronta limit list` and `fronta task get ID` show the same.
 
 ## Operating
 
@@ -333,13 +356,12 @@ pause/resume, requeue and statistics. [Endpoints and reverse proxy setup](REFERE
 
 ```bash
 uv sync --all-extras
-# Use a test database separate from your application.
-docker run -d --name fronta-test-pg -e POSTGRES_USER=fronta -e POSTGRES_PASSWORD=fronta \
-  -e POSTGRES_DB=fronta -p 127.0.0.1:5439:5432 postgres:18
-export FRONTA_TEST_DSN=postgresql://fronta:fronta@127.0.0.1:5439/fronta
 make check       # lint, formatting, types, architecture and dependencies
 make checkall    # also tests and the dependency audit
 ```
+
+The tests start PostgreSQL 18 in Docker and remove it at the end. To use your own server, set
+`FRONTA_TEST_DSN` to a role that can create databases; the tests create their own one there.
 
 [Reference](REFERENCE.md) · [Changelog](CHANGELOG.md) · [Benchmarks](benchmarks/README.md) ·
 [Public API](src/fronta/__init__.py). MIT licensed; the dashboard bundles Alpine.js
