@@ -70,6 +70,10 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - The log no longer says `heartbeat rejected: lease lost` for an attempt whose outcome is stored.
 - MCP refuses an argument that it does not know, and REST an unknown query parameter. Before, they ignored
   it: a task with a misspelled `limit_key` started without its limit.
+- A task whose `run_at` was before the year 1 or after the year 9999 in UTC broke each list that
+  contained it, and the worker that claimed it. Every enqueue refuses such a time now.
+- MCP, REST and the CLI no longer guess a number: MCP `cancel` with `{"id": true}` cancelled task 1,
+  `/tasks/1_0` was task 10, and a `run_at` of 5 in REST was a time in 1970. `run_at` is ISO 8601 text.
 - A filter of `list_tasks` with a NUL character is an error (422) and no longer a database error (500).
 - An error in the settings does not print their values any more: they include the DSN with its password.
 - A worker that lost a lease and claimed the same task again no longer loses track of the new

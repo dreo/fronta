@@ -7,6 +7,7 @@ import importlib
 import json
 import logging
 import os
+import re
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -63,6 +64,22 @@ def load_object(target: str, expected: type) -> object:
         msg = f"{target} is {type(obj).__name__}, expected {expected.__name__}"
         raise click.BadParameter(msg)
     return obj
+
+
+def integer(value: str | int) -> int:
+    """`int` also reads `1_0` as 10."""
+    if not re.fullmatch(r"[-+]?[0-9]+", str(value)):
+        msg = f"{value!r} is not an integer"
+        raise click.BadParameter(msg)
+    return int(value)
+
+
+def number(value: str | float) -> float:
+    """`float` also reads `1_0` as 10."""
+    if not re.fullmatch(r"[-+]?[0-9.]+(e[-+]?[0-9]+)?", str(value)):
+        msg = f"{value!r} is not a number"
+        raise click.BadParameter(msg)
+    return float(value)
 
 
 @click.group()
@@ -132,7 +149,9 @@ def worker(target: str) -> None:
 @click.option(
     "--host", default=None, help="Bind address (default FRONTA_SERVER_HOST or 127.0.0.1)."
 )
-@click.option("--port", default=None, type=int, help="Port (default FRONTA_SERVER_PORT or 8000).")
+@click.option(
+    "--port", default=None, type=integer, help="Port (default FRONTA_SERVER_PORT or 8000)."
+)
 def server(host: str | None, port: int | None) -> None:
     """Serve the dashboard, the REST API and, with `fronta[mcp]`, the MCP endpoint."""
     configure_logging()
@@ -235,11 +254,13 @@ def limit() -> None:
 
 @limit.command("set")
 @click.argument("name")
-@click.option("--rate", type=float, help="Starts in each period.")
-@click.option("--per", type=float, default=1.0, show_default=True, help="The period in seconds.")
-@click.option("--burst", type=int, help="Starts at the same moment.  [default: 0.1 s of the rate]")
-@click.option("--running", type=int, help="Tasks that run at once.")
-@click.option("--running-per-key", type=int, help="Tasks that run at once for each limit key.")
+@click.option("--rate", type=number, help="Starts in each period.")
+@click.option("--per", type=number, default=1.0, show_default=True, help="The period in seconds.")
+@click.option(
+    "--burst", type=integer, help="Starts at the same moment.  [default: 0.1 s of the rate]"
+)
+@click.option("--running", type=integer, help="Tasks that run at once.")
+@click.option("--running-per-key", type=integer, help="Tasks that run at once for each limit key.")
 @_dsn
 def limit_set(  # noqa: PLR0913  # one parameter for each option
     *,
@@ -356,7 +377,7 @@ def _print_fields(fields: Mapping[str, object], prefix: str = "") -> None:
 
 
 @task.command("get")
-@click.argument("id", type=int)
+@click.argument("id", type=integer)
 @_dsn
 def task_get(dsn: str, id: int) -> None:
     """Show the task ID: its data, why its last attempt ended and why it waits."""
@@ -371,8 +392,15 @@ def task_get(dsn: str, id: int) -> None:
 @click.option("--type", help="Only this task type.")
 @click.option("--state", type=click.Choice([s.value for s in State]), help="Only this state.")
 @click.option("--key", help="Only this key.")
-@click.option("--before", type=int, help="Only ids below this one: the next page.")
-@click.option("--limit", type=click.IntRange(1, 1000), default=50, show_default=True)
+@click.option("--before", type=integer, help="Only ids below this one: the next page.")
+@click.option(
+    "--limit",
+    type=integer,
+    callback=lambda ctx, param, value: click.IntRange(1, 1000).convert(value, param, ctx),
+    default=50,
+    show_default=True,
+    help="At most this many, up to 1000.",
+)
 @_dsn
 def task_list(  # noqa: PLR0913  # one parameter for each option
     *,
