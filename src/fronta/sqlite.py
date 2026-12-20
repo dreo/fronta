@@ -284,7 +284,8 @@ class SqliteStore:
             raise RuntimeError(msg)
 
     @contextlib.asynccontextmanager
-    async def short(self) -> AsyncIterator[Short]:
+    async def short(self, *, fresh: bool = False) -> AsyncIterator[Short]:
+        del fresh  # a file does not fall silent
         async with self._used() as connections:
             yield self._short(connections, self.settings.statement_timeout_s)
 

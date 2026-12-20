@@ -25,6 +25,7 @@ from fronta.model import TaskFilter
 from fronta.server import create_app
 from fronta.sqlite_file import File, Unavailable
 from fronta.sqlite_queue import claim as claim_tasks
+from fronta.worker import EXIT_NOT_STORED
 from tests.conftest import FAST, REPO, free_port, running, serve, wait_until
 from tests.workers import In, limited_task, sleep_task
 
@@ -64,6 +65,10 @@ def address(path) -> str:
 
 async def _succeeded(client, task_id):
     return (await client.get_task(task_id)).state is State.SUCCEEDED
+
+
+async def _is_running(client, task_id):
+    return (await client.get_task(task_id)).state is State.RUNNING
 
 
 # ---------------------------------------------------------------------- addresses and the file
@@ -460,6 +465,24 @@ async def test_a_lock_that_stays_is_an_error_with_a_reason_and_later_all_works(a
             db.execute("COMMIT")
         task_id = await client.enqueue(sleep_task, In(n=2))
         assert [t.id for t in await client.list_tasks()] == [task_id]  # the first was given up
+
+
+@pytest.mark.parametrize("returns", [False, True])
+async def test_a_stopped_worker_does_not_wait_for_ever_for_the_lock(address, path, returns):
+    async with Client(settings=Settings(dsn=address, **FAST)) as client:
+        worker = Worker(client, [sleep_task])
+        run = asyncio.create_task(worker.run())
+        task_id = await client.enqueue(sleep_task, In(sleep_s=0.5))
+        await wait_until(lambda: _is_running(client, task_id))
+        with contextlib.closing(sqlite3.connect(path, autocommit=True)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            await asyncio.sleep(1)
+            worker.request_shutdown()
+            if returns:
+                await asyncio.sleep(2)
+                db.execute("COMMIT")
+            assert await asyncio.wait_for(run, 15) == (0 if returns else EXIT_NOT_STORED)
+        assert await _succeeded(client, task_id) == returns
 
 
 async def test_the_server_says_try_again_while_the_file_is_locked(address, path):

@@ -97,7 +97,7 @@ async def test_cancelling_run_abandons_a_transition_stuck_on_an_outage(client, m
     with caplog.at_level("ERROR", logger="fronta.worker"):
         await _cancelled(run, timeout=60)
     assert (await client.get_task(task_id)).state is State.RUNNING  # explicitly left to the reaper
-    assert any("abandoned unsettled attempt" in r.message for r in caplog.records)
+    assert any("did not confirm" in r.message for r in caplog.records)
     assert live_worker_tasks() == []
 
 
