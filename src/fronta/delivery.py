@@ -8,7 +8,7 @@ import logging
 import random
 import time
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from fronta import codec
 from fronta.client import LOOK_S
@@ -36,9 +36,20 @@ _OUTAGE_PAUSE_S = 1.0
 class WorkflowCode:
     """Runs methods of workflow classes: each call owns a locked run and a transaction."""
 
-    def __init__(self, client: Client, on_stuck: Callable[[], None]) -> None:
+    def __init__(
+        self, client: Client, on_stuck: Callable[[], None], *, until_idle: bool = False
+    ) -> None:
         self.settings = client.settings
         self._on_stuck = on_stuck
+        self._until_idle = until_idle
+        self.failed_runs: dict[int, str] = {}
+        """The error of the last `on_events` in this worker, for each run where it failed."""
+        self.failed_tasks: dict[int, str] = {}
+        """The same of `decide_start`, for each task."""
+
+    def note(self, failed: dict[int, str], id: int, error: dict[str, Any]) -> None:
+        if self._until_idle:  # in a worker without an end, they would pile up
+            failed[id] = f"{error.get('type')}: {error.get('message')}"
 
     async def call[T](self, code: Awaitable[T]) -> T:
         """Wait for the code; its cancellation is ours.
@@ -137,14 +148,17 @@ class Deliveries:
                 timeout = self.settings.workflow_timeout_s
                 exc = TimeoutError(f"on_events took longer than {timeout:g} s (workflow_timeout_s)")
             await self._failed(row, seqs, exc)
+        else:
+            self.code.failed_runs.pop(row.id, None)
         return True
 
     async def _failed(self, row: RunRow, seqs: list[int], exc: Exception) -> None:
-        error = codec.encode(codec.error_metadata(exc, self.settings.error_cap))
+        error = codec.error_metadata(exc, self.settings.error_cap)
         store = self.client.store
         try:
             async with store.short() as tx:
-                delay = await store.fail_run(tx, row, seqs, error)
+                delay = await store.fail_run(tx, row, seqs, codec.encode(error))
+            self.code.note(self.code.failed_runs, row.id, error)
         except store.ERRORS as failure:
             log.warning("on_events of %s failed: %s; not recorded: %s", row.workflow, exc, failure)
             await asyncio.sleep(_OUTAGE_PAUSE_S)
@@ -275,6 +289,7 @@ class Decisions:
         except Exception as exc:  # the transaction is rolled back
             return await self._failed(questions, exc, in_code=in_code, late=limit.expired())
         for question in questions:
+            self.code.failed_tasks.pop(question.task.id, None)
             if question.task.id in started:
                 question.decide(Decision("start", renewed_at))
             elif question.task.id in answers:
@@ -303,9 +318,11 @@ class Decisions:
         if len(questions) > 1:
             log.warning("decide_start of %s failed (%s); asking for each task alone", name, exc)
             return False
-        log.error("decide_start of %s failed for task %s", name, questions[0].task.id, exc_info=exc)
-        error = codec.encode(codec.error_metadata(exc, self.settings.error_cap))
-        questions[0].decide(Decision("postpone", error=error))
+        task = questions[0].task
+        log.error("decide_start of %s failed for task %s", name, task.id, exc_info=exc)
+        error = codec.error_metadata(exc, self.settings.error_cap)
+        self.code.note(self.code.failed_tasks, task.id, error)
+        questions[0].decide(Decision("postpone", error=codec.encode(error)))
         return True
 
     async def _answer(self, run: Run, question: Question, ahead: timedelta) -> Completion | None:

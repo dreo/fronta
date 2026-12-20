@@ -161,8 +161,9 @@ END;
 $fronta$;
 
 -- Queues a failed or cancelled task of a run for one more start, and its undelivered event is no news any
--- more. `p_finished` is the end that the caller knows; NULL: any. Returns `queued` and the type, or what is
--- in the way: `missing`, `duplicate` (of its key), or the state of the task.
+-- more; without any other news, the last error of the run is solved. `p_finished` is the end that the caller
+-- knows; NULL: any. Returns `queued` and the type, or what is in the way: `missing`, `duplicate` (of its key),
+-- or the state of the task.
 CREATE OR REPLACE FUNCTION fronta.retry(p_workflow text, p_run bigint, p_task bigint, p_finished timestamptz,
     p_delay double precision) RETURNS TABLE (outcome text, task_type text)
 LANGUAGE plpgsql VOLATILE SET enable_seqscan = off AS $fronta$
@@ -192,6 +193,9 @@ BEGIN
             SELECT applied.state INTO outcome FROM applied;
             outcome := coalesce(outcome, 'missing');  -- purged in this moment
             DELETE FROM fronta.run_events e WHERE e.task_id = p_task;
+            UPDATE fronta.runs r SET failures = 0, error = NULL, not_before = NULL
+                WHERE r.id = p_run AND r.failures > 0 AND NOT EXISTS (SELECT 1 FROM fronta.run_events e
+                    WHERE e.workflow = p_workflow AND e.run_id = p_run);
         END IF;
     END IF;
     RETURN NEXT;

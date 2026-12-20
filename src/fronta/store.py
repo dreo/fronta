@@ -356,8 +356,9 @@ class Store[TxT](Protocol):
     ) -> str | None:
         """Queue a failed or cancelled task of this run for one more start; returns its type.
 
-        Its undelivered event is dropped. None: the task is active, or it has finished again since
-        `finished_at`; such a task gets no lock. `TaskNotFound`: the run has no such task.
+        Its undelivered event is dropped. If the run has no other, its error is solved too. None:
+        the task is active, or it has finished again since `finished_at`; such a task gets no lock.
+        `TaskNotFound`: the run has no such task.
         `NotRequeueable`: it has succeeded, or an active task has its key.
         """
 

@@ -448,6 +448,12 @@ class SqliteRuns:
                 {**values, "run_at": time.time() + delay_s},
             )
             await tx.rows("DELETE FROM fronta_run_events WHERE task_id = :id", {"id": task_id})
+            await tx.rows(  # without any news, the last error of the run is solved
+                "UPDATE fronta_runs SET failures = 0, error = NULL, not_before = NULL"
+                " WHERE id = :run AND failures > 0 AND NOT EXISTS (SELECT 1 FROM fronta_run_events"
+                " WHERE workflow = :workflow AND run_id = :run)",
+                {"run": run.id, "workflow": run.workflow},
+            )
         return retried(run, task_id, outcome, name)
 
     async def list_runs(

@@ -53,7 +53,7 @@ if TYPE_CHECKING:
     from fronta.client import Client
     from fronta.config import Settings
     from fronta.definitions import TaskDefinition
-    from fronta.model import JSON, Applied, TaskRow
+    from fronta.model import JSON, Applied, TaskRow, TypeStats, WorkflowStats
     from fronta.workflow import Workflow
 
 log = logging.getLogger("fronta.worker")
@@ -536,6 +536,14 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
         # again while the earlier attempt is still winding down.
         self.attempts: dict[tuple[int, UUID], Attempt] = {}
         self._completions = _Completions(self._write_completions)
+        self._reset()
+
+    def _reset(self) -> None:
+        """Forget the last run: the next one can have another event loop.
+
+        Not at its begin, because a `request_shutdown()` before `run()` counts.
+        """
+        self._until_idle = False
         self._deliveries: Deliveries | None = None
         self._decisions: Decisions | None = None
         self._wake = asyncio.Event()
@@ -552,7 +560,6 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
         self._last_tick = time.monotonic()
         self._background_stop = threading.Event()
         self._signals = 0
-        self._until_idle = False
 
     @property
     def settings(self) -> Settings:
@@ -607,9 +614,10 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
 
         `until_idle`: return as soon as no task of this worker is open, also none that is scheduled,
         and its workflows have all their events. For tests. It raises `ConfigurationError` if only
-        tasks remain that nothing can start, or events for which `on_events` fails.
+        work remains that cannot go on, for example because the workflow code fails.
         """
         self._until_idle = until_idle
+        self._code = WorkflowCode(self.client, self._workflow_stuck, until_idle=until_idle)
         self.worker_id = sandbox.worker_id()
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -619,6 +627,7 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
         finally:
             for sig in (signal.SIGTERM, signal.SIGINT):
                 loop.remove_signal_handler(sig)
+            self._reset()
 
     async def _run(self) -> int:
         log.info(
@@ -732,7 +741,12 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
         # A Worker may be constructed long before it starts. The watchdog measures event-loop
         # progress while serving, so its baseline must begin here rather than in __init__.
         self._last_tick = time.monotonic()
-        watchdog = threading.Thread(target=self._watchdog, name="fronta-watchdog", daemon=True)
+        watchdog = threading.Thread(
+            target=self._watchdog,
+            args=(self._background_stop,),
+            name="fronta-watchdog",
+            daemon=True,
+        )
         watchdog.start()
         loops = [
             asyncio.create_task(self._tick(), name="tick"),
@@ -743,9 +757,8 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
         ]
         deliveries = None
         if self.workflows:
-            code = WorkflowCode(self.client, self._workflow_stuck)
-            self._decisions = Decisions(self.client, self.workflows, code)
-            self._deliveries = Deliveries(self.client, self.workflows, code)
+            self._decisions = Decisions(self.client, self.workflows, self._code)
+            self._deliveries = Deliveries(self.client, self.workflows, self._code)
             deliveries = asyncio.create_task(self._deliveries.run(), name="deliveries")
             loops.append(deliveries)
         for loop_task in loops:
@@ -912,32 +925,73 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
         return None if due is None else due + _CLOCK_MARGIN_S
 
     async def _is_idle(self) -> bool:
-        """No task and no event for this worker is open. Raises if the rest cannot go on."""
+        """No task and no event for this worker is open. Raises if the rest cannot go on.
+
+        `stats()` tells what is open. This worker cannot go on with tasks that are paused, have no
+        limit set or need the `decide_start` of a class that it does not have, and where the last
+        call of its own workflow code failed. An error from before its start does not count: the
+        code can be repaired since then.
+        """
         if self.attempts:
             return False
+        store = self.client.store
+        failed_tasks = list(self._code.failed_tasks.items())
+        failed_runs = list(self._code.failed_runs.items())
         try:
+            async with store.short() as tx:
+                backlog = await store.workflow_backlog(tx, sorted(self.definitions))
+                refused = [(await store.get_task(tx, id), why) for id, why in failed_tasks]
+                failing = [(await store.get_run(tx, id), why) for id, why in failed_runs]
             stats = await self.client.stats()
-        except self.client.store.TEMPORARY_ERRORS:
+        except store.TEMPORARY_ERRORS:
             return False
-        stuck = []
-        for one in stats.types:
-            queued = one.queued_due + one.queued_scheduled
-            if one.type not in self.definitions or not (queued or one.running):
-                continue
-            if one.running or one.waiting not in (Waiting.PAUSED, Waiting.LIMIT_NOT_SET):
-                return False
-            why = "is paused" if one.waiting is Waiting.PAUSED else f"has no {one.limit!r} set"
-            stuck.append(f"{queued} of {one.type!r}: the type {why}")
-        for news in stats.workflows:
-            if news.workflow in self.workflows and news.events:
-                if (error := news.last_error) is None:
-                    return False
-                why = f"{error.get('type')}: {error.get('message')}"
-                stuck.append(f"run {error['run']!r} of {news.workflow!r}: on_events fails: {why}")
+        stuck: list[str] = []
+        tasks = self._other_tasks(stats.types, backlog, refused, stuck)
+        events = sum(w.events for w in stats.workflows if w.workflow in self.workflows)
+        for one, why in failing:
+            if one is not None and one.events:
+                events -= one.events
+                name = f"run {one.run.key!r} of {one.run.workflow!r}"
+                stuck.append(f"{name}: on_events fails: {why}")
+        if tasks or events:
+            return False
         if stuck:
-            msg = f"this work can never end: {'; '.join(stuck)}"
+            more = f"; and {len(stuck) - 5} more" if len(stuck) > 5 else ""  # noqa: PLR2004
+            msg = f"this work can never end: {'; '.join(stuck[:5])}{more}"
             raise ConfigurationError(msg)
         return True
+
+    def _other_tasks(
+        self,
+        types: list[TypeStats],
+        backlog: list[WorkflowStats],
+        refused: list[tuple[TaskRow | None, str]],
+        stuck: list[str],
+    ) -> int:
+        """The number of the open tasks, without those that it adds to `stuck` with the reason."""
+        others, blocked = 0, set()
+        for one in types:
+            if one.type not in self.definitions:
+                continue
+            queued = one.queued_due + one.queued_scheduled
+            others += one.running
+            if one.waiting not in (Waiting.PAUSED, Waiting.LIMIT_NOT_SET):
+                others += queued
+                continue
+            blocked.add(one.type)
+            if queued:
+                why = "is paused" if one.waiting is Waiting.PAUSED else f"has no {one.limit!r} set"
+                stuck.append(f"{queued} of {one.type!r}: the type {why}")
+        for row in backlog:
+            if row.workflow not in self.workflows and row.queued_due:
+                others -= row.queued_due
+                why = f"this worker does not have the workflow class {row.workflow!r}"
+                stuck.append(f"{row.queued_due} task(s) with `decide_start`: {why}")
+        for task, error in refused:
+            if task is not None and task.state is State.QUEUED and task.type not in blocked:
+                others -= 1
+                stuck.append(f"task {task.id} of {task.workflow!r}: decide_start fails: {error}")
+        return others
 
     async def _claim_and_dispatch(self, types: list[str], count: int) -> Claim:
         token, claimed_at = uuid4(), time.monotonic()
@@ -1230,14 +1284,14 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
             self._last_tick = time.monotonic()
             await asyncio.sleep(_WATCHDOG_TICK_S)
 
-    def _watchdog(self) -> None:
+    def _watchdog(self, stop: threading.Event) -> None:
         """Abort the process when the event loop stops running (a handler blocked it).
 
         The stall must be seen twice in a row: after a SIGSTOP/SIGCONT this thread may wake before
         the loop's tick task, and a resumed loop catches up within milliseconds.
         """
         stalls = 0
-        while not self._background_stop.wait(_WATCHDOG_TICK_S):
+        while not stop.wait(_WATCHDOG_TICK_S):
             stalled = time.monotonic() - self._last_tick
             stalls = stalls + 1 if stalled > self.settings.lease_s else 0
             if stalls >= 2:  # noqa: PLR2004  # two consecutive observations

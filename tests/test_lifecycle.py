@@ -497,3 +497,23 @@ async def test_unencodable_exception_text_keeps_the_normal_failure_path(client, 
     assert "str() raised" in broken_row.error["message"]
     assert after_row.result["n"] == 8
     assert not [r for r in caplog.records if "controller crashed" in r.message]
+
+
+def test_a_worker_object_can_run_again_on_another_event_loop(settings):
+    """As `client` and `worker` of a module do in the tests of an application."""
+    worker = Worker(Client(settings=settings), [sleep_task])
+
+    async def run(*, stopped=False):
+        async with worker.client as client, asyncio.timeout(30):
+            # It needs the renewals of its lease.
+            task_id = await client.enqueue(sleep_task, In(sleep_s=settings.lease_s + 1))
+            if stopped:
+                worker.request_shutdown()
+                assert await worker.run() == 0
+                assert (await client.get_task(task_id)).state is State.QUEUED
+            assert await worker.run(until_idle=True) == 0
+            row = await client.get_task(task_id)
+            assert (row.state, row.attempt) == (State.SUCCEEDED, 1)
+
+    asyncio.run(run())
+    asyncio.run(run(stopped=True))

@@ -338,8 +338,8 @@ limits and between workers. A type that starts some tasks, but too few, has null
 |---|---|---|
 | `get_task(id)` | `fronta task get ID` | the whole row; `TaskNotFound` if it does not exist or was deleted |
 | `list_tasks(type=, state=, key=, run_id=, before=, limit=50)` | `fronta task list` | newest first, without input and result; `before` is the last id of the page before |
-| `cancel(id)` | | [cancels](#cancel-and-timeout) and returns the state; `NotCancellable` if the task has ended |
-| `requeue(id)` | | starts a failed or cancelled task once more, now and without retries; `NotRequeueable` in another state, if another active task has its `key`, or if it belongs to a [run](#workflow-runs) |
+| `cancel(id)` | `fronta task cancel ID` | [cancels](#cancel-and-timeout) and returns the state; `NotCancellable` if the task has ended |
+| `requeue(id)` | `fronta task requeue ID` | starts a failed or cancelled task once more, now and without retries; `NotRequeueable` in another state, if another active task has its `key`, or if it belongs to a [run](#workflow-runs) |
 | `set_limit(...)`, `limits()` | `fronta limit set`, `fronta limit list` | [limits](#limits) |
 | `pause(...)`, `resume(...)` | `fronta pause`, `fronta resume` | [pauses](#pauses) |
 | `list_runs(...)`, `cancel_run(id)` | `fronta run list`, `get`, `cancel` | [runs](#look-at-a-run) |
@@ -362,7 +362,8 @@ Its cost grows with the number of waiting tasks and events.
 `await worker.run()` opens the client, works until SIGTERM, SIGINT or `worker.request_shutdown()`, and returns the
 exit status. `fronta worker module:attr` does the same for a `Worker` in your module. It must run in the main
 thread. `FRONTA_CONCURRENCY` tasks run at once; one claim takes at most 256 tasks and 512 KiB of inputs. With
-`until_idle=True` it ends by itself, for [tests](#test-your-application).
+`until_idle=True` it ends by itself, for [tests](#test-your-application). The object can run again, also on another event
+loop.
 
 Each worker also looks for the tasks of dead workers, about every `FRONTA_REAPER_INTERVAL_S` and up to 100 each
 time, so such a task ends as `worker_lost` up to 50 s after its worker with the default settings. And it deletes [what is too old](#retention-and-transaction-hygiene).
@@ -647,8 +648,9 @@ async def test_page_is_fetched_again() -> None:
 
 - `run(until_idle=True)` returns when no task of its types is open and its workflows have all their events. It also
   waits for retries and for tasks with a `run_at`, so set `backoff_s=0`, and do not enqueue for tomorrow. It
-  raises `ConfigurationError` if only work remains that cannot go on: a paused type, a limit that nobody has set, or an
-  `on_events` that raises. Tasks of types that this worker does not have stay `queued`.
+  raises `ConfigurationError` if only work remains that cannot go on: a paused type, a limit that nobody has set, an
+  `on_events` or a `decide_start` that raises, or a task that needs the `decide_start` of a workflow class that this
+  worker does not have. Tasks of types that this worker does not have stay `queued`.
 - A task that fails does not raise in the test: look at `state`, `reason` and `error`.
 - Workflows: `Worker(client, [fetch], workflows=[Report()])`, then look at `(await client.list_runs())[0].state`.
 - The database belongs to the `Client` object, so make a new one for each test. If your code uses the client of its

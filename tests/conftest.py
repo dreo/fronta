@@ -40,6 +40,7 @@ from fronta.worker import EXIT_FATAL
 from tests import sqlite_conn
 
 if TYPE_CHECKING:
+    import threading
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 
 REPO = Path(__file__).resolve().parent.parent
@@ -218,8 +219,8 @@ def _patient_watchdog(monkeypatch: pytest.MonkeyPatch) -> None:
     A loop that is really blocked still ends it. Workers in their own process test the real one.
     """
 
-    def watch(worker: Worker[Any]) -> None:
-        while not worker._background_stop.wait(1):
+    def watch(worker: Worker[Any], stop: threading.Event) -> None:
+        while not stop.wait(1):
             if time.monotonic() - worker._last_tick > 30:
                 faulthandler.dump_traceback(sys.__stderr__)
                 os._exit(EXIT_FATAL)

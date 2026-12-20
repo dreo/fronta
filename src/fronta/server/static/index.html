@@ -252,7 +252,8 @@
             <a class="small" :href="href('tasks', filters)">Back to the list</a>
             <div class="row"><h2 style="flex: 1" tabindex="-1" id="task-title">Task <span class="num" x-text="task.id"></span></h2>
               <button type="button" @click="openOne(task.id)">Refresh</button>
-              <button type="button" class="danger" x-show="['queued', 'running'].includes(task.state)" :disabled="busy" @click="cancelTask(task.id)">Cancel task</button></div>
+              <button type="button" class="danger" x-show="['queued', 'running'].includes(task.state)" :disabled="busy" @click="cancelTask(task.id)">Cancel task</button>
+              <button type="button" x-show="['failed', 'cancelled'].includes(task.state) && task.run_id === null" :disabled="busy" @click="requeueTask(task.id)">Start again</button></div>
             <p><span class="mono" x-text="task.type"></span> <span class="muted">is</span> <strong data-testid="task-state" :class="{ bad: task.state === 'failed' }" x-text="task.state"></strong></p>
             <p data-testid="task-why" x-text="why(task)"></p>
             <p x-show="task.run_id !== null" data-testid="task-run">It belongs to <a :href="href('runs', { run: task.run_id })" x-text="'run ' + task.run_id"></a> of the workflow <span class="mono" x-text="plain(task.workflow || '')"></span>.
@@ -693,17 +694,20 @@ function dashboard() {
       }
     },
     async cancelTask(id) {
-      await this.cancelOne('tasks', id, () => this.task && ['queued', 'running'].includes(this.task.state));
+      await this.changeOne('tasks', id, 'cancel', () => this.task && ['queued', 'running'].includes(this.task.state));
+    },
+    async requeueTask(id) {
+      await this.changeOne('tasks', id, 'requeue', () => this.task && ['queued', 'running'].includes(this.task.state));
     },
     async cancelRun(run) {
       if (!confirm('Cancel the run ' + plain(run.key) + '? All its open tasks stop, and nobody can start it or its tasks again.')) return;
-      await this.cancelOne('runs', run.id, () => this.run && this.run.tasks.running);
+      await this.changeOne('runs', run.id, 'cancel', () => this.run && this.run.tasks.running);
     },
-    async cancelOne(view, id, runs) {
+    async changeOne(view, id, action, runs) {
       let asked = false;
-      await this.act(async () => { await this.api('POST', '/' + view + '/' + id + '/cancel'); asked = true; });
+      await this.act(async () => { await this.api('POST', '/' + view + '/' + id + '/' + action); asked = true; });
       if (!asked) return;
-      // The worker of a running task ends it within the grace time: follow it while it is selected.
+      // A worker ends or starts the task in a moment: follow it while it is selected.
       const isOpen = () => this.view === view && this.selected === id;
       for (let i = 0; i < 40 && isOpen(); i++) {
         await this.openOne(id);
