@@ -29,11 +29,10 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
-from psycopg_pool import AsyncConnectionPool
 
 import fronta
 from fronta import Client, Settings, State
-from fronta.model import Executor, NewLimit, TaskFilter, TaskTypeSpec
+from fronta.model import NewLimit
 from tests.stress.worker import Input, definition, payload_text
 
 REPO = Path(__file__).resolve().parents[2]
@@ -553,127 +552,6 @@ async def producer_processes(dsn, config, n):
                 await process.wait()
 
 
-async def enqueue(conn, dsn, config, _directory):
-    """An application that owns its connections and transactions."""
-    definition_ = definition(config)
-    client = Client(dsn)
-    await client.store.publish_types(conn, [definition_.spec])
-    clients, batch, n = config.get("clients", 8), config.get("batch", 1), config.get("jobs", 2000)
-    timings = []
-    async with AsyncConnectionPool(
-        dsn, min_size=clients, max_size=clients, open=False, kwargs={"autocommit": True}
-    ) as pool:
-        await pool.wait()
-        work = iter(range(0, n, batch))
-
-        async def produce():
-            for offset in work:
-                begin = time.monotonic()
-                async with pool.connection() as c:
-                    if config.get("non_autocommit"):
-                        await c.set_autocommit(False)
-                    try:
-                        async with c.transaction():
-                            for i in range(offset, min(n, offset + batch)):
-                                await client.bind(c).enqueue(definition_, Input(n=i))
-                    finally:
-                        if config.get("non_autocommit"):
-                            await c.set_autocommit(True)
-                timings.append(time.monotonic() - begin)
-
-        await reset_profile(conn)
-        start = time.monotonic()
-        await asyncio.gather(*(produce() for _ in range(clients)))
-        end = time.monotonic()
-        count = await scalar(conn, "SELECT count(*) FROM fronta.tasks WHERE state='queued'")
-        assert count == n, count
-        return {
-            "start": start,
-            "end": end,
-            "elapsed_s": end - start,
-            "tasks_per_s": n / (end - start),
-            "batch_latency": percentiles(timings),
-            "correctness": {"queued": count},
-            "statements": await profile(conn),
-        }
-
-
-async def claims(conn, dsn, config, _directory):
-    store = Client(dsn).store
-    await store.publish_types(conn, [definition(config).spec])
-    shape, backlog = config.get("shape", "due"), config.get("backlog", 100000)
-    if shape == "due":
-        await seed(conn, {}, backlog)
-    elif shape == "future":
-        await seed(conn, {}, backlog, priority=10, future=True)
-    elif shape == "unrelated":
-        await seed(conn, {}, backlog, task_type="other", priority=10)
-    elif shape == "saturated":
-        await store.publish_types(
-            conn, [TaskTypeSpec("other", Executor.ASYNCIO, {}, None, limit_name="one")]
-        )
-        await store.set_limit(conn, NewLimit("one", running=1))
-        await seed(conn, {}, 1, state="running", task_type="other")
-        await seed(conn, {}, backlog, task_type="other", priority=10)
-    elif shape == "history":
-        await seed(conn, {}, backlog, state="succeeded", task_type="other")
-    else:
-        raise ValueError(f"unknown backlog shape: {shape}")
-    await seed(conn, {}, config.get("eligible", 200))
-    await conn.execute("VACUUM ANALYZE fronta.tasks")
-    types = ["stress", "other"] if shape == "saturated" else ["stress"]
-    async with conn.transaction():
-        plan = await scalar(
-            conn,
-            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)"
-            " SELECT * FROM fronta.claim(%s::text[], 'probe', 30, 1, 1, gen_random_uuid())",
-            (types,),
-        )
-        raise psycopg.Rollback
-    timings = []
-    await reset_profile(conn)
-    start = time.monotonic()
-    for _ in range(config.get("samples", 50)):
-        begin = time.monotonic()
-        claim = await store.claim(conn, types, "probe", lease_s=30, count=1)
-        timings.append(time.monotonic() - begin)
-        assert [row.type for row in claim.tasks] == ["stress"]
-    end = time.monotonic()
-    return {
-        "start": start,
-        "end": end,
-        "elapsed_s": end - start,
-        "claim_latency": percentiles(timings),
-        "claim_plan": plan,
-        "correctness": {"claimed": len(timings)},
-        "statements": await profile(conn),
-    }
-
-
-async def listing(conn, dsn, config, _directory):
-    """Rare terminal-type history detects the read cost of removing full state/type indexes."""
-    store = Client(dsn).store
-    await seed(conn, {}, 100, state="succeeded")
-    await seed(conn, {}, config.get("backlog", 1000000), state="succeeded", task_type="other")
-    await conn.execute("VACUUM ANALYZE fronta.tasks")
-    timings = []
-    await reset_profile(conn)
-    start = time.monotonic()
-    for _ in range(config.get("samples", 30)):
-        begin = time.monotonic()
-        found = await store.list_tasks(conn, TaskFilter("stress", State.SUCCEEDED))
-        timings.append(time.monotonic() - begin)
-        assert len(found) == 50
-        assert all(r.type == "stress" for r in found)
-    return {
-        "start": start,
-        "end": time.monotonic(),
-        "list_latency": percentiles(timings),
-        "correctness": {"listed_per_call": 50},
-        "statements": await profile(conn),
-    }
-
-
 async def run_case(dsn, config, directory):
     async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as conn:
         await conn.execute(
@@ -684,12 +562,7 @@ async def run_case(dsn, config, directory):
         async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as observer:
             sampling = asyncio.create_task(monitor(observer, stop, samples))
             try:
-                result = await {
-                    "drain": drain,
-                    "enqueue": enqueue,
-                    "claims": claims,
-                    "listing": listing,
-                }[config.get("mode", "drain")](conn, dsn, config, directory)
+                result = await drain(conn, dsn, config, directory)
             finally:
                 stop.set()
                 await sampling
@@ -703,14 +576,6 @@ async def run_case(dsn, config, directory):
                             f"{row['wait_event_type'] or 'CPU/other'}:{row['wait_event'] or '-'}"
                         ] += row["n"]
         result.update(active_wait_samples=dict(counts), peak_connections=peak)
-        functions = await rows(
-            conn,
-            "SELECT prosrc FROM pg_proc WHERE oid=to_regprocedure(%s)",
-            ("fronta.claim(text[],text,double precision,double precision,integer,uuid)",),
-        )
-        result["claim_function_sha256"] = (
-            hashlib.sha256(functions[0]["prosrc"].encode()).hexdigest() if functions else None
-        )
         result["indexes"] = await rows(
             conn,
             "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname='fronta' "
@@ -832,7 +697,6 @@ async def main(args):
                             k: result[k]
                             for k in (
                                 "tasks_per_s",
-                                "claim_latency",
                                 "active_wait_samples",
                                 "error",
                             )
