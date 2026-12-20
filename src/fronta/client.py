@@ -224,6 +224,7 @@ class Batch(Transaction):
     def __init__(self, client: Client, conn: Any, name: str, events: list[TaskEvent]) -> None:  # noqa: ANN401
         super().__init__(client, conn, owned=True)
         self.name, self.events = name, events
+        self._seqs = [event.seq for event in events]  # the application can change `events`
 
     async def ack(self) -> None:
         """Delete the events and commit, together with the tasks and writes of this batch."""
@@ -233,7 +234,7 @@ class Batch(Transaction):
         if self._open_runs:
             msg = "call ack() after the block of batch.run(): the end of the block saves the run"
             raise RuntimeError(msg)
-        await self._client.store.ack(self.conn, self.name, self.events)
+        await self._client.store.ack(self.conn, self.name, self._seqs)
         self._ended = True
         self._client._wake(self._hints)
 

@@ -96,6 +96,15 @@ async def test_every_transition_is_durable_and_ack_deletes(client, conn):
             await batch.ack()
 
 
+async def test_ack_also_deletes_the_events_that_were_taken_out_of_the_list(client, conn):
+    async with client.subscribe("workflow", states=[State.QUEUED]) as feed:
+        ids = [await seed(client, conn) for _ in range(2)]
+        batch = await pull(feed)
+        assert [batch.events.pop().id for _ in ids] == ids[::-1]
+        await batch.ack()
+        assert await backlog(conn) == []
+
+
 async def test_no_ack_and_early_exit_redeliver(client, conn):
     async with client.subscribe("workflow", states=[State.QUEUED]) as feed:
         task_id = await seed(client, conn)

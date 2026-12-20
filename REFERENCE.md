@@ -864,7 +864,7 @@ because the only lock is the one for the whole file:
 | | PostgreSQL | SQLite |
 |---|---|---|
 | An open batch | locks its events | marks its events for `lease_s` and renews the mark every `heartbeat_s` |
-| The events of a consumer that was killed (`kill -9`, power loss) come again | at once | after at most `lease_s` (30 s); newer events can come before them |
+| The events of a consumer that was killed (`kill -9`) come again | within 1 s | after at most `lease_s` (30 s); newer events can come before them |
 | From the first `batch.enqueue`, `batch.run` or `batch.conn.execute`, also of a `SELECT`, to the end of the batch | others work on | all other writers of the file wait |
 
 On both, the end of the loop, an error and a cancellation give the events back at once. `client.close()` does

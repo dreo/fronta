@@ -198,7 +198,8 @@ async def test_a_cancelled_look_for_events_keeps_none(client):
             assert await _ids(other) == [task_id]
 
 
-async def test_the_events_of_a_killed_consumer_come_after_the_lease(client, settings):
+async def test_the_events_of_a_killed_consumer_come_after_the_lease(client, settings, monkeypatch):
+    monkeypatch.setattr("fronta.client.LOOK_S", 30)  # the end of a lease is no commit
     consumer = """
 import asyncio, os, signal
 from fronta import Client

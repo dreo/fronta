@@ -59,6 +59,10 @@ _TAKE = f"""
 UPDATE fronta_events SET batch = :batch, held_until = :now + :lease_s WHERE seq IN ({_FREE})
 RETURNING seq, task_id, type, state, attempt, reason
 """  # noqa: S608  # constant text
+_MARK_ENDS = """
+SELECT min(held_until) FROM fronta_events INDEXED BY fronta_events_subscription_idx
+WHERE subscription = ?
+"""
 _IS_HELD = """
 SELECT 1 FROM fronta_events INDEXED BY fronta_events_batch_idx
 WHERE batch IS NOT NULL AND subscription = ? AND held_until > ?
@@ -215,6 +219,8 @@ class Consumer(Open):
         """They would wait for their own transaction in a write of the client."""
         self.seen: int | None = None
         """The change counter of the file at the last look for events."""
+        self.mark_ends: float | None = None
+        """If others had all the events at that look: when the first of them can come again."""
         self._begin = begin
 
     async def read[T](self, run: Run[T]) -> T:
@@ -354,9 +360,15 @@ class SqliteFeeds:
 
         def look(db: sqlite3.Connection) -> bool | None:
             (tx.seen,) = db.execute("PRAGMA data_version").fetchone()
+            tx.mark_ends = None
+            is_open = _is_open(db, name, of)
+            if not is_open:
+                return is_open
             values = {"name": name, "now": time.time(), "limit": 1}
-            free = _is_open(db, name, of)
-            return free and db.execute(_FREE, values).fetchone() is not None
+            if db.execute(_FREE, values).fetchone() is not None:
+                return True
+            (tx.mark_ends,) = db.execute(_MARK_ENDS, (name,)).fetchone()
+            return False
 
         found = await tx._connection.read(look, self.settings.statement_timeout_s)
         if not found:
@@ -388,7 +400,9 @@ class SqliteFeeds:
         ]
 
     async def wait_for_events(self, tx: Consumer, timeout_s: float) -> None:
-        """Return after a commit of anybody, or after the timeout."""
+        """Return after a commit of anybody, at the end of a mark, or after the timeout."""
+        if tx.mark_ends is not None:  # a consumer that was killed makes no commit
+            timeout_s = min(timeout_s, tx.mark_ends - time.time())
         ends = time.monotonic() + timeout_s
         while time.monotonic() < ends:
             [(version,)] = await tx._connection.call(
@@ -455,8 +469,8 @@ class SqliteFeeds:
             renewal.cancel()
             await asyncio.wait({renewal})
 
-    async def ack(self, tx: Consumer, name: str, events: list[TaskEvent]) -> None:
-        del name, events  # the batch has them
+    async def ack(self, tx: Consumer, name: str, seqs: list[int]) -> None:
+        del name, seqs  # the batch has them
         await tx.execute("DELETE FROM fronta_events WHERE batch = ?", (tx.batch,))
         await finish_cleanup(tx.commit())
         self._forget(tx)

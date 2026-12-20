@@ -1489,12 +1489,12 @@ class PostgresStore(PostgresRuns):
             async for _ in notices:
                 break
 
-    async def ack(self, conn: Connection, name: str, events: list[TaskEvent]) -> None:
+    async def ack(self, conn: Connection, name: str, seqs: list[int]) -> None:
         conn.answer_limit_s = self._answer_limit_s
         await _require_transaction(conn)
         await conn.execute(
             "DELETE FROM fronta.events WHERE subscription = %s AND seq = ANY(%s)",
-            (name, [e.seq for e in events]),
+            (name, seqs),
         )
         await conn.commit()
 
