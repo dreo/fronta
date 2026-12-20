@@ -146,8 +146,11 @@ RETURNS bigint LANGUAGE sql VOLATILE SET enable_seqscan = off AS $fronta$
                     -- The id ends the search: a younger run cannot be idle for long enough.
                     AND i.id < coalesce((SELECT y.id FROM fronta.runs y
                         WHERE y.created_at >= now() - make_interval(secs => p_idle) ORDER BY y.id LIMIT 1), 9223372036854775807)
+                    -- Both checks are here too, so that runs that stay do not fill the batch each time.
                     AND NOT EXISTS (SELECT 1 FROM fronta.run_events e WHERE e.workflow = i.workflow AND e.run_id = i.id)
+                    AND NOT EXISTS (SELECT 1 FROM fronta.tasks t WHERE t.run_id = i.id AND t.state IN ('queued', 'running'))
                 ORDER BY i.id LIMIT p_batch))
+        FOR UPDATE SKIP LOCKED
     ), gone AS (
         DELETE FROM fronta.runs r USING old
         -- Who opens a run locks it and writes `updated_at`, so a run that got a task meanwhile stays.
