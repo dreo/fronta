@@ -73,7 +73,7 @@ async def test_a_client_stays_open_until_its_last_user_has_closed_it(dsn, conn):
     assert "fronta-client" in await names(conn)
     await client.stats()
     await client.close()
-    assert not await names(conn)
+    await wait_until(lambda: _disconnected(conn))
     with pytest.raises(RuntimeError, match="not open"):
         await client.stats()
     await client.close()  # one too many does no harm
