@@ -126,6 +126,7 @@ class Attempt:
         self.started = False  # user code ran, so the attempt counts
         self.lost = False  # the row belongs to the reaper or to a new attempt
         self._stop_event = asyncio.Event()
+        self._storing = False  # the final transition began: it reports a lost lease itself
         self._settled = False  # the final transition is done: heartbeats must end
         # Monotonic time before the claim or renewal was sent: the lease is never older.
         self._renewed_at = time.monotonic() if claimed_at is None else claimed_at
@@ -389,6 +390,7 @@ class Attempt:
         reason: Reason | None = None,
         data: str | None = None,
     ) -> None:
+        self._storing = True
         outcome = await self.worker._completions.complete(
             Completion(self.row.id, self.token, kind, reason, data)
         )
@@ -880,8 +882,9 @@ class Worker[StateT]:
             return
         for attempt in attempts:
             if attempt.lease not in renewed:
-                attempt.ctx.log.warning("heartbeat rejected: lease lost")
-                attempt.stop(Reason.WORKER_LOST)
+                if not attempt._storing:  # else this renewal can have come after the outcome
+                    attempt.ctx.log.warning("heartbeat rejected: lease lost")
+                    attempt.stop(Reason.WORKER_LOST)
             else:
                 attempt._renewed_at = started
                 if renewed[attempt.lease]:

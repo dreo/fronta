@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import signal
 import subprocess
@@ -103,6 +104,43 @@ async def test_worker_whose_heartbeat_is_rejected_stops_its_task(
     row = await client.get_task(task_id)
     assert row.state is State.RUNNING  # untouched: the outcome was discarded, not written
     assert row.attempt == 1
+
+
+@pytest.mark.parametrize("lost", [False, True])
+async def test_a_renewal_during_the_outcome_write_hides_no_loss_and_reports_no_false_one(
+    conn, dsn, run_worker, caplog, lost
+):
+    """It finds no lease, either because the outcome ended it or because another worker has it."""
+    own = Client(settings=Settings(dsn=dsn, **FAST))
+    renew, complete = own.store.renew, own.store.complete
+    storing, renewed = asyncio.Event(), []
+
+    async def late_renew(*args):
+        await storing.wait()
+        renewed.append(await renew(*args))
+        return renewed[-1]
+
+    async def complete_with_a_renewal(tx, completions):
+        if lost:
+            await conn.execute("UPDATE fronta.tasks SET token = gen_random_uuid()")
+        applied = await complete(tx, completions)
+        storing.set()  # the renewal waits for the row until this transaction commits
+        await asyncio.sleep(0.1)
+        return applied
+
+    own.store.renew, own.store.complete = late_renew, complete_with_a_renewal
+    async with run_worker(Worker(own, [sleep_task])) as worker:
+        task_id = await own.enqueue(sleep_task, In(sleep_s=own.settings.heartbeat_s * 1.2))
+
+        async def over():
+            return renewed and await _gone(worker, task_id)
+
+        await wait_until(over)
+        await asyncio.sleep(0.1)
+    assert renewed[0] == {}
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    rejected = f"[task={task_id} attempt=1 type=sleep] succeed rejected: token no longer valid"
+    assert warnings == ([rejected] if lost else [])
 
 
 async def test_listener_reconnects_after_its_backend_is_terminated(client, conn, dsn, run_worker):
