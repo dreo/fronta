@@ -74,6 +74,12 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   contained it, and the worker that claimed it. Every enqueue refuses such a time now.
 - MCP, REST and the CLI no longer guess a number: MCP `cancel` with `{"id": true}` cancelled task 1,
   `/tasks/1_0` was task 10, and a `run_at` of 5 in REST was a time in 1970. `run_at` is ISO 8601 text.
+- While the database was slow or gone, the server gave a 500 without a reason and wrote a traceback for
+  each request. Now it is a 503 with `Retry-After` (MCP: an error that says "try again") and one line.
+- After a restart of the database, each closed connection in the pool of a client or a server cost one
+  call an error. The pool now finds them without a round trip and replaces all at once.
+- Another page could show the dashboard in a frame and get a click of the operator. The server now forbids
+  it, and forbids caches to keep answers of the API.
 - A filter of `list_tasks` with a NUL character is an error (422) and no longer a database error (500).
 - An error in the settings does not print their values any more: they include the DSN with its password.
 - A worker that lost a lease and claimed the same task again no longer loses track of the new
@@ -129,6 +135,11 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   of `policy`, and the task types of `stats()` have also `tags`, `limit`, `waiting` and `queued_parked`.
 - `pause` and `resume` accept a name that no worker has published yet, with a warning in the log.
 - `POST /api/v1/tasks` refuses unknown fields with 422. Before, it ignored them.
+- The server has no pages that describe its API any more (`/api/docs`, `/redoc`): they were public and
+  loaded scripts of other hosts into the origin that holds the token. `GET /api/v1/openapi.json` has the
+  description, with the token. Without it only `/` and `/static/*` answer.
+- A `FRONTA_SERVER_TOKEN` with spaces or characters outside ASCII is refused at the start. Before, the
+  server refused each request with it.
 - `fronta[server]` no longer installs the package `mcp`: `/mcp` needs `fronta[mcp]`.
 - `stats()` returns a `Stats` object in place of a dict: `stats.types[0].running`.
 - `POST /api/v1/pause` and `/resume` with `{task}` or `{tag}` replace
