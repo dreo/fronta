@@ -279,13 +279,12 @@ pause/resume, requeue and statistics. [Endpoints and reverse proxy setup](REFERE
 
 ```bash
 uv sync --all-extras
-# Use a test database separate from your application.
-docker run -d --name fronta-test-pg -e POSTGRES_USER=fronta -e POSTGRES_PASSWORD=fronta \
-  -e POSTGRES_DB=fronta -p 127.0.0.1:5439:5432 postgres:18
-export FRONTA_TEST_DSN=postgresql://fronta:fronta@127.0.0.1:5439/fronta
 make check       # lint, formatting, types, architecture and dependencies
 make checkall    # also tests and the dependency audit
 ```
+
+The tests start PostgreSQL 18 in Docker and remove it at the end. To use your own server, set
+`FRONTA_TEST_DSN` to a role that can create databases; the tests create their own one there.
 
 [Reference](REFERENCE.md) · [Changelog](CHANGELOG.md) · [Benchmarks](benchmarks/README.md) ·
 [Public API](src/fronta/__init__.py). MIT licensed; the dashboard bundles Alpine.js

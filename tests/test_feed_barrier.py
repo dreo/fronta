@@ -14,7 +14,7 @@ from psycopg.conninfo import make_conninfo
 
 from fronta import Client, State, Worker, postgres
 from fronta.model import NewTask
-from tests.conftest import MAINT_DSN, wait_until
+from tests.conftest import wait_until
 from tests.test_feed import (
     backlog,
     pending_marker,
@@ -367,8 +367,8 @@ async def test_long_blocker_warning_is_diagnostic(
     assert await backlog(conn) == []
 
 
-async def test_other_database_transactions_do_not_delay_backfill(client, conn, captures):
-    async with await psycopg.AsyncConnection.connect(MAINT_DSN) as elsewhere:
+async def test_other_database_transactions_do_not_delay_backfill(client, conn, captures, maint_dsn):
+    async with await psycopg.AsyncConnection.connect(maint_dsn) as elsewhere:
         await elsewhere.execute("SELECT 1")
         rows = await retained(conn, 2)
         await asyncio.wait_for(register(client, backfill=True), 3)

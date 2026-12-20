@@ -1,9 +1,10 @@
 """Test infrastructure.
 
-Database tests need `FRONTA_TEST_DSN`, a maintenance DSN: the session creates its own database
+`FRONTA_TEST_DSN` is a maintenance DSN: the session creates its own database
 (`fronta_test_<random>`), applies the schema, truncates the tables before every test, and drops the
-database at the end. Nothing outside that database is ever touched. Without the DSN the database
-tests are skipped with a reason; under `CI` they fail instead.
+database at the end. Nothing outside that database is ever touched. Without the DSN the session runs
+its own PostgreSQL in Docker. Without both the database tests are skipped with a reason; under `CI`
+a missing DSN fails them.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import asyncio
 import contextlib
 import os
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -32,7 +34,6 @@ from fronta.model import Completion
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 
-MAINT_DSN = os.environ.get("FRONTA_TEST_DSN")
 REPO = Path(__file__).resolve().parent.parent
 FAST = {
     "heartbeat_s": 0.2,
@@ -50,26 +51,60 @@ FAST = {
 }
 
 
-def _require_dsn() -> str:
-    if MAINT_DSN:
-        return MAINT_DSN
-    if os.environ.get("CI"):
-        pytest.fail("FRONTA_TEST_DSN must be set in CI: database tests cannot be skipped there")
-    pytest.skip("FRONTA_TEST_DSN is not set: database tests skipped")
+@contextlib.contextmanager
+def _postgres_in_docker() -> Iterator[str]:
+    """The official image on a free port. It runs while its stdin is open: it ends with pytest."""
+    advice = "no database: start Docker, or set FRONTA_TEST_DSN to a PostgreSQL server"
+    docker, name = shutil.which("docker"), f"fronta-test-{secrets.token_hex(4)}"
+    if docker is None:
+        pytest.skip(advice)
+    options = ["--rm", "-i", "--name", name, "-p", "127.0.0.1::5432", "-e", "POSTGRES_PASSWORD=x"]
+    command = ["sh", "-c", "docker-entrypoint.sh postgres >/dev/null 2>&1 & cat"]
+    with subprocess.Popen(  # noqa: S603  # fixed argv
+        [docker, "run", *options, "postgres:18", *command],
+        stdin=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,  # Ctrl-C is for pytest, which still needs the database
+    ) as container:
+        deadline = time.monotonic() + 300  # the first run downloads the image
+        while True:
+            port = subprocess.run(  # noqa: S603  # fixed argv
+                [docker, "port", name, "5432"], capture_output=True, text=True, check=False
+            ).stdout.strip()
+            dsn = f"postgresql://postgres:x@{port}/postgres"
+            with contextlib.suppress(psycopg.OperationalError):
+                if port:
+                    psycopg.connect(dsn, connect_timeout=2).close()
+                    break
+            if container.poll() is not None or time.monotonic() > deadline:
+                container.kill()
+                pytest.skip(f"{advice}: {container.communicate()[1].decode().strip()}")
+            time.sleep(0.1)
+        yield dsn
 
 
 @pytest.fixture(scope="session")
-def test_dsn() -> Iterator[str]:
-    maint = _require_dsn()
+def maint_dsn() -> Iterator[str]:
+    if dsn := os.environ.get("FRONTA_TEST_DSN"):
+        yield dsn
+    elif os.environ.get("CI"):
+        pytest.fail("FRONTA_TEST_DSN must be set in CI: database tests cannot be skipped there")
+    else:
+        with _postgres_in_docker() as dsn:
+            yield dsn
+
+
+@pytest.fixture(scope="session")
+def test_dsn(maint_dsn: str) -> Iterator[str]:
     name = f"fronta_test_{secrets.token_hex(4)}"
-    with psycopg.connect(maint, autocommit=True) as conn:
+    with psycopg.connect(maint_dsn, autocommit=True) as conn:
         conn.execute(f'CREATE DATABASE "{name}"')
-    dsn = make_conninfo(**{**conninfo_to_dict(maint), "dbname": name})
+    dsn = make_conninfo(**{**conninfo_to_dict(maint_dsn), "dbname": name})
     asyncio.run(Client(dsn).init())
     try:
         yield dsn
     finally:
-        with psycopg.connect(maint, autocommit=True) as conn:
+        with psycopg.connect(maint_dsn, autocommit=True) as conn:
             conn.execute(f'DROP DATABASE "{name}" WITH (FORCE)')
 
 
