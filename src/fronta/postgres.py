@@ -16,7 +16,6 @@ import time
 from dataclasses import asdict
 from datetime import timedelta
 from importlib import resources
-from operator import attrgetter
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, TypedDict
 from uuid import uuid4
 
@@ -473,11 +472,8 @@ def _task_type(rec: dict[str, Any]) -> TaskTypeRow:
     return TaskTypeRow(**{**rec, "executor": Executor(rec["executor"])})
 
 
-_shared = attrgetter("type", "retries", "priority", "run_at", "metadata_json")
-"""What the tasks of one insert have in common."""
-
-
 def _shared_params(task: NewTask) -> dict[str, Any]:
+    """What the tasks of one insert have in common."""
     return {
         "type": task.type,
         "priority": task.priority,
@@ -492,12 +488,12 @@ def _chunks(tasks: list[NewTask], places: list[int]) -> Iterator[list[int]]:
     chunk: list[int] = []
     size, shared = 0, None
     for n in places:
-        task = tasks[n]
-        size += len(task.input_json)
-        if len(chunk) == _INSERT_ROWS or size > _INSERT_CHARS or _shared(task) != shared:
+        length, params = len(tasks[n].input_json), _shared_params(tasks[n])
+        size += length
+        if len(chunk) == _INSERT_ROWS or size > _INSERT_CHARS or params != shared:
             if chunk:
                 yield sorted(chunk)
-            chunk, size, shared = [], len(task.input_json), _shared(task)
+            chunk, size, shared = [], length, params
         chunk.append(n)
     if chunk:
         yield sorted(chunk)
