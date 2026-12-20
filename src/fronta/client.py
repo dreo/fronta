@@ -35,7 +35,6 @@ from fronta.model import (
     TaskFilter,
     check_name,
 )
-from fronta.postgres import PostgresStore
 from fronta.transactions import OpenTransactions
 from fronta.workflow import Run, check_run_id, workflow_name
 
@@ -272,6 +271,9 @@ class Feed:
 class Client:
     """One database. Create it once, open it once and share it in the whole application.
 
+    `dsn` is a PostgreSQL connection string, `sqlite:///app.db` for a file (four slashes for an
+    absolute path) or `sqlite://` for a private temporary file, for tests.
+
     Every `open()` needs its `close()`: a client stays open until the last of its users has closed
     it, so a `Worker` and the application can share one. Without `settings`, they come from the
     `FRONTA_*` environment variables when the client is first used; `dsn` replaces their DSN.
@@ -295,7 +297,16 @@ class Client:
 
     @cached_property
     def store(self) -> Store[Any]:
-        """The database behind this client. Internal: use the methods of the client."""
+        """The database behind this client. Internal: use the methods of the client.
+
+        Only the module of this database is loaded: a program with SQLite does not import psycopg.
+        """
+        if (self.settings.dsn or "").startswith("sqlite:"):
+            from fronta.sqlite import SqliteStore  # noqa: PLC0415
+
+            return SqliteStore(self.settings)
+        from fronta.postgres import PostgresStore  # noqa: PLC0415
+
         return PostgresStore(self.settings)
 
     # ------------------------------------------------------------------ lifecycle
@@ -460,9 +471,10 @@ class Client:
     def bind(self, conn: Any) -> Transaction:  # noqa: ANN401  # the driver connection
         """Join a transaction of the application, which commits it.
 
-        `conn` is the psycopg `AsyncConnection` to the database of this client. Fronta changes
-        nothing on it. The client must be open: it wakes the workers from its own connection, some
-        milliseconds after the end of the transaction.
+        `conn` is the connection to the database of this client: the `AsyncConnection` of psycopg,
+        or for SQLite the one of `aiosqlite` or `sqlite3`. Fronta changes nothing on it. The client
+        must be open: it wakes the workers from its own connection, some milliseconds after the end
+        of the transaction.
         """
         self._check_open()
         return Transaction(self, self.store.join(conn), owned=False)

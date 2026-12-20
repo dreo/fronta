@@ -278,6 +278,7 @@ async def test_batch_per_key_limits_include_its_uncommitted_reservations(client,
     assert await batch_claims(client, conn) == []
 
 
+@pytest.mark.postgres
 async def test_busy_type_and_rejected_key_do_not_skip_another_types_candidates(client, conn, dsn):
     for name in ("a", "b"):
         await client.set_limit(name, running_per_key=1)
@@ -313,6 +314,7 @@ async def test_batched_fleet_limits_and_slot_caps(client, conn, dsn):
     assert max_overlap(workers.INTERVALS) == 2
 
 
+@pytest.mark.postgres
 async def test_publication_waits_for_unlimited_admissions_then_recounts(client, conn, dsn):
     await client.set_limit("one", running=1)
     await batch_seed(client, conn, count=5)
@@ -332,6 +334,7 @@ async def test_publication_waits_for_unlimited_admissions_then_recounts(client, 
     )  # the newly enabled limit includes both earlier admissions
 
 
+@pytest.mark.postgres
 async def test_set_limit_waits_for_admissions_of_a_limit_without_numbers(client, conn, dsn):
     await client.set_limit("service")
     await batch_seed(client, conn, limited_task, 5)
@@ -345,6 +348,7 @@ async def test_set_limit_waits_for_admissions_of_a_limit_without_numbers(client,
     assert await batch_claims(client, conn, types=["limited"]) == []
 
 
+@pytest.mark.postgres
 async def test_the_client_pins_read_committed_over_a_repeatable_read_database(client, conn, dsn):
 
     await client.set_limit("service", running=2)
@@ -438,8 +442,8 @@ async def test_a_rate_holds_over_several_workers_and_is_used(client, conn, setti
     async with running_all(fleet):
         await wait_until(lambda: batch_all_done(conn, ids), timeout=15)
     # The limit counts the claims. A handler starts a little later, and not always equally late.
-    cur = await conn.execute("SELECT started_at FROM fronta.tasks ORDER BY started_at")
-    starts = [started_at.timestamp() for (started_at,) in await cur.fetchall()]
+    cur = await conn.execute("SELECT extract(epoch FROM started_at) FROM fronta.tasks")
+    starts = sorted(float(started_at) for (started_at,) in await cur.fetchall())
     for first, start in enumerate(starts):
         for n, later in enumerate(starts[first:], 1):
             # 50 ms: `started_at` is the begin of the claim, and the claim counts a little later.
@@ -574,6 +578,7 @@ async def _seed_key(client, conn, n=6):
     return running
 
 
+@pytest.mark.postgres
 async def test_a_completion_returns_tasks_that_a_claim_is_just_taking_out(client, conn, dsn):
     """The claim has counted the running task, so the task must not end before the claim commits."""
     running = await _seed_key(client, conn, n=1)
@@ -588,6 +593,7 @@ async def test_a_completion_returns_tasks_that_a_claim_is_just_taking_out(client
     assert [r.id for r in await batch_claims(client, conn, types=["limited"])] == [waiting]
 
 
+@pytest.mark.postgres
 async def test_a_claim_takes_nothing_out_while_a_task_of_the_key_ends(client, conn, dsn):
     running = await _seed_key(client, conn, n=1)
     waiting = await client.enqueue(limited_task, In(), limit_key="k")
@@ -599,6 +605,7 @@ async def test_a_claim_takes_nothing_out_while_a_task_of_the_key_ends(client, co
     assert [r.id for r in await batch_claims(client, conn, types=["limited"])] == [waiting]
 
 
+@pytest.mark.postgres
 async def test_two_completions_at_the_same_moment_return_two_tasks(client, conn, dsn):
     """Neither sees the other one. A new task is in the queue, so each thinks that it is enough."""
     await client.set_limit("service", running_per_key=2)
@@ -617,6 +624,7 @@ async def test_two_completions_at_the_same_moment_return_two_tasks(client, conn,
     assert await client._return_parked() == 0
 
 
+@pytest.mark.postgres
 async def test_a_completion_during_the_check_returns_its_task(client, conn, dsn):
     """The check finds nothing to return, so it must not hold the task that the completion needs."""
     await client.set_limit("service", running_per_key=2)
@@ -662,6 +670,7 @@ async def test_a_claim_with_many_full_keys_takes_nothing_before_a_better_task(cl
     assert [r.id for r in claim.tasks] == [best]
 
 
+@pytest.mark.postgres
 async def test_a_claim_locks_no_more_limits_than_it_wants_tasks(client, conn, dsn):
     """Also if the best task of each limit cannot start, because its key is full."""
     names = ["x", "y", "z"]
@@ -679,6 +688,7 @@ async def test_a_claim_locks_no_more_limits_than_it_wants_tasks(client, conn, ds
             assert len((await client.store.claim(conn, **args)).tasks) == 1
 
 
+@pytest.mark.postgres
 async def test_a_claim_under_one_limit_does_not_delay_the_others(client, conn, dsn):
     definitions = [task(f"of {name}", input=In, limit=name)(_nothing) for name in ("x", "y")]
     ids = []

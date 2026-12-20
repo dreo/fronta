@@ -8,7 +8,6 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import pytest
-from psycopg import sql
 
 from fronta import Reason, Waiting, task
 from fronta.model import Completion
@@ -78,7 +77,9 @@ LOOKS = {
 
 
 @pytest.mark.parametrize("look", LOOKS.values(), ids=LOOKS)
-async def test_stats_says_why_no_task_of_a_type_starts(client, conn, look):
+async def test_stats_says_why_no_task_of_a_type_starts(client, conn, dsn, look):
+    if look.gated and dsn.startswith("sqlite"):
+        pytest.skip("SQLite has no workflow runs yet")
     store = client.store
     await store.publish_types(conn, [a.spec, b.spec])
     if look.limit is not None:
@@ -107,11 +108,11 @@ async def test_stats_says_why_no_task_of_a_type_starts(client, conn, look):
 
 
 async def _back(conn, column: str, seconds: int) -> None:
-    change = sql.SQL(
-        "UPDATE fronta.tasks SET {0} = now() - make_interval(secs => %s)"
-        " WHERE type = 'a' AND {0} IS NOT NULL"
+    await conn.execute(
+        f"UPDATE fronta.tasks SET {column} = now() - make_interval(secs => %s)"  # noqa: S608
+        f" WHERE type = 'a' AND {column} IS NOT NULL",
+        (seconds,),
     )
-    await conn.execute(change.format(sql.Identifier(column)), (seconds,))
 
 
 async def test_tasks_of_a_type_that_nobody_has_published_are_visible(client, dsn):

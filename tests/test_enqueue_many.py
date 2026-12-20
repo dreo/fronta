@@ -109,6 +109,7 @@ async def test_a_taken_key_gives_the_id_of_its_task(client, conn):
     assert await client.enqueue_many(sleep_task, [In()] * len(keys), key=keys) == ids
 
 
+@pytest.mark.postgres
 async def test_a_key_that_another_transaction_is_adding_waits_for_its_end(client, conn, dsn):
     async with await psycopg.AsyncConnection.connect(dsn) as other:
         committed = await client.bind(other).enqueue(sleep_task, In(), key="b")
@@ -122,6 +123,7 @@ async def test_a_key_that_another_transaction_is_adding_waits_for_its_end(client
     assert len(set(ids)) == 3
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("replaced", [False, True])
 async def test_a_key_that_becomes_free_during_the_call_gives_its_active_task(
     client, conn, dsn, replaced
@@ -141,6 +143,7 @@ async def test_a_key_that_becomes_free_during_the_call_gives_its_active_task(
     assert ids == [active["a"], active["b"], active["b"]]
 
 
+@pytest.mark.postgres
 async def test_a_key_at_the_border_of_two_statements_gives_one_id(client, dsn):
     old = await client.enqueue(sleep_task, In(), key="b")
     keys = [*(f"a{n:03}" for n in range(999)), "b", "b"]
@@ -153,6 +156,7 @@ async def test_a_key_at_the_border_of_two_statements_gives_one_id(client, dsn):
     assert ids[-2:] == [old, old]
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("deleted", [False, True])
 async def test_a_task_that_ends_after_the_insert_met_its_key(client, conn, dsn, deleted):
     old = await client.enqueue(sleep_task, In(), key="a")
@@ -175,6 +179,7 @@ async def test_a_task_that_ends_after_the_insert_met_its_key(client, conn, dsn, 
             assert await stored(conn) == 3
 
 
+@pytest.mark.postgres
 async def test_calls_with_the_same_keys_in_opposite_order_do_not_deadlock(client, conn, dsn):
     keys = [f"{n:05}" for n in range(STATEMENTS)]
     async with await psycopg.AsyncConnection.connect(dsn) as other:
@@ -222,6 +227,7 @@ async def test_one_call_has_a_limit_for_all_its_inputs(client, conn, monkeypatch
     assert await stored(conn) == len(set(ids)) == 2 * refused
 
 
+@pytest.mark.postgres
 async def test_the_limit_of_a_statement_counts_bytes(client, dsn):
     sizes = []
 
@@ -234,6 +240,7 @@ async def test_the_limit_of_a_statement_counts_bytes(client, dsn):
     assert max(sizes) <= 4 * 2**20
 
 
+@pytest.mark.postgres
 async def test_a_call_that_stops_in_its_middle_leaves_the_transaction_as_it_was(client, conn, dsn):
     keys = [f"{n:05}" for n in range(STATEMENTS)]
     async with (
@@ -251,6 +258,7 @@ async def test_a_call_that_stops_in_its_middle_leaves_the_transaction_as_it_was(
     assert await rows(conn, "SELECT id FROM fronta.tasks") == [(before,)]
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("count", [3, STATEMENTS])
 @pytest.mark.parametrize(
     "options",
@@ -274,6 +282,7 @@ async def test_bind_takes_any_connection_and_never_commits(client, conn, dsn, op
     assert await stored(conn) == count
 
 
+@pytest.mark.postgres
 async def test_one_call_wakes_the_workers_once_after_the_commit(client, dsn):
     async with (
         await psycopg.AsyncConnection.connect(dsn, autocommit=True) as listener,
@@ -313,6 +322,7 @@ async def test_texts_and_the_largest_inputs_arrive_unchanged(client):
         assert (await client.get_task(id)).input == input.model_dump()
 
 
+@pytest.mark.postgres
 async def test_a_batch_of_a_feed_adds_many_tasks_and_the_feed_sees_each_new_one(client, conn):
     async with client.subscribe("queued", states=["queued"]) as feed:
         await client.enqueue(sleep_task, In(), key="1")

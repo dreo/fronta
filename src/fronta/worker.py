@@ -42,7 +42,7 @@ from fronta.errors import (
     ResultSerializationError,
 )
 from fronta.executors import AsyncioExecution, Execution, ProcessExecution, ProcessFailed
-from fronta.model import Claim, Completion, Hint, Reason, State
+from fronta.model import Claim, Completion, Hint, Reason, State, Waiting
 from fronta.workflow import workflow_name
 
 if TYPE_CHECKING:
@@ -540,6 +540,7 @@ class Worker[StateT]:
         self._last_tick = time.monotonic()
         self._background_stop = threading.Event()
         self._signals = 0
+        self._until_idle = False
 
     @property
     def settings(self) -> Settings:
@@ -557,7 +558,13 @@ class Worker[StateT]:
         self._stopping.set()
         self._wake.set()
 
-    async def run(self) -> int:
+    async def run(self, *, until_idle: bool = False) -> int:
+        """Work until SIGTERM, SIGINT or `request_shutdown()`, and return the exit code.
+
+        `until_idle`: return as soon as no task of this worker is open, also none that is scheduled.
+        It raises `ConfigurationError` if tasks remain that nothing can start. For tests.
+        """
+        self._until_idle = until_idle
         self.worker_id = sandbox.worker_id()
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -620,6 +627,9 @@ class Worker[StateT]:
             await store.check_schema(tx)
         async with store.reserved(self.settings.connect_timeout_s):  # fail now, not at a renewal
             pass
+        if self.workflows:
+            async with store.long(workflow=True):  # the same for the first delivery
+                pass
         specs = [definition.spec for definition in self.definitions.values()]
         async with store.short() as tx:
             published = await store.publish_types(tx, specs)
@@ -825,7 +835,7 @@ class Worker[StateT]:
             if claim.tasks:
                 delay, gap = _FIRST_LOOK_S, _BUSY_RETRY_S
                 continue
-            if self._stopping.is_set():
+            if self._stopping.is_set() or (self._until_idle and await self._is_idle()):
                 return
             pause = (_BUSY_RETRY_S if claim.again else delay) * random.uniform(0.8, 1)  # noqa: S311
             exact = False
@@ -853,6 +863,28 @@ class Worker[StateT]:
             log.warning("the time of the next task is unknown: %s", exc)
             return None
         return None if due is None else due + _CLOCK_MARGIN_S
+
+    async def _is_idle(self) -> bool:
+        """No task of this worker is open. Raises if only such remain that nothing can start."""
+        if self.attempts:
+            return False
+        try:
+            types = (await self.client.stats()).types
+        except self.client.store.TEMPORARY_ERRORS:
+            return False
+        stuck = []
+        for one in types:
+            queued = one.queued_due + one.queued_scheduled
+            if one.type not in self.definitions or not (queued or one.running):
+                continue
+            if one.running or one.waiting not in (Waiting.PAUSED, Waiting.LIMIT_NOT_SET):
+                return False
+            why = "is paused" if one.waiting is Waiting.PAUSED else f"has no {one.limit!r} set"
+            stuck.append(f"{queued} of {one.type!r}: the type {why}")
+        if stuck:
+            msg = f"these tasks can never start: {'; '.join(stuck)}"
+            raise ConfigurationError(msg)
+        return True
 
     async def _claim_and_dispatch(self, types: list[str], count: int) -> Claim:
         token, claimed_at = uuid4(), time.monotonic()

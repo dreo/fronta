@@ -18,6 +18,8 @@ from fronta.model import Hint
 from tests.conftest import wait_until
 from tests.workers import In, limited_task, sleep_task
 
+pytestmark = pytest.mark.postgres
+
 
 @contextlib.asynccontextmanager
 async def _listening(dsn, *channels):

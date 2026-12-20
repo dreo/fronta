@@ -139,7 +139,8 @@ async def test_a_task_that_must_wait_costs_no_looks_and_starts_at_once(
         assert (await client.get_task(waiting)).waiting == cause
         counter.looks = 0
         await asyncio.sleep(1)
-        assert counter.looks == 0
+        if not client.settings.dsn.startswith("sqlite"):  # one look for each commit, also a renewal
+            assert counter.looks == 0
         async with Client(client.settings.dsn) as operator:  # so that the hint is a NOTIFY
             if cause == "paused":
                 await operator.resume(tag="slow")
@@ -169,6 +170,7 @@ class Chain:
         return None
 
 
+@pytest.mark.postgres  # SQLite has no workflow runs yet
 @pytest.mark.usefixtures("no_looks")
 async def test_a_chain_of_events_and_tasks_needs_no_looks(client, dsn):
     """The tasks and the events are in different processes or clients, so only NOTIFY helps."""
@@ -188,6 +190,7 @@ async def test_a_chain_of_events_and_tasks_needs_no_looks(client, dsn):
         await wait_until(ended, timeout=10)
 
 
+@pytest.mark.postgres
 @pytest.mark.usefixtures("no_looks")
 async def test_a_worker_looks_for_events_when_its_listener_is_back(client, conn, dsn, monkeypatch):
     class Ends:
@@ -212,6 +215,7 @@ async def test_a_worker_looks_for_events_when_its_listener_is_back(client, conn,
         await wait_until(seen, timeout=5)
 
 
+@pytest.mark.postgres  # SQLite has no workflow runs yet
 @pytest.mark.usefixtures("no_looks")
 async def test_a_task_whose_class_is_missing_wakes_nobody(client, dsn, monkeypatch):
     counter = _Counter(client, monkeypatch)
@@ -230,6 +234,7 @@ async def test_a_task_whose_class_is_missing_wakes_nobody(client, dsn, monkeypat
             await wait_until(lambda: _succeeded(client, [task_id]), timeout=5)
 
 
+@pytest.mark.postgres
 @pytest.mark.usefixtures("no_looks")
 async def test_a_run_in_a_bound_transaction_gives_its_hints(client, dsn):
     stopped = asyncio.Event()
@@ -303,6 +308,7 @@ async def test_the_next_wake_names_the_first_task_that_can_start(client, conn):
     assert await wake(types=["sleep"]) is None
 
 
+@pytest.mark.postgres  # SQLite has no workflow runs yet
 async def test_the_next_wake_leaves_out_parked_tasks_and_missing_classes(client, conn):
     await client.store.publish_types(conn, [sleep_task.spec, limited_task.spec])
     await client.set_limit("service", running_per_key=1)
@@ -328,6 +334,7 @@ async def test_the_next_wake_sees_what_became_due_during_the_claim(client, conn)
     assert -2 < await client.store.next_wake(conn, ["sleep"], 5) < 0
 
 
+@pytest.mark.postgres
 async def test_the_next_wake_steps_over_a_large_backlog(client, conn):
     """Index steps: no plan may read the tasks that are not due, or that wait for a token."""
     await client.store.publish_types(conn, [sleep_task.spec, limited_task.spec])

@@ -100,6 +100,7 @@ def fds() -> int:
 # ---------------------------------------------------------------- long backlogs
 
 
+@pytest.mark.postgres
 async def test_claims_stay_fast_on_a_sixty_thousand_row_backlog(client, conn):
     await client.set_limit("service", running=1000)
     await client.store.publish_types(conn, [sleep_task.spec])
@@ -118,6 +119,7 @@ async def test_claims_stay_fast_on_a_sixty_thousand_row_backlog(client, conn):
     assert max(durations) < 0.5, max(durations)
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("rows", [1_000, 40_000])
 async def test_an_idle_published_type_does_not_make_a_claim_read_the_backlog(client, conn, rows):
     """One probe for each type at every size: the planner picks other plans for small tables."""
@@ -153,6 +155,7 @@ async def test_claims_stay_fast_behind_thirty_thousand_higher_priority_tasks_due
     assert (await cur.fetchone())[0] == 0  # only due work was claimed
 
 
+@pytest.mark.postgres
 async def test_single_type_claims_skip_a_million_unrelated_higher_priority_rows(client, conn):
     """Rare accepted types must stay fast after repeated claims and varying planner estimates.
 
@@ -279,6 +282,7 @@ async def test_two_hundred_concurrent_rest_clients_are_consistent(client, stress
 # ---------------------------------------------------------------- many quick tasks
 
 
+@pytest.mark.postgres
 async def test_two_thousand_quick_tasks_through_a_fleet_exactly_once_without_leaks(conn, dsn):
     """Sustained load: every task succeeds exactly once; tasks, threads, descriptors and
     database connections are back at their baselines after the fleet stops."""
@@ -336,14 +340,11 @@ async def test_limits_hold_under_a_burst_of_six_hundred_keyed_tasks(client, conn
 
     await client.set_limit("burst", running=8, running_per_key=1)
     await client.store.publish_types(conn, [keyed_burst.spec])
-    async with conn.cursor() as cur:
-        await cur.executemany(
+    for i in range(600):
+        await conn.execute(
             "INSERT INTO fronta.tasks (type, state, input, limit_key, max_attempts)"
             " VALUES ('keyed_burst', 'queued', %s, %s, 3)",
-            [
-                (f'{{"n": {i}, "sleep_s": 0.02, "key": "k{i % 30}"}}', f"k{i % 30}")
-                for i in range(600)
-            ],
+            (f'{{"n": {i}, "sleep_s": 0.02, "key": "k{i % 30}"}}', f"k{i % 30}"),
         )
     settings = Settings(dsn=dsn, **{**FAST, "pool_size": 3, "concurrency": 5})
     fleet = [Worker(Client(settings=settings), [keyed_burst]) for _ in range(6)]
@@ -362,6 +363,7 @@ async def test_limits_hold_under_a_burst_of_six_hundred_keyed_tasks(client, conn
 # ---------------------------------------------------------------- big tables
 
 
+@pytest.mark.postgres
 async def test_listing_and_pagination_stay_fast_on_a_hundred_thousand_row_table(
     client, conn, stress_api
 ):

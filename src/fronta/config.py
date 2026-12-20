@@ -26,7 +26,9 @@ class Settings(BaseSettings):
         hide_input_in_errors=True,  # the DSN and the token are secrets
     )
 
-    dsn: str | None = Field(None, min_length=1, description="PostgreSQL connection string")
+    dsn: str | None = Field(
+        None, min_length=1, description="PostgreSQL connection string or sqlite:///file"
+    )
 
     # Liveness
     lease_s: float = Field(30.0, gt=0, allow_inf_nan=False)

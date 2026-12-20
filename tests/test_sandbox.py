@@ -14,7 +14,6 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import uuid4
 
-import psycopg
 import pytest
 
 from fronta import (
@@ -289,7 +288,7 @@ async def test_a_sandbox_that_ignores_sigterm_is_dead_before_its_lease_ends(
         if cancelled and not renewed:  # this one brings the cancel request
             renewed.append(await original(*args))
             return renewed[0]
-        raise psycopg.OperationalError("simulated outage")
+        raise client.store.TEMPORARY_ERRORS[0]("simulated outage")
 
     monkeypatch.setattr(worker.client.store, "renew", renew)
     if case == "cancel, slow SIGTERM":  # the walk over `/proc` on a host with many processes
@@ -559,7 +558,7 @@ async def test_a_crashed_runner_has_its_sandbox_killed_before_the_outcome_is_wri
         gate["calls"] += 1
         if not gate["open"]:
             msg = "simulated outage"
-            raise psycopg.OperationalError(msg)
+            raise client.store.TEMPORARY_ERRORS[0](msg)
         return await original_fail(*args, **kwargs)
 
     monkeypatch.setattr(sandbox.SandboxProcess, "run", crash)

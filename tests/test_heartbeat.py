@@ -9,7 +9,6 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
-import psycopg
 import pytest
 
 from fronta import Client, Context, Reason, Settings, State, Worker, task
@@ -47,6 +46,7 @@ async def _state(client, task_id, state):
     return (await client.get_task(task_id)).state is state
 
 
+@pytest.mark.postgres
 async def test_healthy_attempts_keep_their_leases_while_the_pool_is_saturated(
     client, dsn, run_worker
 ):
@@ -65,6 +65,7 @@ async def test_healthy_attempts_keep_their_leases_while_the_pool_is_saturated(
         assert row.attempt == 1, row.error
 
 
+@pytest.mark.postgres
 async def test_cancellation_reaches_a_handler_while_the_pool_is_saturated(
     client, conn, dsn, run_worker
 ):
@@ -86,6 +87,7 @@ async def test_cancellation_reaches_a_handler_while_the_pool_is_saturated(
     assert (await client.get_task(hog)).state is State.SUCCEEDED
 
 
+@pytest.mark.postgres
 async def test_renewals_use_their_own_connection(client, conn, run_worker):
     async with run_worker(Worker(client, [sleep_task])):
         task_id = await client.enqueue(sleep_task, In(sleep_s=1.5))
@@ -227,6 +229,7 @@ async def _enqueue_spread(client, definition, count, seconds, sleep_s):
     return ids
 
 
+@pytest.mark.postgres
 async def test_slow_renewals_keep_the_lease(client, conn, settings, run_worker):
     """Each answer takes longer than the interval of the loop, but less than the time limit."""
     slow = Client(settings=settings.model_copy(update={"lease_s": 3.0, "heartbeat_s": 1.0}))
@@ -242,6 +245,7 @@ async def test_slow_renewals_keep_the_lease(client, conn, settings, run_worker):
     assert (row.state, row.reason, row.attempt) == (State.SUCCEEDED, None, 1)
 
 
+@pytest.mark.postgres
 async def test_one_stuck_renewal_costs_no_lease(client, settings, run_worker, monkeypatch):
     """The retry fits before the stop, also with the longest heartbeat that a lease permits."""
     tight = Client(settings=settings.model_copy(update={"lease_s": 6.0, "heartbeat_s": 3.0}))
@@ -278,7 +282,7 @@ async def test_unconfirmed_renewals_stop_all_attempts_before_their_lease_ends(
 
     async def renew(*_args):
         if failure == "refused":
-            raise psycopg.OperationalError("simulated outage")
+            raise client.store.TEMPORARY_ERRORS[0]("simulated outage")
         await asyncio.sleep(60)
 
     slow = {"concurrency": 40, "reaper_interval_s": 60, "lease_s": 3.0, "heartbeat_s": 1.5}

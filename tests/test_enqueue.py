@@ -57,8 +57,8 @@ async def test_enqueue_stores_the_json_input_and_the_options(client, conn):
 async def test_a_task_has_no_retries_unless_the_caller_asks(client, conn):
     await publish(client, conn, sleep_task)
     assert (await client.get_task(await client.enqueue(sleep_task, In()))).max_attempts == 1
-    async with client.store.short() as tx:
-        bound = await client.bind(tx).enqueue(sleep_task, In(), retries=2)
+    async with client.transaction() as tx:
+        bound = await tx.enqueue(sleep_task, In(), retries=2)
     assert (await client.get_task(bound)).max_attempts == 3
 
 
@@ -109,14 +109,24 @@ async def test_a_run_at_that_no_list_could_read_again_is_refused(client, conn, r
     assert await client.list_tasks() == []
 
 
-@pytest.mark.parametrize("zone", ["UTC", "Pacific/Kiritimati", "Pacific/Midway"])
-async def test_the_first_and_the_last_run_at_can_be_read_in_each_time_zone(client, conn, dsn, zone):
+FIRST_AND_LAST = [datetime(1, 1, 2, tzinfo=UTC), datetime(9999, 12, 31, tzinfo=UTC)]
+
+
+async def test_the_first_and_the_last_run_at_can_be_read_again(client, conn):
     await publish(client, conn, sleep_task)
-    ends = [datetime(1, 1, 2, tzinfo=UTC), datetime(9999, 12, 31, tzinfo=UTC)]
+    for end in FIRST_AND_LAST:
+        await client.enqueue(sleep_task, In(), run_at=end)
+    assert [t.run_at for t in reversed(await client.list_tasks())] == FIRST_AND_LAST
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("zone", ["Pacific/Kiritimati", "Pacific/Midway"])
+async def test_they_can_be_read_in_each_time_zone_of_a_session(client, conn, dsn, zone):
+    await publish(client, conn, sleep_task)
     async with Client(make_conninfo(dsn, options=f"-c timezone={zone}")) as there:
-        for end in ends:
+        for end in FIRST_AND_LAST:
             await there.enqueue(sleep_task, In(), run_at=end)
-        assert [t.run_at for t in reversed(await there.list_tasks())] == ends
+        assert [t.run_at for t in reversed(await there.list_tasks())] == FIRST_AND_LAST
 
 
 async def test_oversized_key_and_type_are_rejected_before_the_insert(client, conn):
@@ -143,6 +153,7 @@ async def test_future_run_at_is_not_claimed_before_it_is_due(client, run_worker)
     assert row.started_at >= soon - timedelta(milliseconds=50)
 
 
+@pytest.mark.postgres
 async def test_bind_joins_the_callers_transaction_and_never_commits_it(client, conn, dsn):
     await publish(client, conn, sleep_task)
     async with await psycopg.AsyncConnection.connect(dsn) as caller:
@@ -266,6 +277,7 @@ async def test_the_client_of_a_handler_uses_the_workers_own_caps(client, dsn, ru
     assert (await client.get_task(big)).state is not State.FAILED
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("factory", [dict_row, namedtuple_row])
 @pytest.mark.parametrize("autocommit", [True, False])
 async def test_enqueue_accepts_any_row_factory_of_the_caller(

@@ -173,6 +173,7 @@ class Gate:
     async def decide_start(self, run, task) -> None: ...
 
 
+@pytest.mark.postgres  # SQLite has no workflow runs yet
 async def test_the_first_view_names_each_type_that_does_not_start(dash, client, conn):
     """`busy` and `shared` have one limit with a free place, and `slow` starts, but late."""
     late = {name: _type(name) for name in ("lonely", "slow", "gated")}
@@ -212,6 +213,7 @@ async def test_the_first_view_names_each_type_that_does_not_start(dash, client, 
     await _text(page, FINDINGS, gone)
 
 
+@pytest.mark.postgres
 async def test_the_headline_follows_the_worst_state(dash, client, conn):
     """Each step adds a state that is worse than those before."""
     page = await dash.page()
@@ -238,6 +240,7 @@ async def test_the_headline_follows_the_worst_state(dash, client, conn):
     await _text(page, VERDICT, "No worker has published a task type so far")
 
 
+@pytest.mark.postgres  # SQLite has no workflow runs yet
 async def test_a_missing_workflow_class_is_named_with_its_events(dash, client, conn):
     async with client.run(Gate(), "a") as run:
         child = await run.enqueue(sleep_task, In())
@@ -279,6 +282,7 @@ async def test_a_name_cannot_turn_the_order_of_a_sentence(dash, client):
     await _text(page, FINDINGS, "No worker has published a\\u202egnp.exe.")
 
 
+@pytest.mark.postgres  # SQLite has no workflow runs yet
 async def test_a_task_of_a_run_says_what_its_workflow_does(dash, client, conn):
     await client.store.publish_types(conn, [sleep_task.spec])
     async with client.run(Gate(), "a") as run:
