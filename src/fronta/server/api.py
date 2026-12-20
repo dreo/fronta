@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+import re
 import secrets
-from datetime import datetime  # noqa: TC003  # pydantic evaluates the annotation at runtime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 from fronta.model import JSON, MAX_PRIORITY, MAX_RETRIES, MIN_PRIORITY, State
-from fronta.server.service import Service, task_to_dict
+from fronta.server.service import Service, parse_run_at, task_to_dict
+
+
+def _digits(value: object) -> object:
+    """Pydantic also reads `1_0` as 10 and `1.0` as 1."""
+    if isinstance(value, str) and not re.fullmatch(r"-?[0-9]+", value):
+        msg = "must be an integer"
+        raise ValueError(msg)
+    return value
+
+
+Integer = Annotated[int, BeforeValidator(_digits)]
+"""An integer in a path or a query."""
 
 
 def get_service(request: Request) -> Service:
@@ -55,7 +67,7 @@ class EnqueueRequest(BaseModel):
     input: dict[str, Any]
     retries: int = Field(0, strict=True, ge=0, le=MAX_RETRIES)
     priority: int = Field(0, strict=True, ge=MIN_PRIORITY, le=MAX_PRIORITY)
-    run_at: datetime | None = None
+    run_at: str | None = Field(None, json_schema_extra={"format": "date-time"})
     key: str | None = Field(None, min_length=1, max_length=1024)
     limit_key: str | None = Field(None, min_length=1, max_length=1024)
     metadata: JSON = None
@@ -99,7 +111,7 @@ async def enqueue(
         body.input,
         retries=body.retries,
         priority=body.priority,
-        run_at=body.run_at,
+        run_at=parse_run_at(body.run_at),
         key=body.key,
         limit_key=body.limit_key,
         metadata=body.metadata,
@@ -109,7 +121,7 @@ async def enqueue(
 
 @router.get("/tasks/{task_id}")
 async def get_task(
-    task_id: int, service: Annotated[Service, Depends(get_service)]
+    task_id: Integer, service: Annotated[Service, Depends(get_service)]
 ) -> dict[str, Any]:
     return task_to_dict(await service.client.get_task(task_id))
 
@@ -121,21 +133,23 @@ async def list_tasks(  # noqa: PLR0913  # the filters, as specified
     type: Annotated[str | None, Query(alias="type")] = None,
     state: State | None = None,
     key: str | None = None,
-    before: int | None = None,
-    limit: int | None = None,
+    before: Integer | None = None,
+    limit: Integer | None = None,
 ) -> dict[str, Any]:
     return await service.list_tasks(type, state, key, before, limit)
 
 
 @router.post("/tasks/{task_id}/cancel")
-async def cancel(task_id: int, service: Annotated[Service, Depends(get_service)]) -> dict[str, Any]:
+async def cancel(
+    task_id: Integer, service: Annotated[Service, Depends(get_service)]
+) -> dict[str, Any]:
     state = await service.client.cancel(task_id)
     return {"id": task_id, "state": state.value}
 
 
 @router.post("/tasks/{task_id}/requeue")
 async def requeue(
-    task_id: int, service: Annotated[Service, Depends(get_service)]
+    task_id: Integer, service: Annotated[Service, Depends(get_service)]
 ) -> dict[str, Any]:
     await service.client.requeue(task_id)
     return {"id": task_id, "state": "queued"}

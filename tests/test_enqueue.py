@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 import psycopg
 import pytest
+from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row, namedtuple_row
 
 from fronta import (
@@ -85,6 +86,37 @@ async def test_naive_run_at_is_rejected(client, conn):
     await publish(client, conn, sleep_task)
     with pytest.raises(ValueError, match="timezone"):
         await client.enqueue(sleep_task, In(), run_at=datetime(2030, 1, 1))  # noqa: DTZ001
+
+
+@pytest.mark.parametrize(
+    "run_at",
+    [
+        datetime(9999, 12, 31, 23, tzinfo=timezone(timedelta(hours=-5))),  # 10000 in UTC
+        datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=14))),  # before the year 1 in UTC
+        datetime.max.replace(tzinfo=UTC),
+        datetime.min.replace(tzinfo=UTC),
+    ],
+)
+async def test_a_run_at_that_no_list_could_read_again_is_refused(client, conn, run_at):
+    await publish(client, conn, sleep_task)
+    with pytest.raises(InvalidInput, match="run_at must be between"):
+        await client.enqueue(sleep_task, In(), run_at=run_at)
+    with pytest.raises(InvalidInput, match="run_at must be between"):
+        await client.enqueue_many(sleep_task, [In()], run_at=run_at)
+    async with client.transaction() as tx:
+        with pytest.raises(InvalidInput, match="run_at must be between"):
+            await tx.enqueue(sleep_task, In(), run_at=run_at)
+    assert await client.list_tasks() == []
+
+
+@pytest.mark.parametrize("zone", ["UTC", "Pacific/Kiritimati", "Pacific/Midway"])
+async def test_the_first_and_the_last_run_at_can_be_read_in_each_time_zone(client, conn, dsn, zone):
+    await publish(client, conn, sleep_task)
+    ends = [datetime(1, 1, 2, tzinfo=UTC), datetime(9999, 12, 31, tzinfo=UTC)]
+    async with Client(make_conninfo(dsn, options=f"-c timezone={zone}")) as there:
+        for end in ends:
+            await there.enqueue(sleep_task, In(), run_at=end)
+        assert [t.run_at for t in reversed(await there.list_tasks())] == ends
 
 
 async def test_oversized_key_and_type_are_rejected_before_the_insert(client, conn):

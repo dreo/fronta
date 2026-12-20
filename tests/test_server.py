@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import subprocess
@@ -23,13 +24,14 @@ from fronta.model import NewTask
 from fronta.server import create_app
 from fronta.server.service import Service
 from tests.conftest import FAST, free_port, serve, wait_until
-from tests.workers import limited_task, sleep_task, timed_task
+from tests.workers import In, limited_task, sleep_task, timed_task
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
 TOKEN = "s3cret"  # noqa: S105  # test fixture value
 FAST_LIMIT = 1024 * 1024 + 64 * 1024 + 64 * 1024  # payload + metadata + envelope
+FAR_RUN_AT = "9999-12-31T23:00:00-05:00"  # the year 10000 in UTC
 INITIALIZE = {
     "jsonrpc": "2.0",
     "id": 1,
@@ -79,6 +81,17 @@ async def api(server) -> AsyncIterator[httpx.AsyncClient]:
         base_url=server + "/api/v1", headers={"Authorization": f"Bearer {TOKEN}"}
     ) as http:
         yield http
+
+
+@contextlib.asynccontextmanager
+async def mcp_session(server) -> AsyncIterator[ClientSession]:
+    async with (
+        httpx.AsyncClient(headers={"Authorization": f"Bearer {TOKEN}"}) as http,
+        streamable_http_client(server + "/mcp", http_client=http) as streams,
+        ClientSession(streams[0], streams[1]) as session,
+    ):
+        await session.initialize()
+        yield session
 
 
 @pytest_asyncio.fixture
@@ -290,12 +303,7 @@ async def _done(api, task_id):
 
 @pytest.mark.usefixtures("published")
 async def test_mcp_tools_mirror_the_rest_operations(client, server):
-    async with (
-        httpx.AsyncClient(headers={"Authorization": f"Bearer {TOKEN}"}) as http,
-        streamable_http_client(server + "/mcp", http_client=http) as streams,
-        ClientSession(streams[0], streams[1]) as session,
-    ):
-        await session.initialize()
+    async with mcp_session(server) as session:
         tools = await session.list_tools()
         assert [t.name for t in tools.tools] == [
             "list_task_types",
@@ -356,6 +364,8 @@ async def test_mcp_tools_mirror_the_rest_operations(client, server):
                 {"type": "sleep", "input": {}, "run_at": "2030-01-01T00:00:00"},
                 "timezone",
             ),
+            ("enqueue", {"type": "sleep", "input": {}, "run_at": FAR_RUN_AT}, "run_at must be"),
+            ("enqueue", {"type": "sleep", "input": {}, "run_at": "5"}, "ISO 8601"),
             ("list_tasks", {"state": "bogus"}, "invalid state"),
             ("list_tasks", {"key": "a\x00b"}, "InvalidInput"),
             # A wrong name is never ignored: this task would start without its limit.
@@ -367,6 +377,50 @@ async def test_mcp_tools_mirror_the_rest_operations(client, server):
             assert result.is_error, name
             assert text in result.content[0].text
     assert (await client.get_task(task_id)).state is State.CANCELLED
+
+
+async def test_mcp_takes_only_integers_as_ids(client, published, server):
+    del published
+    task_id = await client.enqueue(sleep_task, In())
+    assert task_id == 1  # `true` is 1 for Pydantic
+    async with mcp_session(server) as session:
+        for wrong in (True, "1", 1.0):
+            for name, args in (
+                ("cancel", {"id": wrong}),
+                ("requeue", {"id": wrong}),
+                ("get_task", {"id": wrong}),
+                ("list_tasks", {"before": wrong}),
+                ("list_tasks", {"limit": wrong}),
+            ):
+                result = await session.call_tool(name, args)
+                assert result.is_error, (name, args)
+                assert "valid integer" in result.content[0].text
+    assert (await client.get_task(task_id)).state is State.QUEUED
+
+
+async def test_rest_takes_only_digits_as_ids(client, api, published):
+    del published
+    task_id = await client.enqueue(sleep_task, In())
+    for wrong in ("true", f"{task_id}.0", f"0_{task_id}", f"%20{task_id}", f"+{task_id}"):
+        for method, path in (
+            ("GET", f"/tasks/{wrong}"),
+            ("POST", f"/tasks/{wrong}/cancel"),
+            ("POST", f"/tasks/{wrong}/requeue"),
+            ("GET", f"/tasks?before={wrong}"),
+            ("GET", f"/tasks?limit={wrong}"),
+        ):
+            response = await api.request(method, path)
+            assert response.status_code == 422, (path, response.text)
+    assert (await client.get_task(task_id)).state is State.QUEUED
+
+
+@pytest.mark.usefixtures("published")
+async def test_rest_refuses_a_run_at_that_no_list_could_read_again(api):
+    for wrong in (FAR_RUN_AT, "0001-01-01T00:00:00+14:00", "2030-01-01T00:00:00", "5", 5, True):
+        response = await api.post("/tasks", json={"type": "sleep", "input": {}, "run_at": wrong})
+        assert response.status_code == 422, (wrong, response.text)
+        assert "run_at" in response.text
+    assert (await api.get("/tasks")).json()["items"] == []
 
 
 @pytest.mark.usefixtures("published")
