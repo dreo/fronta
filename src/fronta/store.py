@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
     from contextlib import AbstractAsyncContextManager
+    from datetime import datetime
     from uuid import UUID
 
     from fronta.model import (
@@ -104,8 +105,12 @@ class Store[TxT](Protocol):
     async def reap(self, tx: TxT, limit: int = 100) -> list[Applied]:
         """End attempts whose lease has ended as `worker_lost`."""
 
-    async def release_orphans(self, tx: TxT, worker: str, live: list[UUID]) -> list[Applied]:
-        """Give back up to 256 tasks of this worker that it does not know (a lost claim answer)."""
+    async def release_orphans(self, tx: TxT, worker: str, after: datetime | None) -> list[Applied]:
+        """Give back the tasks that this worker claimed later than `after`, its last known claim.
+
+        The answer of the later claim got lost, so none of its tasks started. A task that started
+        and lost its lease has an earlier `started_at` and stays for the reaper: it used an attempt.
+        """
 
     async def set_progress(self, tx: TxT, task_id: int, token: UUID, progress_json: str) -> bool:
         """False: the attempt is not valid any more."""

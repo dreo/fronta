@@ -50,7 +50,7 @@ from fronta.model import (
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable
     from contextlib import AbstractAsyncContextManager
-    from datetime import timedelta
+    from datetime import datetime, timedelta
     from uuid import UUID
 
     from fronta.config import Settings
@@ -174,8 +174,8 @@ _COMPLETE = _completion_statement("""
 """)
 _ORPHANS = _completion_statement("""
     SELECT id, token, 'release' AS kind, NULL AS reason, NULL AS data FROM fronta.tasks
-    WHERE worker = %(worker)s AND state = 'running' AND token <> ALL(%(live)s::uuid[])
-    ORDER BY id LIMIT 256
+    WHERE worker = %(worker)s AND state = 'running'
+        AND started_at > coalesce(%(after)s::timestamptz, '-infinity')
 """)
 _REAP = _completion_statement("""
     SELECT id, token, 'fail' AS kind, 'worker_lost' AS reason, jsonb_build_object('message',
@@ -668,8 +668,10 @@ class PostgresStore:
     async def reap(self, conn: Conn, limit: int = 100) -> list[Applied]:
         return await self._end_attempts(conn, _REAP, {"limit": limit})
 
-    async def release_orphans(self, conn: Conn, worker: str, live: list[UUID]) -> list[Applied]:
-        return await self._end_attempts(conn, _ORPHANS, {"worker": worker, "live": live})
+    async def release_orphans(
+        self, conn: Conn, worker: str, after: datetime | None
+    ) -> list[Applied]:
+        return await self._end_attempts(conn, _ORPHANS, {"worker": worker, "after": after})
 
     async def set_progress(self, conn: Conn, task_id: int, token: UUID, progress_json: str) -> bool:
         params = {"id": task_id, "token": token, "progress": progress_json}

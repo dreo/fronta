@@ -41,6 +41,7 @@ from fronta.model import Completion, Hint, Reason, State
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
+    from datetime import datetime
     from uuid import UUID
 
     from fronta.client import Client
@@ -409,6 +410,7 @@ class Worker[StateT]:
         # Keyed by execution token, not task id: after a lost lease this worker can claim the same
         # task again while the earlier attempt is still winding down.
         self.attempts: dict[UUID, Attempt] = {}
+        self._last_claim: datetime | None = None  # database time of the last known claim
         self._completions = _Completions(self._write_completions)
         self._wake = asyncio.Event()
         self._renew_now = asyncio.Event()
@@ -676,6 +678,8 @@ class Worker[StateT]:
             log.warning("batch claim failed: %s", exc)
             await asyncio.sleep(_TRANSITION_RETRY_S)
             return False
+        if rows:
+            self._last_claim = rows[0].started_at
         if self._stopping.is_set():
             await self._release_unstarted(rows)
             return False
@@ -688,12 +692,11 @@ class Worker[StateT]:
     async def _release_orphans(self) -> None:
         """The answer of a claim got lost: its tasks run nowhere, but have a lease."""
         store = self.client.store
-        while await self._fenced_write(
+        await self._fenced_write(
             "release orphaned claims",
-            lambda tx: store.release_orphans(tx, self.worker_id, list(self.attempts)),
+            lambda tx: store.release_orphans(tx, self.worker_id, self._last_claim),
             abort=self._immediate,
-        ):
-            pass
+        )
 
     async def _release_unstarted(self, rows: list[TaskRow]) -> None:
         """Rows claimed while the shutdown signal landed go straight back to the queue."""
@@ -716,15 +719,12 @@ class Worker[StateT]:
 
         A task that is missing in the answer has another owner now: the reaper acted while the
         database was unreachable. Any other error is a bug and is logged, not retried. `abort`
-        (an immediate shutdown) ends the retries at the next check and cuts a retry sleep short;
-        cancellation ends them at once.
+        (an immediate shutdown) permits only one try and cuts a retry sleep short; cancellation ends
+        it at once.
         """
         store = self.client.store
         delay = _TRANSITION_RETRY_S
         while True:
-            if abort is not None and abort.is_set():
-                log.error("%s abandoned by an immediate shutdown", what)
-                return None
             try:
                 async with store.short() as tx:
                     applied = await op(tx)
@@ -732,6 +732,9 @@ class Worker[StateT]:
                 log.warning("%s failed (%s); retrying in %.0fs", what, exc, delay)
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for((abort or asyncio.Event()).wait(), delay)
+                if abort is not None and abort.is_set():
+                    log.error("%s abandoned by an immediate shutdown", what)
+                    return None
                 delay = min(delay * 2, _TRANSITION_RETRY_MAX_S)
             except store.ERRORS:
                 log.exception("%s failed permanently; left to the reaper", what)

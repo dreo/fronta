@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import signal
 import time
-from uuid import uuid4
 
 import psycopg
 
@@ -219,8 +218,8 @@ async def test_lost_claim_response_releases_orphans_without_using_an_attempt(
             raise psycopg.OperationalError("committed claim response lost")
         return rows
 
-    async def release(c, owner, live):
-        rows = await original_release(c, owner, live)
+    async def release(c, owner, after):
+        rows = await original_release(c, owner, after)
         released.extend(i for i, _, _ in rows)
         return rows
 
@@ -237,23 +236,68 @@ async def test_lost_claim_response_releases_orphans_without_using_an_attempt(
         assert (await client.get_task(i)).attempt == 1
 
 
-async def test_orphan_release_excludes_live_attempts_and_other_workers(client, conn):
+async def test_orphan_release_takes_only_the_claims_after_the_last_known_one(client, conn):
 
     await client.store.publish_types(conn, [sleep_task.spec])
-    for _ in range(3):
+    for _ in range(4):
         await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
-    rows = await client.store.claim(conn, types=["sleep"], worker="one", lease_s=30, count=2)
-    other = await client.store.claim(conn, types=["sleep"], worker="two", lease_s=30, count=1)
-    await client.store.request_cancel(conn, rows[1].id)
-    assert await client.store.release_orphans(conn, "one", [rows[0].token]) == [
-        (rows[1].id, "sleep", State.CANCELLED)
+
+    async def claim(worker, count):
+        return await client.store.claim(
+            conn, types=["sleep"], worker=worker, lease_s=30, count=count
+        )
+
+    (known,) = await claim("one", 1)
+    lost = await claim("one", 2)
+    (other,) = await claim("two", 1)
+    await client.store.request_cancel(conn, lost[1].id)
+    assert await client.store.release_orphans(conn, "one", known.started_at) == [
+        (lost[0].id, "sleep", State.QUEUED),
+        (lost[1].id, "sleep", State.CANCELLED),
     ]
-    assert (await client.get_task(rows[0].id)).state is State.RUNNING
-    assert (await client.get_task(other[0].id)).state is State.RUNNING
-    # A live attempt whose token is gone does not protect a newer, orphaned claim of its task.
-    assert await client.store.release_orphans(conn, "one", [uuid4()]) == [
-        (rows[0].id, "sleep", State.QUEUED)
+    assert (await client.get_task(known.id)).state is State.RUNNING
+    assert (await client.get_task(other.id)).state is State.RUNNING
+    # No claim is known yet: every task of this worker is an orphan.
+    assert await client.store.release_orphans(conn, "two", None) == [
+        (other.id, "sleep", State.QUEUED)
     ]
+
+
+async def test_an_outage_longer_than_the_lease_never_starts_a_task_without_retries_again(
+    client, conn, settings, run_worker, monkeypatch
+):
+    """The worker forgets a started task when its lease ends, but the row still names the worker."""
+    starts = []
+
+    @task("once", input=In)
+    async def once(ctx, _inp):
+        starts.append(ctx.task_id)
+        await asyncio.sleep(60)
+
+    outage = asyncio.Event()
+
+    def cut(name):
+        real = getattr(client.store, name)
+
+        async def call(*args):
+            if outage.is_set():
+                raise psycopg.OperationalError("simulated outage")
+            return await real(*args)
+
+        monkeypatch.setattr(client.store, name, call)
+
+    for name in ("claim", "release_orphans", "renew", "reap"):
+        cut(name)
+    async with run_worker(Worker(client, [once])) as worker:
+        task_id = await client.enqueue(once, In())
+        await wait_until(lambda: _state(client, task_id, State.RUNNING))
+        outage.set()
+        await wait_until(lambda: _gone(worker, task_id), timeout=settings.lease_s + 5)
+        outage.clear()
+        await wait_until(lambda: _state(client, task_id, State.FAILED), timeout=10)
+    row = await client.store.get_task(conn, task_id)
+    assert (row.attempt, row.reason) == (1, Reason.WORKER_LOST)
+    assert starts == [task_id]
 
 
 async def test_a_reclaimed_task_is_renewed_while_its_lost_attempt_cleans_up(

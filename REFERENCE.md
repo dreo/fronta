@@ -258,8 +258,8 @@ heartbeat, progress, a running cancellation request, pause/resume and purge do n
   Attempts keep their slots and renewal ownership until the outcome has a definitive answer;
   connection failures retry idempotently.
 - **Ambiguous claim responses** (the connection dropped after the claim may have committed)
-  trigger a release of the worker's running rows that it does not track, before its next claim.
-  Worker ids are unique per instance.
+  trigger a release of the rows that this worker claimed after its last known claim, before its next
+  claim. Worker ids are unique per instance.
 - **Crash recovery:** every worker runs a reaper over `state = 'running' AND lease_until < now`
   (up to 100 rows per pass) and ends their attempts as `worker_lost`. A stalled worker's later writes
   fail the token check and it stops its task.

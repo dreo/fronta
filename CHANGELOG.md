@@ -43,6 +43,10 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   is reported, as before.
 - A result that PostgreSQL refuses fails only its own task (`ResultSerializationError`, no retry).
   Before, every outcome in the same completion batch was lost and charged as an expired lease.
+- A database outage longer than the lease could start a task once more without counting the attempt,
+  because the worker took the tasks that it had lost for claims that it had never received.
+- A second signal during a claim gives the claimed tasks back; before, they waited for the end of
+  their leases.
 - A claim no longer locks queued rows of published types that its worker does not accept. Such
   locks could make the queue look empty to the workers of those types until their next poll.
 - Workers, servers and subscriptions refuse a database whose schema version differs from their
