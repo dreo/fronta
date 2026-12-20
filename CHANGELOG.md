@@ -103,6 +103,8 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   Connections of `client.transaction()` are `fronta-transaction`.
 - A process task has limits without any setting: 2 GiB of memory, one hour of CPU time, 256 processes
   and threads. `None` takes a limit away. Before, only disk and output had a limit.
+- Where `memory` counts for each process, it counts the private memory of the process
+  (`RLIMIT_DATA`), not its address space: programs with many threads reserve much more than they use.
 - The fields of `Sandbox` have new names: `memory` (`memory_bytes`), `cpu_seconds` (`cpu_time_s`),
   `disk` (`tmpfs_bytes`), `max_output` (`max_output_bytes`) and `files` (`ro_binds`).
 - The program of a process task starts only when all limits are set, and never after a stop that came

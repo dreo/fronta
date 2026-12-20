@@ -424,7 +424,9 @@ def _limit(pid: int, sandbox: Sandbox, *, in_cgroup: bool) -> None:
         seconds = math.ceil(sandbox.cpu_seconds)
         limits[resource.RLIMIT_CPU] = (seconds, seconds + 1)  # SIGXCPU, then SIGKILL
     if not in_cgroup and sandbox.memory is not None:
-        limits[resource.RLIMIT_AS] = (int(sandbox.memory), int(sandbox.memory))
+        # Not RLIMIT_AS: programs reserve much more address space than they use (Python 72 MB for
+        # each thread), so a limit of 2 GiB stopped ordinary ones.
+        limits[resource.RLIMIT_DATA] = (int(sandbox.memory), int(sandbox.memory))
     if not in_cgroup and sandbox.max_pids is not None:
         limits[resource.RLIMIT_NPROC] = (sandbox.max_pids + 1, sandbox.max_pids + 1)
     for kind, values in limits.items():

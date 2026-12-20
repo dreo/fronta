@@ -557,7 +557,7 @@ upper and lower case. A program that ignores these variables has no network; Nod
 
 | Limit | Worker with its own cgroup | Otherwise |
 |---|---|---|
-| `memory` | the whole sandbox, with its files in memory; no swap | the address space of each process |
+| `memory` | the whole sandbox, with its files in memory; no swap | the private memory of each process |
 | `cpu_seconds` | the whole sandbox | each process |
 | `max_pids` | the whole sandbox | the whole sandbox, but no limit if the worker runs as root |
 | `disk`, `max_output`, `max_seconds` | the whole sandbox | the whole sandbox |
@@ -574,8 +574,10 @@ Delegate=yes
 The worker moves itself into the child `fronta-worker` of this cgroup and makes one more child for
 each sandbox. To try it in a terminal: `systemd-run --user --scope -p Delegate=yes fronta worker ...`.
 
-An address space is larger than the memory in use. A program that reserves much (Java, Node.js
-worker threads) can need a higher `memory`, or None, when the limit counts for each process.
+For each process, the limit also counts memory that the program reserves as writable and does not
+use. Node.js with four or more worker threads needs a higher `memory`, or None, or a worker with its
+own cgroup; with the default it ends with `Failed to reserve virtual memory for CodeRange`. The error
+of the task cannot name this limit: the program itself reports that it gets no more memory.
 
 ### What the sandbox does not do
 
@@ -585,7 +587,8 @@ worker threads) can need a higher `memory`, or None, when the limit counts for e
   shared front (a CDN) can pass requests on to others, and a listed service that accepts uploads
   accepts them from the program too. Do not give the program a secret that such a host may not have.
 - **Without a cgroup of its own, the limits are weak** against a hostile program: 256 processes may
-  each use `memory` and `cpu_seconds`, and System V shared memory and `memfd` count nowhere.
+  each use `memory` and `cpu_seconds`, and shared memory (also `memfd` and System V) and stacks count
+  nowhere.
 - **`files` opens what is there.** A program can connect to a UNIX socket below a path that you
   list. Do not list a home directory, `/run` or a path with credentials.
 - **The worker shares its time.** A flood of output or connections takes a part of one core of the

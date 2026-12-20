@@ -70,6 +70,20 @@ async def test_a_process_task_without_settings_has_limits(client, run_worker, ca
 
 
 @pytest.mark.usefixtures("rlimits")
+async def test_the_default_memory_is_enough_for_many_threads(client, run_worker):
+    """Each thread reserves 72 MB of addresses and uses almost nothing of it."""
+    code = """
+import threading
+end = threading.Event()
+for _ in range(200):
+    threading.Thread(target=end.wait).start()
+end.set()
+"""
+    row = await run_code(client, run_worker, code)
+    assert row.state is State.SUCCEEDED, row.error
+
+
+@pytest.mark.usefixtures("rlimits")
 async def test_none_takes_a_limit_away(client, run_worker):
     free = Sandbox(memory=None, max_pids=None, cpu_seconds=None)
     row = await run_code(client, run_worker, ALLOCATE.format(mib=2100), free)
