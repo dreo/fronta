@@ -876,8 +876,13 @@ the file while a process uses it.
 - A write that gets no lock within `FRONTA_STATEMENT_TIMEOUT_S` raises `sqlite3.OperationalError` with the
   path and the reason. The same is true for a full disk. Workers go on when the cause has gone.
 - Fronta calls SQLite only from its own threads, never on the event loop. Calls that wait at the same
-  moment share one commit. Busy workers leave the lock free for 0.2 s of each second, so that your own
+  moment share one commit. Busy workers leave the lock free for a fifth of the time, so that your own
   connections get it within their usual 5 s.
+- `enqueue_many` is one statement, with the [same promises](#enqueue). What is said there about
+  savepoints, deadlocks and rights is about PostgreSQL only. The call holds the lock until all its tasks
+  are stored: for 10,000 tasks 0.1 to 0.4 s, for 100,000 tasks 1 to 4 s (the most if each has a `key` and
+  a `limit_key`; on a machine with much other work). If this is too long for the others, use several
+  calls.
 
 **Commits.** A file uses `synchronous=FULL`: an answer means that the commit survives a power loss.
 `sqlite://` does not wait for the disk.
@@ -898,10 +903,10 @@ writes; execute `BEGIN IMMEDIATE` first. Three traps:
 - A plain `sqlite3` connection blocks your event loop while it waits for the lock. If a
   `client.transaction()` of the same process holds the lock, both wait until "database is locked".
 
-**Speed**, on a machine with much other work (fsync 9 ms): 500 to 800 tasks without work per second, the same
-with one and with four processes; 60 enqueues per second one after another, 2,500 at the same time; from
-the enqueue to the start 30 ms. An idle worker writes nothing and looks at the file every 50 ms (2% of a
-core).
+**Speed**, on a machine with much other work (fsync 9 ms): 1,100 tasks without work per second with
+`FRONTA_CONCURRENCY=64` and 650 with 20, with four processes not more; 65 enqueues per second one after
+another, 6,000 at the same time; from the enqueue to the start 30 ms. An idle worker writes nothing and
+looks at the file every 50 ms (2% of a core).
 
 ### PostgreSQL configuration
 

@@ -5,11 +5,12 @@ each in its own savepoint. Reads have a connection with its own thread, and so h
 that stays open over application code.
 
 Several processes can use the file. SQLite has no queue for its write lock: who tries at the right
-moment gets it. So a waiting writer tries again every 1 to 3 ms, and a writer that sees commits of
-others waits as long before its next transaction. The application can write with its own connection,
-where the busy handler of SQLite tries only every 100 ms. Without help, such a writer waits for
-seconds beside a busy worker, and then it gets "database is locked". So all busy writer threads of
-the machine leave the lock free at the same time, at the begin of each second. Only the renewals of
+moment gets it. So a waiting writer tries again every 1 to 3 ms. The application can write with its
+own connection, where the busy handler of SQLite tries only every 100 ms. Without help, such a
+writer waits for seconds beside a busy worker, and then it gets "database is locked". So a writer
+thread leaves the lock free for a fifth of the time: after each commit, for a fourth of its hold
+time. Beside other busy writers this does not help, because they take the lock at once.
+Then all of them leave it free at the same time, at the begin of each second. Only the renewals of
 leases do not wait.
 """
 
@@ -46,8 +47,8 @@ _BATCH_JOBS = 256
 _BATCH_HOLD_S = 0.02
 """What shares one commit. The other processes wait for the lock during this time."""
 
-_FREE_S = 0.2
-"""The part of each second that busy writers leave to others. It must be longer than 100 ms."""
+_FREE = 0.2
+"""The part of the time that a writer leaves to others. Of a second, it must be more than 100 ms."""
 
 _BUSY_S = 0.5
 """A thread that wrote, or waited for the lock, for a longer part of the last second is busy."""
@@ -243,7 +244,10 @@ class Writer(Connection):
         self._lock = threading.Lock()  # makes "no more jobs" and "not active" one step
         self._active = False
         self._second = 0  # of the clock: all processes have the same one
-        self._busy_s = 0.0  # in this second
+        self._busy_s = 0.0  # in this second, like the next two
+        self._commits = 0
+        self._commits_after_others = 0
+        self._shared = False  # other busy writers used the file in the last second
         self._version: int | None = None  # changes with the commits of other connections
 
     async def write[T](self, run: Run[T], limit_s: float, *, urgent: bool = False) -> T:
@@ -295,19 +299,27 @@ class Writer(Connection):
                 elif (job := self._next()) is not None:
                     self._answer([_Outcome(job, error=exc)])
             else:
+                locked = time.monotonic()
                 (version,) = db.execute("PRAGMA data_version").fetchone()
+                others, self._version = version != self._version, version
+                self._commits += 1
+                self._commits_after_others += others
                 self._answer(self._commit(db))
-                if version != self._version:
-                    self._version = version
+                held_s = time.monotonic() - locked
+                if others:
                     time.sleep(pause_s())
+                elif not self._shared and not self._urgent:
+                    time.sleep(held_s * _FREE / (1 - _FREE))
             self._busy_s += time.monotonic() - began
 
     def _leave_free(self) -> None:
         if (second := int(time.time())) == self._second:
             return
-        busy = self._busy_s > _BUSY_S
+        self._shared = self._commits_after_others > self._commits / 2
+        wait = self._shared and self._busy_s > _BUSY_S
         self._second, self._busy_s = second, 0.0
-        while busy and not self._urgent and time.time() % 1 < _FREE_S:
+        self._commits = self._commits_after_others = 0
+        while wait and not self._urgent and time.time() % 1 < _FREE:
             time.sleep(pause_s())
 
     def _commit(self, db: sqlite3.Connection) -> list[_Outcome]:
