@@ -325,7 +325,7 @@ def _age(seconds: float | None) -> str | None:
 @main.command()
 @_dsn
 def stats(dsn: str) -> None:
-    """Show what each task type does now, why its tasks wait, all pauses and subscriptions."""
+    """Show what each task type does now, why its tasks wait, pauses, feeds and workflows."""
 
     async def operation(client: Client) -> None:
         now = await client.stats()
@@ -350,6 +350,16 @@ def stats(dsn: str) -> None:
                 ["subscription", "backlog", "oldest event"],
                 [(s.name, s.backlog, _age(s.oldest_event_age_s)) for s in now.subscriptions],
             )
+        if now.workflows:
+            click.echo()
+            _table(
+                ["workflow", "events", "oldest event", "failing runs", "tasks to decide", "oldest"],
+                [
+                    (w.workflow, w.events, _age(w.oldest_event_age_s), w.failing_runs,
+                     w.queued_due, _age(w.oldest_due_age_s))
+                    for w in now.workflows
+                ],
+            )  # fmt: skip
 
     _operate(dsn, operation)
 

@@ -21,7 +21,7 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - `client.transaction()` commits tasks and your own SQL together without a connection of your own. It
   commits or raises: also when your code has caught the error of a failed statement.
 - `batch.enqueue()` adds tasks to the transaction of a feed batch.
-- `enqueue_many()` of the client, a transaction, `bind` and a feed batch: one task for each input in
+- `enqueue_many()` of the client, a transaction, `bind`, a run and a feed batch: one task for each input in
   one commit, all or none, with the ids in the order of the inputs. `key` and `limit_key` can have one
   value for each input.
 - `list_tasks` and `cancel` in Python; before, only the server had them.
@@ -40,6 +40,14 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - `reason` says why the last attempt ended: `error`, `non_retryable`, `invalid_input`,
   `invalid_result`, `timeout`, `shutdown`, `worker_lost` or `cancelled`. It is in `get_task`,
   `list_tasks`, events, REST, MCP, the dashboard and the column `fronta.tasks.reason`.
+- Workflow runs: `client.run(workflow, id)` opens a run with a small JSON state, and `on_events` of your
+  class gets each task of the run once it has finished. The state, new tasks, `run.retry` and
+  `run.cancel` commit together with the events, and so does your own SQL on `run.conn`. `Worker(..., workflows=[...])`, `client.list_runs()`,
+  `workflows` in `stats()`, and the settings `FRONTA_WORKFLOW_CONCURRENCY`, `FRONTA_WORKFLOW_TIMEOUT_S`,
+  `FRONTA_RUN_STATE_CAP` and `FRONTA_RUN_RETENTION_S`. [Rules](REFERENCE.md#workflow-runs).
+- `decide_start` of a workflow decides about each start of its tasks: start, `RunAt(time)` or
+  `Stop(reason)`. New reason `stopped` and new value `workflow` of `waiting`.
+  [Rules](REFERENCE.md#decide_start).
 - The settings `FRONTA_ATTEMPT_TIMEOUT_S` (3600) and `FRONTA_BACKOFF_S` (1) of the worker.
 - Scheduled tasks, retries and the tasks of a rate start on time: a worker sleeps exactly until the next
   of them. Before, it looked once per second. Several workers use all of a slow rate.
@@ -76,8 +84,16 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   contained it, and the worker that claimed it. Every enqueue refuses such a time now.
 - MCP, REST and the CLI no longer guess a number: MCP `cancel` with `{"id": true}` cancelled task 1,
   `/tasks/1_0` was task 10, and a `run_at` of 5 in REST was a time in 1970. `run_at` is ISO 8601 text.
+- While the database was slow or gone, the server gave a 500 without a reason and wrote a traceback for
+  each request. Now it is a 503 with `Retry-After` (MCP: an error that says "try again") and one line.
+- After a restart of the database, each closed connection in the pool of a client or a server cost one
+  call an error. The pool now finds them without a round trip and replaces all at once.
+- Another page could show the dashboard in a frame and get a click of the operator. The server now forbids
+  it, and forbids caches to keep answers of the API.
 - A filter of `list_tasks` with a NUL character is an error (422) and no longer a database error (500).
 - An error in the settings does not print their values any more: they include the DSN with its password.
+- A lease renewal does not wait for rows that another transaction holds. Before, one such row could
+  cost all tasks of the worker their leases.
 - A worker that lost a lease and claimed the same task again no longer loses track of the new
   attempt when the old one ends. Before, the new attempt was not renewed or counted: its lease
   expired, its outcome was rejected, and the retries of the task could be used up the same way.
@@ -145,6 +161,11 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   of `policy`, and the task types of `stats()` have also `tags`, `limit`, `waiting` and `queued_parked`.
 - `pause` and `resume` accept a name that no worker has published yet, with a warning in the log.
 - `POST /api/v1/tasks` refuses unknown fields with 422. Before, it ignored them.
+- The server has no pages that describe its API any more (`/api/docs`, `/redoc`): they were public and
+  loaded scripts of other hosts into the origin that holds the token. `GET /api/v1/openapi.json` has the
+  description, with the token. Without it only `/` and `/static/*` answer.
+- A `FRONTA_SERVER_TOKEN` with spaces or characters outside ASCII is refused at the start. Before, the
+  server refused each request with it.
 - `fronta[server]` no longer installs the package `mcp`: `/mcp` needs `fronta[mcp]`.
 - `stats()` returns a `Stats` object in place of a dict: `stats.types[0].running`.
 - `POST /api/v1/pause` and `/resume` with `{task}` or `{tag}` replace

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+import functools
+import logging
 from typing import TYPE_CHECKING, Annotated, Any
 
 from mcp.server.mcpserver import MCPServer
@@ -13,15 +14,17 @@ from pydantic import Field
 
 from fronta.errors import FrontaError
 from fronta.model import JSON, State
-from fronta.server.service import parse_run_at, task_to_dict
+from fronta.server.service import UNAVAILABLE, first_line, parse_run_at, task_to_dict
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Awaitable, Callable
 
     from starlette.types import ASGIApp
 
     from fronta.config import Settings
     from fronta.server.service import Service
+
+log = logging.getLogger(__name__)
 
 Integer = Annotated[int, Field(strict=True)]
 """Pydantic reads `true` as 1, and `cancel` would stop task 1."""
@@ -53,14 +56,6 @@ def transport_security(settings: Settings) -> TransportSecuritySettings | None:
     )
 
 
-@contextmanager
-def _tool_errors() -> Iterator[None]:
-    try:
-        yield
-    except FrontaError as exc:
-        raise ToolError(f"{exc.__class__.__name__}: {exc}") from exc
-
-
 def _strict(tool: Tool) -> Tool:
     """Refuse unknown arguments, also in the published schema.
 
@@ -77,10 +72,24 @@ def make_mcp(service: Service, body_limit: int) -> tuple[MCPServer[Any], ASGIApp
     """The MCP server over `service`, and its ASGI app, which answers exactly `/mcp`."""
     tools: list[Tool] = []
 
-    def tool[**P, R](name: str, description: str) -> Callable[[Callable[P, R]], Callable[P, R]]:
-        def register(function: Callable[P, R]) -> Callable[P, R]:
-            tools.append(_strict(Tool.from_function(function, name, description=description)))
-            return function
+    def tool[**P, R](
+        name: str, description: str
+    ) -> Callable[[Callable[P, Awaitable[R]]], Callable[P, Awaitable[R]]]:
+        def register(function: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[R]]:
+            @functools.wraps(function)
+            async def call(*args: P.args, **kwargs: P.kwargs) -> R:
+                try:
+                    return await function(*args, **kwargs)
+                except FrontaError as exc:
+                    raise ToolError(f"{exc.__class__.__name__}: {exc}") from exc
+                except service.client.store.TEMPORARY_ERRORS as exc:
+                    log.warning(
+                        "MCP tool %s: no answer from the database: %s", name, first_line(exc)
+                    )
+                    raise ToolError(UNAVAILABLE) from exc
+
+            tools.append(_strict(Tool.from_function(call, name, description=description)))
+            return call
 
         return register
 
@@ -104,17 +113,16 @@ def make_mcp(service: Service, body_limit: int) -> tuple[MCPServer[Any], ASGIApp
         limit_key: str | None = None,
         metadata: JSON = None,
     ) -> dict[str, int]:
-        with _tool_errors():
-            task_id = await service.enqueue(
-                type,
-                input,
-                retries=retries,
-                priority=priority,
-                run_at=parse_run_at(run_at),
-                key=key,
-                limit_key=limit_key,
-                metadata=metadata,
-            )
+        task_id = await service.enqueue(
+            type,
+            input,
+            retries=retries,
+            priority=priority,
+            run_at=parse_run_at(run_at),
+            key=key,
+            limit_key=limit_key,
+            metadata=metadata,
+        )
         return {"id": task_id}
 
     @tool(
@@ -123,8 +131,7 @@ def make_mcp(service: Service, body_limit: int) -> tuple[MCPServer[Any], ASGIApp
         " attempt ended; `waiting`: why it cannot start now.",
     )
     async def get_task(id: Integer) -> dict[str, Any]:
-        with _tool_errors():
-            return task_to_dict(await service.client.get_task(id))
+        return task_to_dict(await service.client.get_task(id))
 
     @tool(name="list_tasks", description="Task summaries, newest first; keyset by `before`.")
     async def list_tasks(
@@ -138,13 +145,11 @@ def make_mcp(service: Service, body_limit: int) -> tuple[MCPServer[Any], ASGIApp
             selected = None if state is None else State(state)
         except ValueError as exc:
             raise ToolError(f"invalid state {state!r}") from exc
-        with _tool_errors():
-            return await service.list_tasks(type, selected, key, before, limit)
+        return await service.list_tasks(type, selected, key, before, limit)
 
     @tool(name="cancel", description="Cancel a queued task at once or a running one soon.")
     async def cancel(id: Integer) -> dict[str, Any]:
-        with _tool_errors():
-            state = await service.client.cancel(id)
+        state = await service.client.cancel(id)
         return {"id": id, "state": state.value}
 
     @tool(
@@ -153,8 +158,7 @@ def make_mcp(service: Service, body_limit: int) -> tuple[MCPServer[Any], ASGIApp
         " `tag`. Running tasks continue.",
     )
     async def pause(task: str | None = None, tag: str | None = None) -> dict[str, list[str]]:
-        with _tool_errors():
-            return await service.set_paused(task=task, tag=tag, paused=True)
+        return await service.set_paused(task=task, tag=tag, paused=True)
 
     @tool(
         name="resume",
@@ -162,16 +166,14 @@ def make_mcp(service: Service, body_limit: int) -> tuple[MCPServer[Any], ASGIApp
         " still paused.",
     )
     async def resume(task: str | None = None, tag: str | None = None) -> dict[str, list[str]]:
-        with _tool_errors():
-            return await service.set_paused(task=task, tag=tag, paused=False)
+        return await service.set_paused(task=task, tag=tag, paused=False)
 
     @tool(
         name="requeue",
         description="Start a failed or cancelled task once more, without further retries.",
     )
     async def requeue(id: Integer) -> dict[str, Any]:
-        with _tool_errors():
-            await service.client.requeue(id)
+        await service.client.requeue(id)
         return {"id": id, "state": "queued"}
 
     @tool(
@@ -197,15 +199,14 @@ def make_mcp(service: Service, body_limit: int) -> tuple[MCPServer[Any], ASGIApp
         running: Integer | None = None,
         running_per_key: Integer | None = None,
     ) -> dict[str, Any]:
-        with _tool_errors():
-            return await service.set_limit(
-                name,
-                rate=rate,
-                per=per,
-                burst=burst,
-                running=running,
-                running_per_key=running_per_key,
-            )
+        return await service.set_limit(
+            name,
+            rate=rate,
+            per=per,
+            burst=burst,
+            running=running,
+            running_per_key=running_per_key,
+        )
 
     @tool(
         name="stats",

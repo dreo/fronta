@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import secrets
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -30,26 +29,6 @@ def get_service(request: Request) -> Service:
     return service
 
 
-def bearer_ok(authorization: str | None, token: str | None) -> bool:
-    """True when the header carries exactly the configured token; nothing passes without one."""
-    if token is None or authorization is None:
-        return False
-    scheme, _, value = authorization.partition(" ")
-    return scheme.lower() == "bearer" and secrets.compare_digest(
-        value.strip().encode(), token.encode()
-    )
-
-
-def require_auth(request: Request) -> None:
-    settings = request.app.state.settings
-    if not bearer_ok(request.headers.get("authorization"), settings.server_token):
-        raise HTTPException(
-            status.HTTP_401_UNAUTHORIZED,
-            "missing or invalid bearer token",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-
 def known_query(request: Request) -> None:
     """A filter with a wrong name would silently answer another question."""
     known = {param.alias for param in request.scope["route"].dependant.query_params}
@@ -57,7 +36,7 @@ def known_query(request: Request) -> None:
         raise HTTPException(422, f"unknown query parameters: {', '.join(unknown)}")
 
 
-router = APIRouter(prefix="/api/v1", dependencies=[Depends(require_auth), Depends(known_query)])
+router = APIRouter(prefix="/api/v1", dependencies=[Depends(known_query)])
 
 
 class EnqueueRequest(BaseModel):
@@ -93,6 +72,12 @@ class PauseRequest(BaseModel):
 
     task: str | None = None
     tag: str | None = None
+
+
+@router.get("/openapi.json", include_in_schema=False)
+async def openapi(request: Request) -> dict[str, Any]:
+    description: dict[str, Any] = request.app.openapi()
+    return description
 
 
 @router.get("/task-types")

@@ -364,11 +364,13 @@ const REASONS = {           // why the last attempt ended
   invalid_input: 'the input does not match the input model', invalid_result: 'the result cannot be stored',
   timeout: 'the attempt took too long', shutdown: 'the worker shut down before the attempt ended',
   worker_lost: 'the worker was lost; perhaps the task ran, perhaps not', cancelled: 'somebody cancelled it',
+  stopped: 'its workflow decided that it must not start',
 };
 const WAITS = {             // why a queued task cannot start now
   scheduled: 'its time has not come', paused: 'its task type or one of its tags is paused',
   limit_not_set: 'nobody has set its limit', key_limit: 'enough tasks with the same limit key run now',
   parallel_limit: 'enough tasks of its limit run now', rate_limit: 'its limit permits the next start later',
+  workflow: 'its workflow must permit the start; it needs a free worker that has the class of this workflow',
 };
 const EMPTY_LIMIT = { name: '', rate: '', per: 1, burst: '', running: '', running_per_key: '' };
 const orNull = v => v === '' || v === null ? null : Number(v);
@@ -635,7 +637,7 @@ function dashboard() {
             : t.waiting.includes('limit') && type && type.limit ? ' (limit ' + type.limit + ')' : '') + '.';
         return waits + (last ? ' The last attempt ended: ' + last + '.' : '');
       }
-      if (t.state === 'running') return (t.cancel_requested_at ? 'Its worker is asked to stop it.' : 'It started ' + this.ago(t.started_at) + '.') + (last ? ' The attempt before ended: ' + last + '.' : '');
+      if (t.state === 'running') return (t.cancel_requested_at ? 'Its worker is asked to stop it.' : !t.started_at ? 'Its workflow decides now if it may start.' : 'It started ' + this.ago(t.started_at) + '.') + (last ? ' The attempt before ended: ' + last + '.' : '');
       if (t.state === 'succeeded') return 'It took ' + this.duration((new Date(t.finished_at) - new Date(t.started_at)) / 1000) + '.';
       return last ? last[0].toUpperCase() + last.slice(1) + '.' : '';
     },

@@ -6,8 +6,11 @@
 --
 -- One plan for all values: new plans took 70% of the time of a claim that finds nothing. They are not
 -- better, because each step here reads a range of an index, whatever the values are.
+--
+-- A task with a gate is only claimed for a worker that has this workflow, and it has not started yet:
+-- `started_at` and `attempt` wait for the answer of decide_start.
 CREATE OR REPLACE FUNCTION fronta.claim(
-    p_types text[], p_worker text, p_lease double precision, p_deadline double precision,
+    p_types text[], p_workflows text[], p_worker text, p_lease double precision, p_deadline double precision,
     p_count integer, p_token uuid
 ) RETURNS SETOF fronta.tasks
 LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, fronta SET plan_cache_mode = force_generic_plan
@@ -27,6 +30,7 @@ DECLARE
     v_until timestamptz := clock_timestamp() + make_interval(secs => p_deadline);
     v_now timestamptz;
     v_cap integer := least(p_count, 256);
+    v_gates text[] := p_workflows || ''::text;
     v_bytes bigint := 0;
     v_ids bigint[] := '{}';
     v_skip bigint[] := '{}';
@@ -52,12 +56,12 @@ BEGIN
         v_wanted := ARRAY(
             SELECT l.name FROM (
                 SELECT DISTINCT ON (ty.limit_name) ty.limit_name, t.*
-                FROM fronta.task_types ty CROSS JOIN LATERAL (
+                FROM fronta.task_types ty CROSS JOIN unnest(v_gates) g(gate) CROSS JOIN LATERAL (
                     WITH RECURSIVE {priorities}
                     SELECT t.* FROM priorities p CROSS JOIN LATERAL (
                         SELECT t.priority, t.run_at, t.id FROM fronta.tasks t
-                        WHERE t.type = ty.name AND t.priority = p.priority AND t.state = 'queued'
-                            AND NOT t.parked AND t.run_at <= now()
+                        WHERE t.type = ty.name AND t.gate = g.gate AND t.priority = p.priority
+                            AND t.state = 'queued' AND NOT t.parked AND t.run_at <= now()
                         ORDER BY t.run_at, t.id LIMIT 1
                     ) t LIMIT 1
                 ) t
@@ -89,12 +93,12 @@ BEGIN
         -- This look takes no locks: nobody else can start a locked task, so a claim must not lock more
         -- tasks than it wants.
         v_look := ARRAY(
-            SELECT t.id FROM fronta.task_types ty CROSS JOIN LATERAL (
+            SELECT t.id FROM fronta.task_types ty CROSS JOIN unnest(v_gates) g(gate) CROSS JOIN LATERAL (
                 WITH RECURSIVE {priorities}
                 SELECT t.* FROM priorities p CROSS JOIN LATERAL (
                     SELECT t.priority, t.run_at, t.id FROM fronta.tasks t
-                    WHERE t.type = ty.name AND t.priority = p.priority AND t.state = 'queued'
-                        AND NOT t.parked AND t.run_at <= now() AND t.id <> ALL(v_skip)
+                    WHERE t.type = ty.name AND t.gate = g.gate AND t.priority = p.priority
+                        AND t.state = 'queued' AND NOT t.parked AND t.run_at <= now() AND t.id <> ALL(v_skip)
                         AND (ty.limit_name IS NULL OR t.limit_key IS NULL OR (ty.limit_name, t.limit_key)
                             NOT IN (SELECT * FROM unnest(v_full_limits, v_full_keys)))
                     ORDER BY t.run_at, t.id LIMIT v_want + v_ahead
@@ -164,7 +168,7 @@ BEGIN
                             SELECT q.id FROM fronta.tasks q
                             WHERE q.type = ty.name AND q.limit_key >= v_c.limit_key AND q.limit_key <= v_c.limit_key
                                 AND q.state = 'queued' AND NOT q.parked AND q.run_at <= now() AND q.id <> ALL(v_ids)
-                            ORDER BY q.limit_key, q.priority DESC, q.run_at, q.id  -- see limits.sql
+                            ORDER BY q.limit_key, q.gate, q.priority DESC, q.run_at, q.id  -- see limits.sql
                             LIMIT 1000 - v_parked FOR UPDATE SKIP LOCKED
                         ) q WHERE ty.limit_name = v_limit_name LIMIT 1000 - v_parked));
                     GET DIAGNOSTICS n = ROW_COUNT;
@@ -203,11 +207,12 @@ BEGIN
         FROM unnest(v_limits, v_taken) x(name, n) WHERE l.name = x.name AND x.n > 0 AND l.rate IS NOT NULL;
     END IF;
     RETURN QUERY WITH applied AS (
-        UPDATE fronta.tasks t SET state = 'running', attempt = attempt + 1,
+        UPDATE fronta.tasks t SET state = 'running', attempt = t.attempt + (t.gate = '')::integer,
             token = p_token, lease_until = v_now + make_interval(secs => p_lease),
-            started_at = v_now, worker = p_worker, progress = NULL
+            claimed_at = CASE WHEN t.gate <> '' THEN v_now END,
+            started_at = CASE WHEN t.gate = '' THEN v_now END, worker = p_worker, progress = NULL
         WHERE t.id = ANY(v_ids) RETURNING t.*
-    ), published AS ({published})
+    ), published AS ({published} WHERE a.gate = '')
     SELECT applied.* FROM applied ORDER BY array_position(v_ids, applied.id);
     IF cardinality(v_ids) < v_cap AND v_again THEN
         RETURN NEXT NULL::fronta.tasks;
@@ -216,10 +221,11 @@ END;
 $fronta$;
 
 -- Seconds until the next task of these types can start, see `Store.next_wake`. One index step for each
--- priority of each type, as in a claim: to the first task later than `v_since`, or, while the limit of
+-- priority of each type and gate, as in a claim: to the first task later than `v_since`, or, while the limit of
 -- the type has no token, to its first task at all. A limit without a free slot is left out: the end of a
 -- running task gives a hint.
-CREATE OR REPLACE FUNCTION fronta.next_wake(p_types text[], p_since double precision) RETURNS double precision
+CREATE OR REPLACE FUNCTION fronta.next_wake(p_types text[], p_workflows text[], p_since double precision)
+RETURNS double precision
 LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, fronta SET plan_cache_mode = force_generic_plan
 AS $fronta$
 DECLARE
@@ -228,6 +234,7 @@ BEGIN
     RETURN (
         SELECT extract(epoch FROM min(x.at) - clock_timestamp())
         FROM fronta.task_types ty LEFT JOIN fronta.limits l ON l.name = ty.limit_name
+            CROSS JOIN unnest(p_workflows || ''::text) g(gate)
             CROSS JOIN LATERAL (
                 SELECT coalesce(l.empty_at + make_interval(secs => l.per_s / l.rate), '-infinity') AS at
             ) token
@@ -235,7 +242,8 @@ BEGIN
                 WITH RECURSIVE {priorities}
                 SELECT greatest(t.run_at, token.at) AS at FROM priorities p CROSS JOIN LATERAL (
                     SELECT t.run_at FROM fronta.tasks t
-                    WHERE t.type = ty.name AND t.priority = p.priority AND t.state = 'queued' AND NOT t.parked
+                    WHERE t.type = ty.name AND t.gate = g.gate AND t.priority = p.priority
+                        AND t.state = 'queued' AND NOT t.parked
                         AND t.run_at > CASE WHEN token.at > v_since THEN '-infinity' ELSE v_since END
                     ORDER BY t.run_at, t.id LIMIT 1
                 ) t

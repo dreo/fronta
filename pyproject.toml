@@ -122,17 +122,17 @@ root_package = "fronta"
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Layers: cli > server | worker > executors > client : definitions > sandbox > proxy | cgroup > postgres > hints > silence > store | codec | transactions > model | config > errors | cleanup"
+name = "Layers: cli > server | worker > delivery | executors > client : definitions : workflow > sandbox > proxy | cgroup > postgres > postgres_runs | hints > silence > store | codec > model | config > errors | cleanup"
 type = "layers"
 layers = [
     "fronta.cli",
     "fronta.server | fronta.worker",
-    "fronta.executors",
-    "fronta.client : fronta.definitions",  # each names the other in its types
+    "fronta.delivery | fronta.executors",
+    "fronta.client : fronta.definitions : fronta.workflow",  # each names the others in its types
     "fronta.sandbox",
     "fronta.proxy | fronta.cgroup",
     "fronta.postgres",
-    "fronta.hints",
+    "fronta.postgres_runs | fronta.hints",
     "fronta.silence",
     "fronta.store | fronta.codec | fronta.transactions | fronta.pace",
     "fronta.model | fronta.config",
@@ -142,7 +142,7 @@ layers = [
 [[tool.importlinter.contracts]]
 name = "The client and the definitions do not know the sandbox"
 type = "forbidden"
-source_modules = ["fronta.client", "fronta.definitions"]
+source_modules = ["fronta.client", "fronta.definitions", "fronta.workflow"]
 forbidden_modules = ["fronta.sandbox"]
 
 [[tool.importlinter.contracts]]
@@ -155,6 +155,8 @@ source_modules = [
     "fronta.executors",
     "fronta.client",
     "fronta.definitions",
+    "fronta.delivery",
+    "fronta.workflow",
     "fronta.sandbox",
     "fronta.proxy",
     "fronta.cgroup",

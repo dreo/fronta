@@ -33,6 +33,18 @@ class NonRetryableError(FrontaError):
     """Raised by a handler to fail the task without retry."""
 
 
+class RunClosed(FrontaError):
+    """The run was cancelled: it takes no new tasks and no retries."""
+
+
+class KeyInUse(FrontaError):
+    """An active task that does not belong to this run has the `key`."""
+
+
+class StateTooLarge(FrontaError):
+    """The state of a run exceeds its cap (UTF-8 bytes of the JSON encoding)."""
+
+
 class UnknownTaskType(FrontaError):
     """The task type has not been published by any worker."""
 

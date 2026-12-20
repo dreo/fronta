@@ -12,6 +12,7 @@ import contextlib
 import json
 import logging
 import math
+import select
 import time
 from dataclasses import asdict
 from datetime import timedelta
@@ -30,6 +31,7 @@ from fronta.cleanup import finish_cleanup
 from fronta.errors import (
     ConfigurationError,
     InvalidInput,
+    KeyInUse,
     NotRequeueable,
     ResultSerializationError,
     TaskNotFound,
@@ -54,10 +56,11 @@ from fronta.model import (
     Waiting,
 )
 from fronta.pace import Pace
+from fronta.postgres_runs import PostgresRuns
 from fronta.silence import Connection
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterable, Iterator
+    from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
     from uuid import UUID
 
     from fronta.config import Settings
@@ -100,6 +103,7 @@ _TASK_COLUMNS = (
     "id", "type", "state", "reason", "priority", "key", "limit_key", "input", "result",
     "error", "progress", "attempt", "max_attempts", "token", "lease_until", "worker",
     "cancel_requested_at", "created_at", "run_at", "started_at", "finished_at", "metadata",
+    "run_id", "workflow",
 )  # fmt: skip
 
 _SUMMARY_COLUMNS = (
@@ -135,6 +139,13 @@ FROM applied a CROSS JOIN LATERAL (
 ) s
 """
 
+# The same for the run of a finished task.
+_TOLD = """
+INSERT INTO fronta.run_events (workflow, run_id, task_id)
+SELECT a.workflow, a.run_id, a.id FROM applied a
+WHERE a.run_id IS NOT NULL AND a.state IN ('succeeded', 'failed', 'cancelled') ORDER BY a.id
+"""
+
 
 def _with_events(query: sql.SQL | sql.Composed, columns: str, *, where: str = "") -> sql.Composed:
     return sql.SQL(
@@ -149,16 +160,17 @@ def _with_events(query: sql.SQL | sql.Composed, columns: str, *, where: str = ""
 
 _INSERT = sql.SQL("""
 INSERT INTO fronta.tasks (type, state, priority, key, limit_key, input, max_attempts, run_at,
-    metadata)
+    metadata, run_id, workflow, gate)
 VALUES (%(type)s, 'queued', %(priority)s, %(key)s, %(limit_key)s, %(input)s::jsonb,
-    %(max_attempts)s, coalesce(%(run_at)s, now()), %(metadata)s::jsonb)
+    %(max_attempts)s, coalesce(%(run_at)s, now()), %(metadata)s::jsonb, %(run_id)s, %(workflow)s,
+    coalesce(%(gate)s, ''))
 ON CONFLICT (type, key) WHERE key IS NOT NULL AND state IN ('queued', 'running') DO NOTHING
 RETURNING id, type, state, attempt, reason
 """)
 _ENQUEUE = _with_events(_INSERT, "id")
 
 _FIND_ACTIVE_BY_KEY = sql.SQL("""
-SELECT id FROM fronta.tasks
+SELECT id, run_id FROM fronta.tasks
 WHERE type = %(type)s AND key = %(key)s AND state IN ('queued', 'running')
 """)
 
@@ -175,23 +187,24 @@ WITH new AS MATERIALIZED (
     ) WITH ORDINALITY AS i(input, key, limit_key, id, n)
 ), applied AS (
     INSERT INTO fronta.tasks (id, type, state, priority, key, limit_key, input, max_attempts,
-        run_at, metadata)
+        run_at, metadata, run_id, workflow, gate)
     OVERRIDING SYSTEM VALUE
     SELECT id, %(type)s, 'queued', %(priority)s, key, limit_key, input, %(max_attempts)s,
-        coalesce(%(run_at)s, now()), %(metadata)s::jsonb
+        coalesce(%(run_at)s, now()), %(metadata)s::jsonb, %(run_id)s, %(workflow)s,
+        coalesce(%(gate)s, '')
     FROM new ORDER BY key COLLATE "C", n
     ON CONFLICT (type, key) WHERE key IS NOT NULL AND state IN ('queued', 'running') DO NOTHING
     RETURNING id, type, state, attempt, reason
 ), published AS ({published})
-SELECT coalesce(a.id, fronta.key_owner(%(type)s, new.key))
+SELECT a.id, CASE WHEN a.id IS NULL THEN fronta.key_owner(%(type)s, new.key) END
 FROM new LEFT JOIN applied a ON a.id = new.id ORDER BY new.n
 """).format(published=sql.SQL(_PUBLISHED))
 _NEW_IDS = "SELECT nextval('fronta.tasks_id_seq') FROM generate_series(1, %s)"
 
 _CLAIM = sql.SQL("""
 SELECT {cols} FROM fronta.claim(
-    %(types)s::text[], %(worker)s::text, %(lease_s)s::float8, %(deadline_s)s::float8,
-    %(count)s::integer, %(token)s::uuid)
+    %(types)s::text[], %(workflows)s::text[], %(worker)s::text, %(lease_s)s::float8,
+    %(deadline_s)s::float8, %(count)s::integer, %(token)s::uuid)
 """).format(cols=_columns(_TASK_COLUMNS))
 
 
@@ -204,40 +217,66 @@ def _completion_statement(outcomes: str) -> sql.Composed:
         outcomes=sql.SQL(outcomes),
         backoff=sql.SQL(_BACKOFF),
         published=sql.SQL(_PUBLISHED),
+        told=sql.SQL(_TOLD),
     )
 
 
 _COMPLETE = _completion_statement("""
     SELECT * FROM unnest(%(ids)s::bigint[], %(tokens)s::uuid[], %(kinds)s::text[],
-        %(reasons)s::text[], %(data)s::text[]) AS c(id, token, kind, reason, data)
+        %(reasons)s::text[], %(data)s::text[], %(run_at)s::timestamptz[])
+        AS c(id, token, kind, reason, data, run_at)
 """)
 _AWAIT_CLAIM = "SELECT pg_advisory_xact_lock(hashtextextended(%(token)s::text, 0))"
 _RELEASE_CLAIM = _completion_statement("""
-    SELECT id, token, 'release' AS kind, NULL AS reason, NULL AS data FROM fronta.tasks
+    SELECT id, token, 'release' AS kind, NULL AS reason, NULL AS data, NULL::timestamptz AS run_at
+    FROM fronta.tasks
     WHERE token = %(token)s AND state = 'running' AND state <> 'succeeded'
 """)
+# Without a start, `decide_start` had not answered: no handler ran, and the task goes back.
 _REAP = _completion_statement("""
-    SELECT id, token, 'fail' AS kind, 'worker_lost' AS reason, jsonb_build_object('message',
-        'worker ' || worker || ' did not renew its lease; perhaps the handler ran')::text AS data
+    SELECT id, token, CASE WHEN started_at IS NULL THEN 'release' ELSE 'fail' END AS kind,
+        CASE WHEN started_at IS NOT NULL THEN 'worker_lost' END AS reason,
+        CASE WHEN started_at IS NOT NULL THEN jsonb_build_object('message', 'worker ' || worker
+            || ' did not renew its lease; perhaps the handler ran')::text END AS data,
+        NULL::timestamptz AS run_at
     FROM fronta.tasks WHERE state = 'running' AND state <> 'succeeded' AND lease_until < now()
     ORDER BY lease_until LIMIT %(limit)s FOR UPDATE SKIP LOCKED
 """)
 
 
-# The row is locked first: an UPDATE evaluates its new values before it waits for a row lock, so
-# a heartbeat blocked behind another writer would otherwise carry a stamp from before the wait.
+# It waits for no row: a transaction of the application that cancels a run holds the running tasks
+# of this run, and the other tasks of the worker must not lose their leases meanwhile.
 _RENEW = sql.SQL("""
 WITH renewals AS (
     SELECT * FROM unnest(%(ids)s::bigint[], %(tokens)s::uuid[]) AS r(id, token)
 ), locked AS (
     SELECT t.id, t.token FROM fronta.tasks t JOIN renewals r ON t.id = r.id
-    WHERE t.token = r.token ORDER BY t.id FOR UPDATE OF t
+    WHERE t.token = r.token ORDER BY t.id FOR UPDATE OF t SKIP LOCKED
 )
 UPDATE fronta.tasks t
 SET lease_until = clock_timestamp() + make_interval(secs => %(lease_s)s)
 FROM locked WHERE t.id = locked.id AND t.token = locked.token
 RETURNING t.id, t.token, t.cancel_requested_at IS NOT NULL
 """)
+_STILL_VALID = sql.SQL("""
+SELECT t.id, t.token FROM fronta.tasks t
+JOIN unnest(%(ids)s::bigint[], %(tokens)s::uuid[]) AS r(id, token) ON t.id = r.id
+WHERE t.token = r.token
+""")
+_MARK_STARTED = _with_events(
+    sql.SQL("""
+UPDATE fronta.tasks t SET attempt = t.attempt + 1, started_at = clock_timestamp(),
+    lease_until = clock_timestamp() + make_interval(secs => %(lease_s)s)
+FROM (
+    SELECT t.id, t.token FROM fronta.tasks t
+    JOIN unnest(%(ids)s::bigint[], %(tokens)s::uuid[]) AS r(id, token) ON t.id = r.id
+    WHERE t.token = r.token AND t.started_at IS NULL AND t.cancel_requested_at IS NULL
+    ORDER BY t.id FOR UPDATE OF t
+) l WHERE t.id = l.id AND t.token = l.token
+RETURNING t.id, t.type, t.state, t.attempt, t.reason
+"""),
+    "id",
+)
 
 _PROGRESS = sql.SQL("""
 UPDATE fronta.tasks SET progress = %(progress)s::jsonb
@@ -252,15 +291,17 @@ SET cancel_requested_at = coalesce(cancel_requested_at, now()),
     reason = CASE WHEN state = 'queued' THEN 'cancelled' ELSE reason END,
     finished_at = CASE WHEN state = 'queued' THEN now() ELSE finished_at END
 WHERE id = %(id)s AND state IN ('queued', 'running')
-RETURNING id, type, state, attempt, reason
+RETURNING id, type, state, attempt, reason, run_id, workflow
 """)
-_REQUEST_CANCEL = _with_events(_REQUEST_CANCEL, "state", where=" WHERE a.state = 'cancelled'")
+_REQUEST_CANCEL = _with_events(
+    _REQUEST_CANCEL, "state", where=f" WHERE a.state = 'cancelled'), told AS ({_TOLD}"
+)
 
 _REQUEUE = _with_events(
     sql.SQL("""
 UPDATE fronta.tasks SET state = 'queued', parked = false, reason = NULL, run_at = now(),
     max_attempts = attempt + 1, cancel_requested_at = NULL, finished_at = NULL
-WHERE id = %(id)s AND state IN ('failed', 'cancelled')
+WHERE id = %(id)s AND state IN ('failed', 'cancelled') AND run_id IS NULL
 RETURNING id, type, state, attempt, reason
 """),
     "type",
@@ -288,7 +329,9 @@ SELECT jsonb_build_object(
             extract(epoch FROM now()-min(e.created_at)) AS oldest_event_age_s
         FROM fronta.subscriptions s LEFT JOIN fronta.events e ON e.subscription=s.name
         GROUP BY s.name
-    ) x), '[]'::jsonb))
+    ) x), '[]'::jsonb),
+    'workflows', coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY x.workflow)
+        FROM fronta.workflow_backlog(NULL) x), '[]'::jsonb))
 """)
 
 _BACKFILL = sql.SQL("""
@@ -306,9 +349,12 @@ SELECT count(*), max(task_id) FROM ins
 
 _PURGE_TASKS = sql.SQL("""
 DELETE FROM fronta.tasks WHERE id IN (
-    SELECT id FROM fronta.tasks
+    SELECT id FROM fronta.tasks t
     WHERE state IN ('succeeded', 'failed', 'cancelled')
       AND finished_at < now() - make_interval(secs => %(retention_s)s)
+      -- The events of a run bring the results of its tasks.
+      AND (run_id IS NULL OR NOT EXISTS (SELECT 1 FROM fronta.run_events e
+          WHERE e.workflow = t.workflow AND e.run_id = t.run_id))
     ORDER BY finished_at LIMIT %(batch)s FOR UPDATE SKIP LOCKED)
 """)
 
@@ -481,6 +527,13 @@ def _task_type(rec: dict[str, Any]) -> TaskTypeRow:
     return TaskTypeRow(**{**rec, "executor": Executor(rec["executor"])})
 
 
+def _key_in_use(id: int, type: str, key: str | None) -> KeyInUse:
+    return KeyInUse(
+        f"task {id} of type {type!r} has the key {key!r} and is not a task of this run, so the run"
+        " would never hear of it"
+    )
+
+
 def _shared_params(task: NewTask) -> dict[str, Any]:
     """What the tasks of one insert have in common."""
     return {
@@ -489,6 +542,9 @@ def _shared_params(task: NewTask) -> dict[str, Any]:
         "max_attempts": 1 + task.retries,
         "run_at": task.run_at,
         "metadata": task.metadata_json,
+        "run_id": task.run_id,
+        "workflow": task.workflow,
+        "gate": task.gate,
     }
 
 
@@ -508,8 +564,8 @@ def _chunks(tasks: list[NewTask], places: list[int]) -> Iterator[list[int]]:
         yield sorted(chunk)
 
 
-def _applied(records: list[tuple[int, str, str, str | None]]) -> list[Applied]:
-    return [Applied(id, type, State(state), limit) for id, type, state, limit in records]
+def _applied(records: list[tuple[int, str, str, str | None, str | None]]) -> list[Applied]:
+    return [Applied(id, type, State(state), *news) for id, type, state, *news in records]
 
 
 def _refused(completion: Completion, exc: psycopg.DataError) -> Completion:
@@ -534,6 +590,9 @@ async def _require_transaction(conn: Conn) -> None:
     if conn.info.pipeline_status is not PipelineStatus.OFF:
         async with conn.pipeline():  # waits for the open results and raises their error
             pass
+    if conn.closed:
+        msg = "the transaction did not commit: its connection was lost"
+        raise psycopg.OperationalError(msg)
     if conn.info.transaction_status is not TransactionStatus.INTRANS:
         msg = (
             "the transaction did not commit: a statement in it failed or ended it. Run a statement"
@@ -542,15 +601,16 @@ async def _require_transaction(conn: Conn) -> None:
         raise psycopg.errors.InFailedSqlTransaction(msg)
 
 
-# One index step for each priority that the type uses, highest first. A claim reads one range of due
-# tasks for each, so scheduled tasks of a higher priority cost it nothing.
+# One index step for each priority of the type and gate, highest first. A claim reads one range of
+# due tasks for each, so scheduled tasks of a higher priority cost it nothing.
 _PRIORITIES = """priorities(priority) AS (
     (SELECT t.priority FROM fronta.tasks t
-        WHERE t.type = ty.name AND t.state = 'queued' AND NOT t.parked
+        WHERE t.type = ty.name AND t.gate = g.gate AND t.state = 'queued' AND NOT t.parked
         ORDER BY t.priority DESC LIMIT 1)
     UNION ALL
     SELECT (SELECT t.priority FROM fronta.tasks t
-        WHERE t.type = ty.name AND t.state = 'queued' AND NOT t.parked AND t.priority < p.priority
+        WHERE t.type = ty.name AND t.gate = g.gate AND t.state = 'queued' AND NOT t.parked
+            AND t.priority < p.priority
         ORDER BY t.priority DESC LIMIT 1)
     FROM priorities p WHERE p.priority IS NOT NULL)"""
 
@@ -563,7 +623,9 @@ def schema_sql() -> str:
         "{priorities}": _PRIORITIES,
         "{published}": _PUBLISHED,
     }
-    ddl = "\n".join(_resource(name) for name in ("schema.sql", "limits.sql", "claim.sql"))
+    ddl = "\n".join(
+        _resource(name) for name in ("schema.sql", "limits.sql", "runs.sql", "claim.sql")
+    )
     for placeholder, text in parts.items():
         ddl = ddl.replace(placeholder, text)
     return ddl
@@ -580,11 +642,12 @@ async def init_schema(conn: Conn) -> None:
 class _Connections(NamedTuple):
     short: AsyncConnectionPool[Connection]
     long: AsyncConnectionPool[Connection]
+    workflow: AsyncConnectionPool[Connection]
     reserved: AsyncConnectionPool[Connection]
     hints: Hints
 
 
-class PostgresStore:
+class PostgresStore(PostgresRuns):
     """`fronta.store.Store` on PostgreSQL. `tx` is a psycopg connection."""
 
     ERRORS: ClassVar[tuple[type[Exception], ...]] = (psycopg.Error,)
@@ -596,6 +659,7 @@ class PostgresStore:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._open: _Connections | None = None
+        self._checks: set[asyncio.Task[None]] = set()
 
     # ------------------------------------------------------------------ connections
 
@@ -633,7 +697,26 @@ class PostgresStore:
             # was empty would read all of it: 200 ms for a claim after 200,000 new tasks,
             # until the next ANALYZE. And JIT needs 25 ms before such a statement can begin.
             kwargs["options"] += " -c enable_seqscan=off -c jit=off"
-        return AsyncConnectionPool(
+
+        async def limit_answers(conn: Connection) -> None:
+            conn.answer_limit_s = self._answer_limit_s
+
+        async def check(conn: Connection) -> None:
+            """Find a closed connection without a round trip: an idle one has nothing to read."""
+            try:
+                unread = select.poll()
+                unread.register(conn.fileno(), select.POLLIN)
+                if unread.poll(0):
+                    await pool.check_connection(conn)
+            except psycopg.OperationalError:
+                # Replace all closed ones now: the pool waits longer after each one that it meets.
+                # In a task, since a cancellation would lose the connections that it looks at.
+                look = asyncio.create_task(pool.check(), name="fronta-pool-check")
+                self._checks.add(look)
+                look.add_done_callback(self._checks.discard)
+                raise
+
+        pool = AsyncConnectionPool(
             self._dsn,
             connection_class=Connection,
             min_size=1,
@@ -645,7 +728,10 @@ class PostgresStore:
             reconnect_timeout=0,
             reconnect_failed=AsyncConnectionPool.check,
             kwargs={**kwargs, "pace": Pace()},
+            configure=limit_answers,
+            check=check,
         )
+        return pool
 
     async def _connect(self, name: str, pace: Pace | None = None) -> Connection:
         conn = await Connection.connect(self._dsn, pace=pace, **self._connection_kwargs(name))
@@ -670,9 +756,10 @@ class PostgresStore:
             raise
         self._open = _Connections(
             short,
-            # These two connect on first use: only workers renew leases, and an application that
-            # never holds a transaction needs no connection for it.
+            # These connect on first use: only workers renew leases and run workflow code, and an
+            # application that never holds a transaction needs no connection for it.
             self._pool("fronta-transaction", settings.pool_size),
+            self._pool("fronta-workflow", 2 * settings.workflow_concurrency),
             self._pool("fronta-renewal", 1, settings.renew_timeout_s),
             Hints(self._dsn, self._hint_kwargs()),
         )
@@ -680,12 +767,12 @@ class PostgresStore:
     async def close(self, *, immediate: bool = False) -> None:
         if self._open is None:
             return
-        short, long, reserved, hints = self._open
+        short, long, workflow, reserved, hints = self._open
         try:
             await hints.close(immediate=immediate)
         finally:
             self._open = None
-            for pool in (reserved, long, short):
+            for pool in (reserved, workflow, long, short):
                 await pool.close()
 
     async def init(self) -> None:
@@ -733,9 +820,9 @@ class PostgresStore:
             yield conn
 
     @contextlib.asynccontextmanager
-    async def long(self) -> AsyncIterator[Conn]:
+    async def long(self, *, workflow: bool = False) -> AsyncIterator[Conn]:
         """The time of the application has no limit, the begin and the end of the block have one."""
-        pool = self._connections.long
+        pool = self._connections.workflow if workflow else self._connections.long
         await pool.open()
         async with pool.connection() as conn:
             conn.answer_limit_s = self._answer_limit_s
@@ -811,6 +898,8 @@ class PostgresStore:
             await cur.execute(_FIND_ACTIVE_BY_KEY, {"type": task.type, "key": task.key})
             existing = await cur.fetchone()
             if existing is not None:
+                if task.run_id is not None and existing[1] != task.run_id:
+                    raise _key_in_use(existing[0], task.type, task.key)
                 return int(existing[0])
             # The conflicting row turned terminal between the two statements: insert again.
             if time.monotonic() > deadline:
@@ -835,7 +924,9 @@ class PostgresStore:
             cur = conn.cursor(row_factory=tuple_row)
             await cur.execute(_NEW_IDS, (len(tasks),))
             new_ids = [id for (id,) in await cur.fetchall()]
-        async with conn.transaction() if len(chunks) > 1 else contextlib.nullcontext():
+        perhaps_foreign = any(t.run_id is not None and t.key is not None for t in tasks)
+        block = len(chunks) > 1 or perhaps_foreign  # a run always has an open transaction
+        async with conn.transaction() if block else contextlib.nullcontext():
             for chunk in chunks:
                 some, some_ids = [tasks[n] for n in chunk], [new_ids[n] for n in chunk]
                 found = await self._insert_many(conn, some, some_ids)
@@ -843,14 +934,14 @@ class PostgresStore:
         return [ids[n] for n in places]
 
     async def _insert_many(
-        self, conn: Conn, tasks: list[NewTask], ids: list[int | None]
+        self, conn: Conn, tasks: list[NewTask], new_ids: list[int | None]
     ) -> list[int]:
         params = {
             **_shared_params(tasks[0]),
             "inputs": f"[{','.join(task.input_json for task in tasks)}]",
             "keys": [task.key for task in tasks],
             "limit_keys": [task.limit_key for task in tasks],
-            "ids": ids,
+            "ids": new_ids,
         }
         cur = conn.cursor(row_factory=tuple_row)  # not the caller's: it may fail on our columns
         try:
@@ -858,7 +949,12 @@ class PostgresStore:
         except psycopg.DataError as exc:  # backstop: the codec lets only known values pass
             msg = f"the database refused a value of {tasks[0].type!r}: {exc}"
             raise InvalidInput(msg) from exc
-        return [id for (id,) in await cur.fetchall()]
+        ids = []
+        for task, (id, owner) in zip(tasks, await cur.fetchall(), strict=True):
+            if id is None and task.run_id is not None and owner[1] != task.run_id:
+                raise _key_in_use(owner[0], task.type, task.key)
+            ids.append(owner[0] if id is None else id)
+        return ids
 
     async def claim(  # noqa: PLR0913  # every argument is a distinct input of the claim
         self,
@@ -868,10 +964,12 @@ class PostgresStore:
         lease_s: float,
         count: int,
         *,
+        workflows: Sequence[str] = (),
         token: UUID | None = None,
     ) -> Claim:
         params = {
             "types": types,
+            "workflows": list(workflows),
             "worker": worker,
             "lease_s": lease_s,
             "deadline_s": _CLAIM_DEADLINE_S,
@@ -884,8 +982,12 @@ class PostgresStore:
         again = bool(rows) and rows[-1]["id"] is None
         return Claim([_task(rec) for rec in (rows[:-1] if again else rows)], again)
 
-    async def next_wake(self, conn: Conn, types: list[str], since_s: float) -> float | None:
-        cur = await conn.execute("SELECT fronta.next_wake(%s, %s)", (types, since_s))
+    async def next_wake(
+        self, conn: Conn, types: list[str], since_s: float, *, workflows: Sequence[str] = ()
+    ) -> float | None:
+        cur = await conn.execute(
+            "SELECT fronta.next_wake(%s, %s, %s)", (types, list(workflows), since_s)
+        )
         row = await cur.fetchone()
         assert row is not None  # noqa: S101  # it always returns a row
         return row[0]  # type: ignore[no-any-return]
@@ -918,6 +1020,7 @@ class PostgresStore:
             "kinds": [c.kind for c in completions],
             "reasons": [c.reason for c in completions],
             "data": [c.data for c in completions],
+            "run_at": [c.run_at for c in completions],
         }
         return await self._end_attempts(conn, _COMPLETE, params)
 
@@ -927,16 +1030,32 @@ class PostgresStore:
         cur = await conn.execute(statement, {**params, "backoff_s": self.settings.backoff_s})
         return _applied(await cur.fetchall())
 
-    async def renew(
+    async def mark_started(
         self, conn: Conn, leases: list[tuple[int, UUID]], lease_s: float
-    ) -> dict[tuple[int, UUID], bool]:
+    ) -> set[int]:
         params = {
             "ids": [i for i, _ in leases],
             "tokens": [t for _, t in leases],
             "lease_s": lease_s,
         }
-        renewed = await (await conn.execute(_RENEW, params)).fetchall()
-        return {(task_id, token): cancelled for task_id, token, cancelled in renewed}
+        return {row[0] for row in await (await conn.execute(_MARK_STARTED, params)).fetchall()}
+
+    async def renew(
+        self, conn: Conn, leases: list[tuple[int, UUID]], lease_s: float
+    ) -> dict[tuple[int, UUID], bool | None]:
+        params = {
+            "ids": [i for i, _ in leases],
+            "tokens": [t for _, t in leases],
+            "lease_s": lease_s,
+        }
+        renewed: dict[tuple[int, UUID], bool | None] = {
+            (task_id, token): cancelled
+            for task_id, token, cancelled in await (await conn.execute(_RENEW, params)).fetchall()
+        }
+        if len(renewed) < len(leases):
+            for lease in await (await conn.execute(_STILL_VALID, params)).fetchall():
+                renewed.setdefault(lease, None)
+        return renewed
 
     async def reap(self, conn: Conn, limit: int = 100) -> list[Applied]:
         return await self._end_attempts(conn, _REAP, {"limit": limit})
@@ -965,6 +1084,11 @@ class PostgresStore:
         task = await self.get_task(conn, task_id)
         if task is None:
             raise TaskNotFound(f"no task {task_id}")
+        if task.run_id is not None:
+            raise NotRequeueable(
+                f"task {task_id} belongs to a run of {task.workflow!r}: only the workflow can start"
+                " it again (`run.retry`)"
+            )
         raise NotRequeueable(
             f"task {task_id} is {task.state.value}; only failed or cancelled tasks can be requeued"
         )
