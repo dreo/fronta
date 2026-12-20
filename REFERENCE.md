@@ -524,7 +524,7 @@ application that defines the task is trusted, and so is the kernel.
 
 - **Namespaces:** user, PID, mount, network, IPC and UTS; no nested user namespaces, no capabilities.
 - **Files:** only `files`, read-only. A default path that the host does not have is left out; a
-  path of yours must exist. `/work`, `/tmp` and `/dev/shm` are in memory and limited; the rest is
+  path of yours must exist, and cannot be below `/work`, `/tmp`, `/dev` or `/proc`. `/work`, `/tmp` and `/dev/shm` are in memory and limited; the rest is
   read-only. Nothing is written to the host.
 - **Environment:** PATH, HOME, LANG, `FRONTA_*`, the proxy variables and `env` (which may not set
   `FRONTA_*`). The values of `env` do not show in the process list of the host. The only open
