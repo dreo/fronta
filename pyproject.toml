@@ -103,7 +103,7 @@ root_package = "fronta"
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Layers: cli > server | worker > executors > client : definitions > sandbox > postgres > hints > silence > store | codec > model | config > errors | cleanup"
+name = "Layers: cli > server | worker > executors > client : definitions > sandbox > postgres | sqlite > hints | sqlite_queue > silence | sqlite_file > store | codec > model | config > errors | cleanup"
 type = "layers"
 layers = [
     "fronta.cli",
@@ -111,9 +111,9 @@ layers = [
     "fronta.executors",
     "fronta.client : fronta.definitions",  # each names the other in its types
     "fronta.sandbox",
-    "fronta.postgres",
-    "fronta.hints",
-    "fronta.silence",
+    "fronta.postgres | fronta.sqlite",
+    "fronta.hints | fronta.sqlite_queue",
+    "fronta.silence | fronta.sqlite_file",
     "fronta.store | fronta.codec",
     "fronta.model | fronta.config",
     "fronta.errors | fronta.cleanup",
@@ -136,6 +136,9 @@ source_modules = [
     "fronta.client",
     "fronta.definitions",
     "fronta.sandbox",
+    "fronta.sqlite",
+    "fronta.sqlite_queue",
+    "fronta.sqlite_file",
     "fronta.store",
     "fronta.codec",
     "fronta.model",

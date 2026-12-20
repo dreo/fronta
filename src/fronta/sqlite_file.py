@@ -1,0 +1,417 @@
+"""The SQLite file: its connections and their threads. No SQLite call runs on the event loop.
+
+One thread writes. Operations that wait at the same moment share one transaction and so one fsync,
+each in its own savepoint. Reads have a connection with its own thread, and so has each transaction
+that stays open over application code.
+
+Several processes can use the file. SQLite has no queue for its write lock, and its own busy handler
+sleeps longer after each try, so a waiting writer could starve. Here it tries again every 1 to 3 ms,
+and the writer thread leaves the lock free for a while after each commit.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import inspect
+import os
+import random
+import sqlite3
+import threading
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
+
+from fronta.errors import ConfigurationError
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+    from pathlib import Path
+
+type Params = Sequence[Any] | Mapping[str, Any]
+type Run[T] = Callable[[sqlite3.Connection], T]
+
+_OLDEST_SQLITE = (3, 37)
+"""The first release with STRICT tables."""
+
+_BATCH_JOBS = 256
+_BATCH_HOLD_S = 0.02
+"""What shares one commit. The other processes wait for the lock during this time."""
+
+_UNAVAILABLE = {
+    sqlite3.SQLITE_BUSY,
+    sqlite3.SQLITE_LOCKED,
+    sqlite3.SQLITE_FULL,
+    sqlite3.SQLITE_IOERR,
+    sqlite3.SQLITE_READONLY,
+    sqlite3.SQLITE_CANTOPEN,
+    sqlite3.SQLITE_PROTOCOL,
+    sqlite3.SQLITE_NOMEM,
+    sqlite3.SQLITE_INTERRUPT,
+}
+
+
+class Unavailable(sqlite3.OperationalError):
+    """The file cannot be used now: locked, full, read-only, broken disk. Later it can work."""
+
+
+def _code(exc: BaseException) -> int:
+    """The primary result code of SQLite."""
+    return getattr(exc, "sqlite_errorcode", 0) & 0xFF
+
+
+def _is_busy(exc: BaseException) -> bool:
+    return _code(exc) == sqlite3.SQLITE_BUSY
+
+
+def pause_s() -> float:
+    """The time until the next try to get a lock."""
+    return random.uniform(0.001, 0.003)  # noqa: S311  # two writers must not stay in step
+
+
+def patiently[T](run: Callable[[], T], limit_s: float) -> T:
+    """Repeat while another connection holds a lock."""
+    ends = time.monotonic() + limit_s
+    while True:
+        try:
+            return run()
+        except sqlite3.OperationalError as exc:
+            if not _is_busy(exc) or time.monotonic() >= ends:
+                raise
+        time.sleep(pause_s())
+
+
+def in_savepoint[T](db: sqlite3.Connection, run: Run[T]) -> T:
+    """Everything that `run` writes, or nothing of it. The transaction goes on after an error."""
+    db.execute("SAVEPOINT fronta")
+    try:
+        result = run(db)
+    except BaseException:
+        if db.in_transaction:  # a full disk ends the whole transaction
+            db.execute("ROLLBACK TO fronta")
+            db.execute("RELEASE fronta")
+        raise
+    db.execute("RELEASE fronta")
+    return result
+
+
+def _in_snapshot[T](db: sqlite3.Connection, run: Run[T]) -> T:
+    """All reads of `run` see the same commits."""
+    db.execute("BEGIN")
+    try:
+        return run(db)
+    finally:
+        end(db)
+
+
+def end(db: sqlite3.Connection) -> None:
+    """Roll back what is open."""
+    if db.in_transaction:
+        db.execute("ROLLBACK")
+
+
+class File(NamedTuple):
+    path: Path
+    synchronous: Literal["FULL", "OFF"]
+
+    def connect(self, limit_s: float) -> sqlite3.Connection:
+        if sqlite3.sqlite_version_info < _OLDEST_SQLITE:
+            msg = f"Fronta needs SQLite 3.37 or later, this Python has {sqlite3.sqlite_version}"
+            raise ConfigurationError(msg)
+        folder = self.path.parent
+        if not folder.is_dir():
+            msg = (
+                f"cannot open {self.path}: there is no directory {folder}. `sqlite:///app.db` is"
+                " relative to the working directory, `sqlite:////srv/app.db` is absolute"
+            )
+            raise ConfigurationError(msg)
+        if not all(os.access(p, os.W_OK) for p in (folder, self.path) if p.exists()):
+            msg = f"cannot write to {self.path}: the file and its directory must be writable"
+            raise ConfigurationError(msg)
+        try:
+            # `autocommit`: the driver never begins or ends a transaction by itself.
+            db = sqlite3.connect(self.path, timeout=0, autocommit=True, check_same_thread=False)
+            try:
+                mode = patiently(lambda: db.execute("PRAGMA journal_mode=WAL"), limit_s).fetchone()
+                if mode != ("wal",):
+                    msg = f"{self.path}: its file system does not support the WAL mode of SQLite"
+                    raise ConfigurationError(msg)
+                db.execute(f"PRAGMA synchronous={self.synchronous}")
+            except BaseException:
+                db.close()
+                raise
+        except sqlite3.Error as exc:
+            raise self.explained(exc) from exc
+        return db
+
+    def explained(self, exc: Exception) -> Exception:
+        """An error of the file gets its own type: the same call can work later."""
+        if isinstance(exc, Unavailable) or _code(exc) not in _UNAVAILABLE:
+            return exc
+        why = "another connection holds the write lock" if _is_busy(exc) else str(exc)
+        return Unavailable(f"{self.path}: {why}")
+
+
+class Connection:
+    """One connection with its own thread. It connects on first use."""
+
+    def __init__(self, file: File, limit_s: float) -> None:
+        self._file, self._limit_s = file, limit_s
+        self._thread = ThreadPoolExecutor(1, thread_name_prefix="fronta-sqlite")
+        self._db: sqlite3.Connection | None = None
+
+    def _call[T](self, run: Run[T]) -> T:
+        if self._db is None:
+            self._db = self._file.connect(self._limit_s)
+        try:
+            return run(self._db)
+        except sqlite3.Error as exc:
+            raise self._file.explained(exc) from exc
+
+    async def call[T](self, run: Run[T]) -> T:
+        return await asyncio.get_running_loop().run_in_executor(self._thread, self._call, run)
+
+    async def read[T](self, run: Run[T], limit_s: float) -> T:
+        try:
+            async with asyncio.timeout(limit_s):
+                return await self.call(
+                    lambda db: patiently(lambda: _in_snapshot(db, run), self._limit_s)
+                )
+        except TimeoutError:
+            if self._db is not None:
+                self._db.interrupt()
+            msg = f"{self._file.path}: no answer within {limit_s:g} s"
+            raise Unavailable(msg) from None
+
+    def _close(self) -> None:
+        if self._db is not None:
+            self._db.close()
+
+    async def close(self) -> None:
+        """After the calls that still run. The last connection of a file moves the WAL into it."""
+        await asyncio.get_running_loop().run_in_executor(self._thread, self._close)
+        self._thread.shutdown(wait=False)
+
+
+class _Job(NamedTuple):
+    run: Run[Any]
+    answer: asyncio.Future[Any]
+
+
+class _Outcome(NamedTuple):
+    job: _Job
+    result: Any = None
+    error: Exception | None = None
+
+
+def _settle(outcomes: list[_Outcome]) -> None:
+    for job, result, error in outcomes:
+        if job.answer.done():
+            continue  # its caller has given up
+        if error is None:
+            job.answer.set_result(result)
+        else:
+            job.answer.set_exception(error)
+
+
+class Writer(Connection):
+    """The connection of all short writes of this client."""
+
+    def __init__(self, file: File, limit_s: float) -> None:
+        super().__init__(file, limit_s)
+        self._loop = asyncio.get_running_loop()
+        self._urgent: deque[_Job] = deque()
+        self._alone: deque[_Job] = deque()  # their common transaction failed
+        self._jobs: deque[_Job] = deque()
+        self._lock = threading.Lock()  # makes "no more jobs" and "not active" one step
+        self._active = False
+        self._free_until = 0.0
+
+    async def write[T](self, run: Run[T], limit_s: float, *, urgent: bool = False) -> T:
+        """Run and commit. After the limit, nobody can know if the write has happened."""
+        answer: asyncio.Future[T] = self._loop.create_future()
+        with self._lock:
+            (self._urgent if urgent else self._jobs).append(_Job(run, answer))
+            idle, self._active = not self._active, True
+        if idle:
+            self._thread.submit(self._work)
+        try:
+            async with asyncio.timeout(limit_s):
+                return await answer
+        except TimeoutError:
+            msg = (
+                f"{self._file.path}: no commit within {limit_s:g} s; another connection holds the"
+                " write lock, or the disk does not answer"
+            )
+            raise Unavailable(msg) from None
+
+    def _next(self) -> _Job | None:
+        """The next job whose caller still waits."""
+        for jobs in (self._urgent, self._alone, self._jobs):
+            while jobs:
+                job = jobs.popleft()
+                if not job.answer.cancelled():
+                    return job
+        return None
+
+    def _waiting(self) -> bool:
+        with self._lock:
+            for jobs in (self._urgent, self._alone, self._jobs):
+                while jobs and jobs[0].answer.cancelled():
+                    jobs.popleft()
+            self._active = bool(self._urgent or self._alone or self._jobs)
+            return self._active
+
+    def _work(self) -> None:
+        db = self._db
+        assert db is not None  # noqa: S101  # `SqliteStore.open()` has connected it
+        while self._waiting():
+            time.sleep(max(0, self._free_until - time.monotonic()))
+            try:
+                db.execute("BEGIN IMMEDIATE")
+            except sqlite3.Error as exc:
+                if _is_busy(exc):
+                    time.sleep(pause_s())
+                elif (job := self._next()) is not None:
+                    self._answer([_Outcome(job, error=exc)])
+                continue
+            began = time.monotonic()
+            self._answer(self._commit(db, began))
+            now = time.monotonic()
+            self._free_until = now + (now - began) / 4
+
+    def _commit(self, db: sqlite3.Connection, began: float) -> list[_Outcome]:
+        """Run the waiting jobs in the open transaction and commit them."""
+        outcomes: list[_Outcome] = []
+        most = 1 if self._alone else _BATCH_JOBS
+        job = self._next()
+        try:
+            while job is not None:
+                try:
+                    outcomes.append(_Outcome(job, in_savepoint(db, job.run)))
+                except Exception as exc:  # its caller gets it
+                    outcomes.append(_Outcome(job, error=exc))
+                    if not db.in_transaction:
+                        raise
+                if len(outcomes) >= most or time.monotonic() - began > _BATCH_HOLD_S:
+                    break
+                job = self._next()
+            db.execute("COMMIT")
+        except Exception as exc:  # nothing of this transaction is in the file
+            with contextlib.suppress(sqlite3.Error):
+                end(db)
+            if len(outcomes) > 1:  # perhaps one large value has filled the disk
+                self._alone.extend(outcome.job for outcome in outcomes)
+                return []
+            return [_Outcome(outcome.job, error=exc) for outcome in outcomes]
+        return outcomes
+
+    def _answer(self, outcomes: list[_Outcome]) -> None:
+        explained = [
+            o if o.error is None else o._replace(error=self._file.explained(o.error))
+            for o in outcomes
+        ]
+        with contextlib.suppress(RuntimeError):  # the event loop is closed: nobody waits
+            self._loop.call_soon_threadsafe(_settle, explained)
+
+
+# ---------------------------------------------------------------------- handles (`tx` of the store)
+
+
+class Rows:
+    """The answer of a statement, with the methods of the cursors of psycopg and aiosqlite."""
+
+    def __init__(self, cursor: sqlite3.Cursor) -> None:
+        self._rows = iter(cursor.fetchall())
+        self.rowcount, self.lastrowid = cursor.rowcount, cursor.lastrowid
+
+    async def fetchone(self) -> Any:  # noqa: ANN401  # a row of the application
+        return next(self._rows, None)
+
+    async def fetchall(self) -> list[Any]:
+        return list(self._rows)
+
+    async def __aiter__(self) -> AsyncIterator[Any]:
+        for row in self._rows:
+            yield row
+
+
+class Short:
+    """Each write commits by itself, together with others that wait at the same moment."""
+
+    def __init__(
+        self,
+        writer: Writer,
+        reader: Connection,
+        limit_s: float,
+        *,
+        urgent: bool,
+        check: Callable[[], None],  # raises if the caller would wait for itself
+    ) -> None:
+        self._writer, self._reader = writer, reader
+        self._limit_s, self._urgent, self._check = limit_s, urgent, check
+
+    async def write[T](self, run: Run[T]) -> T:
+        self._check()
+        return await self._writer.write(run, self._limit_s, urgent=self._urgent)
+
+    async def read[T](self, run: Run[T]) -> T:
+        return await self._reader.read(run, self._limit_s)
+
+    async def execute(self, sql: str, params: Params = ()) -> Rows:
+        return await self.write(lambda db: Rows(db.execute(sql, params)))
+
+
+class Open:
+    """A transaction that stays open over application code, on a connection of its own."""
+
+    def __init__(self, connection: Connection) -> None:
+        self._connection = connection
+
+    async def write[T](self, run: Run[T]) -> T:
+        return await self._connection.call(lambda db: in_savepoint(db, run))
+
+    async def read[T](self, run: Run[T]) -> T:
+        return await self._connection.call(run)
+
+    async def execute(self, sql: str, params: Params = ()) -> Rows:
+        return await self._connection.call(lambda db: Rows(db.execute(sql, params)))
+
+
+async def _awaited(value: Any) -> Any:  # noqa: ANN401  # sqlite3 answers at once, aiosqlite later
+    return await value if inspect.isawaitable(value) else value
+
+
+class Bound:
+    """A connection of the application: `sqlite3` on the thread of the caller, or aiosqlite."""
+
+    def __init__(self, conn: Any) -> None:  # noqa: ANN401  # aiosqlite is no dependency of Fronta
+        self._conn = conn
+
+    async def execute(self, sql: str, params: Params = ()) -> Any:  # noqa: ANN401  # its own cursor
+        cursor = await _awaited(self._conn.execute(sql, params))
+        return Rows(cursor) if isinstance(cursor, sqlite3.Cursor) else cursor
+
+    async def insert(self, sql: str, params: Params) -> Any:  # noqa: ANN401  # the row of RETURNING
+        """One statement of Fronta in the transaction of the application."""
+        if not self._conn.in_transaction:
+            # In the default mode of `sqlite3`, the first write opens the transaction. If it stays
+            # closed, the connection commits each statement by itself. This one changes nothing.
+            await self.execute("DELETE FROM fronta_meta WHERE false")
+            if not self._conn.in_transaction:
+                msg = (
+                    "client.bind(conn) needs an open transaction, and this connection commits each"
+                    " statement by itself: execute BEGIN IMMEDIATE first"
+                )
+                raise ConfigurationError(msg)
+        cursor = await _awaited(self._conn.cursor())
+        try:
+            cursor.row_factory = None  # not the one of the application
+            await _awaited(cursor.execute(sql, params))
+            return await _awaited(cursor.fetchone())
+        finally:
+            await _awaited(cursor.close())
+
+
+type Handle = Short | Open
