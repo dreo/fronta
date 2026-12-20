@@ -182,7 +182,7 @@ same worker accepts wakes it directly.
 | `client.bind(conn)` | the application | of the application | some milliseconds after the commit, [from the client](#wake-up) |
 | `batch` of a [feed](#event-feed) | `batch.ack()` | of the feed | after the commit |
 
-Each gives an object with `enqueue` and `enqueue_many`, with the same options as on the client, and
+The last three give an object with `enqueue`, `enqueue_many` and `run`, as on the client, and
 with `conn`, the psycopg connection for your own SQL. Use it only until its block ends. In a
 `transaction()` or a batch, do not commit or roll back `conn` yourself.
 
@@ -678,13 +678,32 @@ statements; existing backlog keeps its original filters. Reusing a name updates 
 competing consumers should specify the same filters. Connection failures surface to the caller;
 re-enter `subscribe` with the same name to resume.
 
-Each batch exposes `events` (`TaskEvent(seq, id, type, state, attempt, reason)`), `enqueue()` and
-`conn`, and holds row locks. `reason` says why the last attempt ended; events of a start and of a
+Each batch exposes `events` (`TaskEvent(seq, id, type, state, attempt, reason)`), `enqueue()`,
+`enqueue_many()`, `run()` and `conn`, and holds row locks. `reason` says why the last attempt ended; events of a start and of a
 success have none. `await batch.ack()` deletes its rows and commits, together with the tasks of
 `batch.enqueue()` and any reaction written on `batch.conn`. Advancing the iterator or leaving the context without ack rolls back for
 redelivery; a stale batch cannot be acknowledged. Keep batch handling short and never commit or
 roll back `batch.conn` yourself. Consumer crashes or ambiguous commit responses may cause
 redelivery, while database reactions sharing the acknowledgement transaction stay atomic.
+
+A workflow gets only the events of its own tasks. For tasks that others started, open its
+[run](#workflow-runs) in a batch:
+
+```python
+async with client.subscribe("count-uppercase", types=["uppercase"], states=["succeeded"]) as feed:
+    async for batch in feed:
+        tasks = [await client.get_task(event.id) for event in batch.events]
+        for task in sorted(tasks, key=lambda task: task.metadata["document"]):
+            async with batch.run(Document(), task.metadata["document"]) as run:
+                run.state["texts"] = run.state.get("texts", 0) + 1
+                await run.enqueue(word_count, Text(text=task.result["stdout"]))
+        await batch.ack()
+```
+
+The state and the tasks of the runs commit with `ack()`, so each delivered event counts once. An error in the
+block undoes only this block: let it leave the loop, or the `ack()` deletes the event. A run stays locked
+until the batch ends, and its `on_events` waits. If several consumers share a name, open the runs in one
+order, as `sorted` does here: else two batches can wait for each other, and PostgreSQL ends one with an error.
 
 Events cover enqueue, claim, every end of an attempt, release, queued cancel and manual requeue. Heartbeats, progress, dedupe hits, rejected writes,
 running cancellation requests and rolled-back transitions produce none. A transition inserts one
