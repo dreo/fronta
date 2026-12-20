@@ -225,6 +225,9 @@ async def test_a_task_whose_class_is_missing_wakes_nobody(client, dsn, monkeypat
         assert (await client.get_task(task_id)).waiting == "workflow"
         async with running_all([Worker(Client(dsn), [sleep_task], workflows=[Chain()])]):
             await wait_until(lambda: _succeeded(client, [task_id]), timeout=5)
+            async with client.run(Chain(), "one") as run:
+                task_id = await run.enqueue(sleep_task, In(n=10), run_at=_soon(1))
+            await wait_until(lambda: _succeeded(client, [task_id]), timeout=5)
 
 
 @pytest.mark.usefixtures("no_looks")
@@ -307,9 +310,13 @@ async def test_the_next_wake_leaves_out_parked_tasks_and_missing_classes(client,
         await client.enqueue(limited_task, In(), limit_key="full")
     assert len((await client.store.claim(conn, ["limited"], "w", 30, 5)).tasks) == 1
     assert await client.store.next_wake(conn, ["limited"], 60) is None
+    await client.enqueue(limited_task, In(), limit_key="free", run_at=_soon(300))
+    assert await client.store.next_wake(conn, ["limited"], 60) == pytest.approx(300, abs=2)
     async with client.run(Chain(), "one") as run:
         await run.enqueue(sleep_task, In(), run_at=_soon(100))
     assert await client.store.next_wake(conn, ["sleep"], 0) is None
+    await client.enqueue(sleep_task, In(), run_at=_soon(200))
+    assert await client.store.next_wake(conn, ["sleep"], 0) == pytest.approx(200, abs=2)
     due = await client.store.next_wake(conn, ["sleep"], 0, workflows=["Other", "Chain"])
     assert due == pytest.approx(100, abs=2)
 
