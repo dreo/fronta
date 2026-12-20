@@ -876,8 +876,8 @@ class PostgresStore(PostgresRuns):
     async def long(
         self, *, workflow: bool = False, limit: asyncio.Timeout | None = None
     ) -> AsyncIterator[Conn]:
-        del limit  # no write waits for others
         """The time of the application has no limit, the begin and the end of the block have one."""
+        del limit  # workflow code waits for no other writer
         pool = self._connections.workflow if workflow else self._connections.long
         await pool.open()
         async with pool.connection() as conn:

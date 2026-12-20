@@ -168,9 +168,8 @@ class _Code:
         self.path, self.runs = path, True
 
 
-_CODE: ContextVar[_Code | None] = ContextVar(
-    "fronta_sqlite_code", default=None
-)  # also in its tasks
+# A context variable is also set in the tasks that the code creates.
+_CODE: ContextVar[_Code | None] = ContextVar("fronta_sqlite_code", default=None)
 
 
 class SqliteStore(SqliteFeeds, SqliteRuns):
