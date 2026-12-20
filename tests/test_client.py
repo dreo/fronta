@@ -291,6 +291,23 @@ async def _cut(conn, name):
     )
 
 
+async def test_no_call_gets_a_connection_that_the_server_has_closed(client, conn):
+    """A pool with ten of them would also wait longer after each one that it meets."""
+    size = client.settings.pool_size
+    for _ in range(2):
+        async with contextlib.AsyncExitStack() as users:
+            for _ in range(size):
+                await users.enter_async_context(client.store.short())
+        await _cut(conn, "fronta-client")
+        async with asyncio.timeout(1.5):
+            await asyncio.gather(*(client.list_tasks() for _ in range(3 * size)))
+    async with client.transaction():
+        pass
+    await _cut(conn, "fronta-transaction")
+    async with client.transaction() as tx:
+        await tx.conn.execute("SELECT 1")
+
+
 @pytest.mark.parametrize("noticed", [False, True])
 async def test_a_lost_connection_does_not_replace_the_error_of_a_consumer(client, conn, noticed):
     """Nor a cancellation. Without another error, it is reported."""
