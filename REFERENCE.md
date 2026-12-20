@@ -31,7 +31,8 @@ used, so a module can create it at import; `dsn` replaces the address in them.
   `psycopg.OperationalError`. Repeat the call. Workers repeat their own calls.
 - A worker that shares the client also shares its connections. Give a busy worker its own client or a larger
   `pool_size`.
-- `await client.init()` creates the tables, like [`fronta db init`](#initialization-and-upgrades).
+- `await client.init()` creates the tables, like [`fronta db init`](#initialization-and-upgrades). Without them,
+  each call raises `ConfigurationError`.
 
 ## Tasks
 
@@ -62,6 +63,8 @@ async def resources(worker: fronta.Worker) -> AsyncIterator[Path]:
 worker = fronta.Worker(client, [resize], lifespan=resources)
 ```
 
+- The handler is an `async def`, or anything else that returns an awaitable. A plain `def` raises `TypeError` when
+  its module is imported.
 - `input` is a Pydantic model. `output` is one too, or left out: then each JSON value is a result.
 - `limit` names a [limit](#limits), and `tags` are names for [`pause`](#pauses).
 - A definition has no retry rules: [`retries`](#retries-and-reasons) belongs to the call, the timeout and the

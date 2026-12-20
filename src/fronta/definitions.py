@@ -10,6 +10,8 @@ permanently at claim time.
 
 from __future__ import annotations
 
+import functools
+import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -171,6 +173,36 @@ class ProcessTaskDefinition[InputT: BaseModel](TaskDefinition[InputT, dict[str, 
         self.sandbox = sandbox
 
 
+def check_definition(task: object) -> None:
+    """Raise a clear error for something else, like the name of a task or its function."""
+    if not isinstance(task, TaskDefinition):
+        msg = (
+            "a task is the object that `@fronta.task` or `fronta.process_task` returns, got"
+            f" {task!r}"
+        )
+        raise TypeError(msg)
+
+
+def _can_be_awaited(handler: object) -> bool:
+    """Whether the result of a handler can be awaitable. False only if it surely is not.
+
+    The wrapper that a decorator returns can be a plain `def` and return the coroutine of the
+    function inside. It has this function in its closure or, with `functools.wraps`, as
+    `__wrapped__`. And nobody knows what an object with `__call__` returns.
+    """
+    if isinstance(handler, functools.partial):
+        handler = handler.func
+    if inspect.ismethod(handler):
+        handler = handler.__func__
+    if not inspect.isfunction(handler):
+        return callable(handler)
+    return (
+        inspect.iscoroutinefunction(handler)
+        or handler.__closure__ is not None
+        or hasattr(handler, "__wrapped__")
+    )
+
+
 def task[InputT: BaseModel, OutputT](
     name: str,
     *,
@@ -186,6 +218,12 @@ def task[InputT: BaseModel, OutputT](
     """
 
     def decorate(handler: Handler[InputT, OutputT]) -> TaskDefinition[InputT, OutputT]:
+        if not _can_be_awaited(handler):
+            msg = (
+                f"the handler of {name!r} must be an `async def` without `yield`, got {handler!r};"
+                " mark a function that returns an awaitable with `inspect.markcoroutinefunction`"
+            )
+            raise TypeError(msg)
         return TaskDefinition(
             name,
             input_model=input,
@@ -208,6 +246,9 @@ def process_task[InputT: BaseModel](  # noqa: PLR0913  # one keyword per field
     tags: Sequence[str] = (),
 ) -> ProcessTaskDefinition[InputT]:
     """Declare a sandboxed process task type. `argv[0]` is resolved inside the sandbox."""
+    if isinstance(argv, (str, bytes)):
+        msg = f"argv must be a list with one text for each argument, got the single text {argv!r}"
+        raise InvalidInput(msg)
     return ProcessTaskDefinition(
         name,
         argv=tuple(argv),

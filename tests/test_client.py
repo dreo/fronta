@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
+import re
 import secrets
+import sqlite3
 import weakref
 
 import psycopg
@@ -138,6 +140,105 @@ async def test_an_unreachable_database_fails_open_and_leaves_nothing_behind(dsn)
     assert not [t for t in asyncio.all_tasks() if "pool" in t.get_name()]
     async with Client(dsn) as reachable:
         await reachable.stats()
+
+
+@pytest.fixture
+def bare_dsn(dsn, tmp_path, request):
+    """A database without a schema."""
+    if dsn.startswith("sqlite:"):
+        return f"sqlite:///{tmp_path}/bare.db"
+    return request.getfixturevalue("other_dsn")
+
+
+class Quiet:
+    async def on_events(self, run, events):
+        pass
+
+
+async def _enqueue_in_transaction(client):
+    async with client.transaction() as tx:
+        await tx.enqueue(sleep_task, In())
+
+
+async def _open_run(client):
+    async with client.run(Quiet(), "r"):
+        pass
+
+
+async def _subscribe(client):
+    async with client.subscribe("s"):
+        pass
+
+
+@contextlib.asynccontextmanager
+async def _of_the_application(client):
+    """`bind()` on an open transaction of the application."""
+    if client.settings.dsn.startswith("sqlite:"):
+        with contextlib.closing(sqlite3.connect(client.store._file.path)) as conn:
+            conn.execute("BEGIN")
+            yield client.bind(conn)
+        return
+    async with await psycopg.AsyncConnection.connect(client.settings.dsn) as conn:
+        yield client.bind(conn)
+
+
+async def _enqueue_bound(client):
+    async with _of_the_application(client) as tx:
+        await tx.enqueue(sleep_task, In())
+
+
+async def _enqueue_many_bound(client):
+    async with _of_the_application(client) as tx:
+        await tx.enqueue_many(sleep_task, [In()])
+
+
+async def _open_run_bound(client):
+    async with _of_the_application(client) as tx, tx.run(Quiet(), "r"):
+        pass
+
+
+CALLS = {
+    "enqueue": lambda c: c.enqueue(sleep_task, In()),
+    "enqueue_many": lambda c: c.enqueue_many(sleep_task, [In()]),
+    "transaction": _enqueue_in_transaction,
+    "run": _open_run,
+    "bind, enqueue": _enqueue_bound,
+    "bind, enqueue_many": _enqueue_many_bound,
+    "bind, run": _open_run_bound,
+    "subscribe": _subscribe,
+    "get_task": lambda c: c.get_task(1),
+    "list_tasks": lambda c: c.list_tasks(),
+    "cancel": lambda c: c.cancel(1),
+    "requeue": lambda c: c.requeue(1),
+    "pause": lambda c: c.pause(tag="t"),
+    "resume": lambda c: c.resume(task="t"),
+    "set_limit": lambda c: c.set_limit("l", rate=1),
+    "limits": lambda c: c.limits(),
+    "list_runs": lambda c: c.list_runs(),
+    "cancel_run": lambda c: c.cancel_run(1),
+    "stats": lambda c: c.stats(),
+}
+
+
+async def test_every_call_names_the_missing_schema(bare_dsn):
+    async with Client(settings=Settings(dsn=bare_dsn, **FAST)) as client:
+        answers = {}
+        for name, call in CALLS.items():
+            try:
+                await call(client)
+            except Exception as exc:  # the test shows all wrong ones at once
+                answers[name] = f"{type(exc).__name__}: {exc}"
+        assert answers.keys() == CALLS.keys()
+        advice = re.compile("ConfigurationError: .* has no Fronta schema; run `fronta db init`")
+        assert [(name, text) for name, text in answers.items() if not advice.match(text)] == []
+        await client.init()
+        assert await client.enqueue(sleep_task, In())  # the same client goes on
+
+
+async def test_a_missing_table_of_the_application_stays_its_own_error(client):
+    with pytest.raises(client.store.ERRORS, match="my_orders"):
+        async with client.transaction() as tx:
+            await tx.conn.execute("SELECT * FROM my_orders")
 
 
 async def test_settings_come_from_the_environment_on_first_use(monkeypatch, dsn):

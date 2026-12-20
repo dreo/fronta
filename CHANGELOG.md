@@ -75,6 +75,7 @@ take a new database or drop the schema `fronta` with all its tasks, run `fronta 
 | `POST /api/v1/task-types/{type}/pause`, `/resume` | `POST /api/v1/pause`, `/resume` with `{task}` or `{tag}` |
 | `Sandbox(memory_bytes=, cpu_time_s=, tmpfs_bytes=, max_output_bytes=, ro_binds=)` | `Sandbox(memory=, cpu_seconds=, disk=, max_output=, files=)` |
 | `FRONTA_POLL_INTERVAL_S`, `fronta db init --prune` | not necessary |
+| `Executor`, `InputValidationError`, `ResultSerializationError`, `TaskTypeRow` in `fronta` | not necessary: no public call gives, takes or raises them |
 
 ### Fixed
 
@@ -91,7 +92,8 @@ take a new database or drop the schema `fronta` with all its tasks, run `fronta 
   it twice.
 - The server answered 500 while the database was slow or gone; now it is 503 with `Retry-After`. After a restart of the
   database, the pool replaces all closed connections at once.
-- Another page could show the dashboard in a frame. Errors in the settings could print the password of the database.
+- Another page could show the dashboard in a frame. Errors in the settings, a wrong address of the database and
+  `repr(Settings())` could print the password of the database.
 - A `run_at` outside of the years 1 to 9999 broke each list that contained the task.
 
 ## [0.6.1] - 2026-11-13

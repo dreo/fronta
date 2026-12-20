@@ -27,7 +27,10 @@ class Settings(BaseSettings):
     )
 
     dsn: str | None = Field(
-        None, min_length=1, description="PostgreSQL connection string or sqlite:///file"
+        None,
+        min_length=1,
+        repr=False,  # it can have a password
+        description="PostgreSQL connection string or sqlite:///file",
     )
 
     # Liveness
@@ -75,7 +78,8 @@ class Settings(BaseSettings):
     # Server
     server_host: str = "127.0.0.1"
     server_port: int = Field(8000, ge=1, le=65535)
-    server_token: str | None = Field(None, min_length=1)  # an empty secret is a misconfiguration
+    # An empty secret is a misconfiguration.
+    server_token: str | None = Field(None, min_length=1, repr=False)
     server_allowed_hosts: str | None = Field(
         None,
         description="Comma-separated Host header values (host or host:port; `host:*` for any"

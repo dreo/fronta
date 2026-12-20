@@ -177,6 +177,7 @@ class SqliteStore(SqliteFeeds, SqliteRuns):
 
     ERRORS: ClassVar[tuple[type[Exception], ...]] = (sqlite3.Error,)
     TEMPORARY_ERRORS: ClassVar[tuple[type[Exception], ...]] = (Unavailable,)
+    NOT_FOUND_ERRORS: ClassVar[tuple[type[Exception], ...]] = (sqlite3.OperationalError,)
 
     def __init__(self, settings: Settings) -> None:
         super().__init__()

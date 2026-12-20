@@ -32,7 +32,7 @@ from uuid import uuid4
 from fronta import cgroup, codec, sandbox
 from fronta.cleanup import finish_cleanup, in_own_thread
 from fronta.client import LOOK_S
-from fronta.definitions import ProcessTaskDefinition, StateT
+from fronta.definitions import ProcessTaskDefinition, StateT, check_definition
 from fronta.delivery import Decision, Decisions, Deliveries, Question, WorkflowCode
 from fronta.errors import (
     ConfigurationError,
@@ -522,6 +522,7 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
             self.workflows[name] = workflow
         self.definitions: dict[str, TaskDefinition[Any, Any]] = {}
         for definition in tasks:
+            check_definition(definition)
             if definition.name in self.definitions:
                 msg = f"duplicate task type {definition.name!r}"
                 raise ConfigurationError(msg)

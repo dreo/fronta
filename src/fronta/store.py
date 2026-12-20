@@ -82,6 +82,9 @@ class Store[TxT](Protocol):
     TEMPORARY_ERRORS: ClassVar[tuple[type[Exception], ...]]
     """The database did not answer: the same call can work later. The write may have committed."""
 
+    NOT_FOUND_ERRORS: ClassVar[tuple[type[Exception], ...]]
+    """What a statement of Fronta raises, perhaps among other things, if the schema is missing."""
+
     # ------------------------------------------------------------------ connections
 
     async def open(self) -> None:
