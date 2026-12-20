@@ -1,7 +1,7 @@
 -- Invoker privileges; VOLATILE gives the recount a fresh READ COMMITTED snapshot after locking.
 CREATE OR REPLACE FUNCTION fronta.claim(
     p_types text[], p_worker text, p_lease double precision, p_deadline double precision,
-    p_count integer
+    p_count integer, p_token uuid
 ) RETURNS SETOF fronta.tasks
 LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, fronta
 AS $fronta$
@@ -29,6 +29,8 @@ DECLARE
     v_cap integer := least(p_count, 256);
 BEGIN
     IF p_count < 1 THEN RETURN; END IF;
+    -- If the connection breaks, the release of this claim waits here for its commit.
+    PERFORM pg_advisory_xact_lock(hashtextextended(p_token::text, 0));
     <<admission>>
     LOOP
         v_seen := 0;
@@ -111,7 +113,7 @@ BEGIN
     END LOOP;
     RETURN QUERY WITH applied AS (
         UPDATE fronta.tasks t SET state = 'running', attempt = attempt + 1,
-            token = gen_random_uuid(), lease_until = clock_timestamp() + make_interval(secs => p_lease),
+            token = p_token, lease_until = clock_timestamp() + make_interval(secs => p_lease),
             started_at = now(), worker = p_worker, progress = NULL
         WHERE t.id = ANY(v_ids) RETURNING t.*
     ), published AS ({published})

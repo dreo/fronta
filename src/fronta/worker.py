@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import random
 import signal
@@ -25,6 +26,7 @@ import time
 from collections import deque
 from contextlib import AbstractAsyncContextManager
 from typing import TYPE_CHECKING, Any, Literal, cast
+from uuid import uuid4
 
 from fronta import codec, sandbox
 from fronta.cleanup import finish_cleanup
@@ -41,7 +43,6 @@ from fronta.model import Completion, Hint, Reason, State
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
-    from datetime import datetime
     from uuid import UUID
 
     from fronta.client import Client
@@ -121,11 +122,12 @@ class Attempt:
         assert row.token is not None  # noqa: S101  # a claimed row always carries a token
         self.token = row.token
         self.cause: Reason | None = None  # why this worker stops it
+        self.started = False  # user code ran, so the attempt counts
+        self.lost = False  # the row belongs to the reaper or to a new attempt
         self._stop_event = asyncio.Event()
         self._settled = False  # the final transition is done: heartbeats must end
-        # Monotonic time before the claim was issued: a conservative bound on the lease's age.
-        self.claimed_at = time.monotonic() if claimed_at is None else claimed_at
-        self._renewed_at = self.claimed_at
+        # Monotonic time before the claim or renewal was sent: the lease is never older.
+        self._renewed_at = time.monotonic() if claimed_at is None else claimed_at
         self._renew_requested = False
         self.ctx = TaskContext(self, worker.state)
         self.execution = self._make_execution()
@@ -148,20 +150,39 @@ class Attempt:
         return AsyncioExecution(definition, self.row, self.ctx, settings.result_cap)
 
     @property
+    def lease(self) -> tuple[int, UUID]:
+        return self.row.id, self.token
+
+    @property
     def stop_at(self) -> float:
         """Without another confirmed renewal, the handler must stop now to end before its lease.
 
         The margin is short enough for a second try: a first renewal starts at most `heartbeat_s`
-        after the last one and takes at most `renew_timeout_s`.
+        after the last one and takes at most `renew_timeout_s`. An attempt that has not started has
+        nothing to stop: only the database can say that its lease is gone.
         """
+        if self.lost:
+            return -math.inf
+        if not self.started:
+            return math.inf
         settings = self.worker.settings
         return self._renewed_at + settings.lease_s - settings.heartbeat_s / 4
 
-    def stop(self, cause: Reason) -> None:
-        """Record the cause (first one wins) and ask the attempt to end.
+    @property
+    def fresh(self) -> bool:
+        """A handler that starts now cannot lose its lease before one regular renewal had its time.
 
-        `WORKER_LOST`: the lease is gone, so the row belongs to the reaper or to a new attempt.
+        That is the wait for the renewal loop, the limit of the renewal and the margin of `stop_at`.
         """
+        settings = self.worker.settings
+        needed_s = (
+            0.5 * settings.heartbeat_s + settings.renew_timeout_s + 0.25 * settings.heartbeat_s
+        )
+        return time.monotonic() - self._renewed_at <= settings.lease_s - needed_s
+
+    def stop(self, cause: Reason) -> None:
+        """Record the cause (first one wins) and ask the attempt to end."""
+        self.lost = self.lost or cause is Reason.WORKER_LOST
         if self.cause is None:
             self.cause = cause
             if cause is Reason.CANCELLED:
@@ -169,38 +190,34 @@ class Attempt:
             self._stop_event.set()
 
     async def run(self) -> None:
+        """Start the attempt, or give the task back without a charge.
+
+        This is the only place that decides it. Nothing may come between the decision and the first
+        line of user code: a wait there can outlive the lease. So the decision does not wait, and
+        the runner starts in the same step of the event loop.
+        """
         try:
-            if await self._fresh_lease():
+            self.started = self.cause is None and self.fresh and not self.worker._stopping.is_set()
+            if self.started:
                 await self._run_execution()
+            else:
+                self.ctx.log.info("not started (%s); giving the task back", self.cause or "late")
+                await self._complete("release")
         finally:
             self._settled = True
 
-    async def _fresh_lease(self) -> bool:
-        """The last check before the handler starts; False means that nothing may run.
-
-        A claim dispatched late may hold a partly consumed lease: renew it first. If the lease is
-        gone, the reaper owns the row now. If the database cannot confirm it, or the attempt was
-        stopped meanwhile, the row goes back and no attempt is used.
-        """
-        delayed = time.monotonic() - self.claimed_at
-        confirmed = True
-        if delayed > self.worker.settings.heartbeat_s:
-            self.ctx.log.warning("dispatched %.1fs after the claim; renewing the lease", delayed)
-            confirmed = await self.worker._renew_attempts([self])
-        if self.cause is Reason.WORKER_LOST:
-            self.ctx.log.warning("lease lost before the attempt started; nothing runs")
-            return False
-        if confirmed and self.cause is None:
-            return True
-        await self._complete("release")
-        return False
-
     async def _run_execution(self) -> None:  # one settlement protocol
         settings = self.worker.settings
-        runner = asyncio.create_task(self.execution.run(), name=f"run-{self.row.id}")
+        deadline = time.monotonic() + settings.attempt_timeout_s
+        runner = asyncio.Task(
+            self.execution.run(),
+            loop=asyncio.get_running_loop(),
+            name=f"run-{self.row.id}",
+            eager_start=True,
+        )
         stop = asyncio.create_task(self._stop_event.wait(), name=f"stop-{self.row.id}")
         try:
-            await self._watch(runner, stop)
+            await self._watch(runner, stop, deadline)
             stopped = not runner.done()
             if stopped:
                 self.ctx.log.info("stopping attempt: %s", self.cause)
@@ -237,13 +254,14 @@ class Attempt:
             await self._end_runner(runner)
             stop.cancel()
 
-    async def _watch(self, runner: asyncio.Task[str], stop: asyncio.Task[Any]) -> None:
+    async def _watch(
+        self, runner: asyncio.Task[str], stop: asyncio.Task[Any], deadline: float
+    ) -> None:
         """Wait until the execution ends or must stop.
 
         The attempt watches its lease itself: the renewal loop can wait for a silent connection
         until long after the lease.
         """
-        deadline = time.monotonic() + self.worker.settings.attempt_timeout_s
         while not runner.done() and self.cause is None:
             now = time.monotonic()
             if now >= deadline:
@@ -431,11 +449,10 @@ class Worker[StateT]:
         self.client = client
         self.lifespan = lifespan
         self.state: StateT = cast("StateT", None)
-        self.worker_id = sandbox.worker_id()
-        # Keyed by execution token, not task id: after a lost lease this worker can claim the same
-        # task again while the earlier attempt is still winding down.
-        self.attempts: dict[UUID, Attempt] = {}
-        self._last_claim: datetime | None = None  # database time of the last known claim
+        self.worker_id = ""  # `run()` sets it: the process can fork after this
+        # Keyed by lease, not by task id: after a lost lease this worker can claim the same task
+        # again while the earlier attempt is still winding down.
+        self.attempts: dict[tuple[int, UUID], Attempt] = {}
         self._completions = _Completions(self._write_completions)
         self._wake = asyncio.Event()
         self._renew_now = asyncio.Event()
@@ -463,6 +480,7 @@ class Worker[StateT]:
         self._wake.set()
 
     async def run(self) -> int:
+        self.worker_id = sandbox.worker_id()
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, self.request_shutdown)
@@ -498,8 +516,13 @@ class Worker[StateT]:
 
     async def _write_completions(self, completions: list[Completion]) -> dict[int, State]:
         store = self.client.store
+        # After a second signal, a task that never started gets one try to go back. An outcome gets
+        # the whole time of the stop protocol.
+        unstarted = all(c.kind == "release" for c in completions)
         applied = await self._fenced_write(
-            "completion batch", lambda tx: store.complete(tx, completions)
+            "completion batch",
+            lambda tx: store.complete(tx, completions),
+            abort=self._immediate if unstarted else None,
         )
         return {task.id: task.state for task in applied or ()}
 
@@ -691,45 +714,38 @@ class Worker[StateT]:
                 delay = min(ceiling, delay * 2)
 
     async def _claim_batch_and_dispatch(self, types: list[str], count: int) -> bool:
-        claimed_at = time.monotonic()
-        store = self.client.store
+        token, claimed_at = uuid4(), time.monotonic()
+        store, lease_s = self.client.store, self.settings.lease_s
         try:
             async with store.short() as tx:
-                rows = await store.claim(tx, types, self.worker_id, self.settings.lease_s, count)
+                rows = await store.claim(tx, types, self.worker_id, lease_s, count, token=token)
+            attempts = [Attempt(self, row, claimed_at=claimed_at) for row in rows]
+            if attempts and not attempts[0].fresh:
+                log.warning("claim took %.1fs; renewing its leases", time.monotonic() - claimed_at)
+                await self._renew_attempts(attempts)
         except store.TEMPORARY_ERRORS:
-            await self._release_orphans()
+            await self._release_claim(token)
             return False
+        except asyncio.CancelledError:
+            self._immediate.set()  # one try
+            await self._release_claim(token)
+            raise
         except store.ERRORS as exc:
             log.warning("batch claim failed: %s", exc)
             await asyncio.sleep(_TRANSITION_RETRY_S)
             return False
-        if rows:
-            self._last_claim = rows[0].started_at
-        if self._stopping.is_set():
-            await self._release_unstarted(rows)
-            return False
-        if rows:
+        if attempts:
             self.client._wake([Hint("feed", State.RUNNING)])
-        for row in rows:
-            self._start_attempt(row, claimed_at)
-        return bool(rows)
+        for attempt in attempts:
+            self._start_attempt(attempt)
+        return bool(attempts)
 
-    async def _release_orphans(self) -> None:
+    async def _release_claim(self, token: UUID) -> None:
         """The answer of a claim got lost: its tasks run nowhere, but have a lease."""
         store = self.client.store
         await self._fenced_write(
-            "release orphaned claims",
-            lambda tx: store.release_orphans(tx, self.worker_id, self._last_claim),
-            abort=self._immediate,
-        )
-
-    async def _release_unstarted(self, rows: list[TaskRow]) -> None:
-        """Rows claimed while the shutdown signal landed go straight back to the queue."""
-        store = self.client.store
-        completions = [Completion(r.id, r.token, "release") for r in rows if r.token is not None]
-        await self._fenced_write(
-            "release unstarted claims",
-            lambda tx: store.complete(tx, completions),
+            "release of a lost claim",
+            lambda tx: store.release_claim(tx, token),
             abort=self._immediate,
         )
 
@@ -768,15 +784,14 @@ class Worker[StateT]:
                 self.client._announce(applied)
                 return applied
 
-    def _start_attempt(self, row: TaskRow, claimed_at: float | None = None) -> None:
-        attempt = Attempt(self, row, claimed_at=claimed_at)
-        self.attempts[attempt.token] = attempt
+    def _start_attempt(self, attempt: Attempt) -> None:
+        self.attempts[attempt.lease] = attempt
         attempt.ctx.log.info("claimed")
-        attempt.task = asyncio.create_task(attempt.run(), name=f"attempt-{row.id}")
+        attempt.task = asyncio.create_task(attempt.run(), name=f"attempt-{attempt.row.id}")
         attempt.task.add_done_callback(lambda _: self._attempt_done(attempt))
 
     def _attempt_done(self, attempt: Attempt) -> None:
-        self.attempts.pop(attempt.token, None)
+        self.attempts.pop(attempt.lease, None)
         task = attempt.task
         if task is not None and not task.cancelled() and task.exception() is not None:
             attempt.ctx.log.error("attempt controller crashed", exc_info=task.exception())
@@ -814,7 +829,7 @@ class Worker[StateT]:
                     attempt._renew_requested = True
                     self._renew_now.set()
 
-    async def _renew_attempts(self, attempts: list[Attempt]) -> bool:
+    async def _renew_attempts(self, attempts: list[Attempt]) -> None:
         settings = self.settings
         started = time.monotonic()
         live = []
@@ -822,32 +837,29 @@ class Worker[StateT]:
             if started >= attempt.stop_at:
                 attempt.ctx.log.warning("lease lost: no confirmed renewal before the deadline")
                 attempt.stop(Reason.WORKER_LOST)
-            elif not attempt._settled and attempt.cause is not Reason.WORKER_LOST:
+            elif not attempt._settled and not attempt.lost:
                 live.append(attempt)
         attempts = live
         if not attempts:
-            return False
+            return
         remaining = min(a.stop_at for a in attempts) - started
         budget = min(settings.renew_timeout_s, max(0.001, remaining))
         store = self.client.store
         unconfirmed: tuple[type[Exception], ...] = (TimeoutError, *store.TEMPORARY_ERRORS)
         try:
             async with asyncio.timeout(budget), store.reserved() as tx:
-                renewed = await store.renew(
-                    tx, [(a.row.id, a.token) for a in attempts], settings.lease_s
-                )
+                renewed = await store.renew(tx, [a.lease for a in attempts], settings.lease_s)
         except unconfirmed as exc:
             log.warning("lease renewal unconfirmed: %s", exc)
-            return False
+            return
         for attempt in attempts:
-            if attempt.token not in renewed:
+            if attempt.lease not in renewed:
                 attempt.ctx.log.warning("heartbeat rejected: lease lost")
                 attempt.stop(Reason.WORKER_LOST)
             else:
                 attempt._renewed_at = started
-                if renewed[attempt.token]:
+                if renewed[attempt.lease]:
                     attempt.stop(Reason.CANCELLED)
-        return True
 
     async def _renewals(self) -> None:
         interval = self.settings.heartbeat_s / 2
@@ -859,7 +871,7 @@ class Worker[StateT]:
                 a
                 for a in self.attempts.values()
                 if not a._settled
-                and a.cause is not Reason.WORKER_LOST
+                and not a.lost
                 and (a._renew_requested or started - a._renewed_at >= interval)
             ]
             due.sort(key=lambda a: a._renewed_at)  # a slow chunk must not delay the oldest leases

@@ -29,10 +29,12 @@ security model. Pre-1.0, minor versions may change any of it; see the [changelog
   The first committed transition wins; a write whose precondition fails affects 0 rows and the
   writer discards its outcome.
 - Claims use `SELECT ... FOR UPDATE SKIP LOCKED`. A running task holds a lease renewed by
-  heartbeats. Every claim issues a fresh random execution token, which the end of the attempt
-  clears; every worker write (heartbeat, progress, outcome) requires the matching token. Advisory locks are not used. Timestamps come from the database clock;
-  lease stamps use `clock_timestamp()` when the row is written, after any lock wait, so a claim
-  never returns a partly consumed lease.
+  heartbeats. The worker makes a fresh random execution token for every claim; all tasks of the
+  claim carry it until the end of their attempts. Every worker write (heartbeat, progress, outcome)
+  requires the matching task id and token. No session advisory locks are used; a claim holds one
+  transaction-level advisory lock on its token, for which only the release of a lost claim waits.
+  Timestamps come from the database clock; lease stamps use `clock_timestamp()` when the row is
+  written, after any lock wait, so a claim never returns a partly consumed lease.
 - LISTEN/NOTIFY is only a wake-up hint; workers also poll, backing off from 50 ms to
   `poll_interval_s` after empty claims with ±20% jitter. Channels: `fronta_wake` (new or
   requeued work, payload = task type), `fronta_cancel` (payload = task id), `fronta_feed`
@@ -239,9 +241,11 @@ heartbeat, progress, a running cancellation request, pause/resume and purge do n
   asc. A task whose limit is saturated is skipped and does not block lower-priority tasks; the
   saturated types and keys are computed once per claim.
 - **Dispatch:** each claim takes up to the worker's free slots and 256 rows, bounded by 512 KiB
-  of stored input (`pg_column_size`); the first candidate is always admitted. A row dispatched
-  later than a heartbeat interval after its claim renews its lease first: it does not run when
-  the lease is gone, and is released without using an attempt when the database cannot confirm it.
+  of stored input (`pg_column_size`); the first candidate is always admitted. The worker renews the
+  leases of a claim whose answer took long. The last decision comes in the same step of the event
+  loop as the first line of the handler (or the start of the sandbox): the handler starts only if
+  its lease leaves time for a regular renewal, no shutdown began and no cancel request is known.
+  Otherwise the task goes back without using an attempt.
 - **Stopping** a running task (timeout, cancel, shutdown) uses one mechanism: asyncio cancel, or
   SIGTERM to the sandbox's processes, then kill after the grace period. The worker records the
   cause before stopping and decides the outcome from it; handlers see only `CancelledError`. A
@@ -259,8 +263,10 @@ heartbeat, progress, a running cancellation request, pause/resume and purge do n
   Attempts keep their slots and renewal ownership until the outcome has a definitive answer;
   connection failures retry idempotently.
 - **Ambiguous claim responses** (the connection dropped after the claim may have committed)
-  trigger a release of the rows that this worker claimed after its last known claim, before its next
-  claim. Worker ids are unique per instance.
+  trigger a release of exactly the rows with the token of this claim, before the next claim. The
+  release waits for a claim that the database still runs. Only a claim that the database begins
+  after the release, or a worker that dies first, leaves its rows to the reaper. Every
+  `Worker.run()` has its own worker id, also in processes forked from one application.
 - **Crash recovery:** every worker runs a reaper over `state = 'running' AND lease_until < now`
   (up to 100 rows per pass) and ends their attempts as `worker_lost`. A stalled worker's later writes
   fail the token check and it stops its task.
@@ -679,7 +685,7 @@ on the same device, and a host that swaps heavily cannot certify performance.
   ([reasons](#retries-and-reasons)).
 - A claim never starts with a consumed lease: lease timestamps are taken when the row is written,
   a claim skips busy type rows, and claimed rows dispatch as soon as the batch returns. A row that
-  reaches the worker late renews its lease first and steps aside when the lease is gone. Renewals
+  reaches the worker late renews its lease first; a handler never starts with an old lease. Renewals
   use a reserved connection and bounded statements; a worker that cannot confirm a renewal stops
   the attempt before its lease ends. A database outage can still cause lease loss.
 - Every attempt belongs to its worker until settled, including when `Worker.run()` is cancelled

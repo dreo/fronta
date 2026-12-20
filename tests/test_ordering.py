@@ -88,7 +88,8 @@ async def test_stale_writer_cannot_touch_the_replacement_attempt(client, conn):
 async def test_cancel_request_then_completion_succeeds(client, conn):
     (row,) = await setup(client, conn)
     assert await client.store.request_cancel(conn, row.id) is State.RUNNING
-    assert (await client.store.renew(conn, [(row.id, row.token)], 30))[row.token] is not None
+    lease = (row.id, row.token)
+    assert await client.store.renew(conn, [lease], 30) == {lease: True}
     assert await settle(client, conn, row, "succeed", "1")
     final = await client.get_task(row.id)
     assert final.state is State.SUCCEEDED

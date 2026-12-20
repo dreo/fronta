@@ -16,6 +16,7 @@ import re
 import time
 from importlib import resources
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, TypedDict
+from uuid import uuid4
 
 import psycopg
 from psycopg import sql
@@ -50,7 +51,7 @@ from fronta.model import (
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable
     from contextlib import AbstractAsyncContextManager
-    from datetime import datetime, timedelta
+    from datetime import timedelta
     from uuid import UUID
 
     from fronta.config import Settings
@@ -156,7 +157,7 @@ _CANDIDATE = sql.SQL(resources.files("fronta").joinpath("claim_candidate.sql").r
 _CLAIM = sql.SQL("""
 SELECT {cols} FROM fronta.claim(
     %(types)s::text[], %(worker)s::text, %(lease_s)s::float8, %(deadline_s)s::float8,
-    %(count)s::integer)
+    %(count)s::integer, %(token)s::uuid)
 """).format(cols=_columns(_TASK_COLUMNS))
 
 
@@ -172,10 +173,10 @@ _COMPLETE = _completion_statement("""
     SELECT * FROM unnest(%(ids)s::bigint[], %(tokens)s::uuid[], %(kinds)s::text[],
         %(reasons)s::text[], %(data)s::text[]) AS c(id, token, kind, reason, data)
 """)
-_ORPHANS = _completion_statement("""
+_AWAIT_CLAIM = "SELECT pg_advisory_xact_lock(hashtextextended(%(token)s::text, 0))"
+_RELEASE_CLAIM = _completion_statement("""
     SELECT id, token, 'release' AS kind, NULL AS reason, NULL AS data FROM fronta.tasks
-    WHERE worker = %(worker)s AND state = 'running'
-        AND started_at > coalesce(%(after)s::timestamptz, '-infinity')
+    WHERE token = %(token)s AND state = 'running'
 """)
 _REAP = _completion_statement("""
     SELECT id, token, 'fail' AS kind, 'worker_lost' AS reason, jsonb_build_object('message',
@@ -197,7 +198,7 @@ WITH renewals AS (
 UPDATE fronta.tasks t
 SET lease_until = clock_timestamp() + make_interval(secs => %(lease_s)s)
 FROM locked WHERE t.id = locked.id AND t.token = locked.token
-RETURNING t.token, t.cancel_requested_at IS NOT NULL
+RETURNING t.id, t.token, t.cancel_requested_at IS NOT NULL
 """)
 
 _PROGRESS = sql.SQL("""
@@ -604,8 +605,15 @@ class PostgresStore:
                 msg = f"enqueue of {task.type!r} with key {task.key!r} kept losing the dedupe race"
                 raise TimeoutError(msg)
 
-    async def claim(
-        self, conn: Conn, types: list[str], worker: str, lease_s: float, count: int
+    async def claim(  # noqa: PLR0913  # every argument is a distinct input of the claim
+        self,
+        conn: Conn,
+        types: list[str],
+        worker: str,
+        lease_s: float,
+        count: int,
+        *,
+        token: UUID | None = None,
     ) -> list[TaskRow]:
         """Claim bounded, globally ordered candidates across accepted types, skipping busy rows."""
         params = {
@@ -614,6 +622,7 @@ class PostgresStore:
             "lease_s": lease_s,
             "deadline_s": self.settings.poll_interval_s,
             "count": count,
+            "token": token or uuid4(),
         }
         async with conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(_CLAIM, params, binary=True)
@@ -658,21 +667,23 @@ class PostgresStore:
 
     async def renew(
         self, conn: Conn, leases: list[tuple[int, UUID]], lease_s: float
-    ) -> dict[UUID, bool]:
+    ) -> dict[tuple[int, UUID], bool]:
         params = {
             "ids": [i for i, _ in leases],
             "tokens": [t for _, t in leases],
             "lease_s": lease_s,
         }
-        return dict(await (await conn.execute(_RENEW, params)).fetchall())
+        renewed = await (await conn.execute(_RENEW, params)).fetchall()
+        return {(task_id, token): cancelled for task_id, token, cancelled in renewed}
 
     async def reap(self, conn: Conn, limit: int = 100) -> list[Applied]:
         return await self._end_attempts(conn, _REAP, {"limit": limit})
 
-    async def release_orphans(
-        self, conn: Conn, worker: str, after: datetime | None
-    ) -> list[Applied]:
-        return await self._end_attempts(conn, _ORPHANS, {"worker": worker, "after": after})
+    async def release_claim(self, conn: Conn, token: UUID) -> list[Applied]:
+        async with conn.transaction():
+            # Two statements: the second one must see what the claim committed during the wait.
+            await conn.execute(_AWAIT_CLAIM, {"token": token})
+            return await self._end_attempts(conn, _RELEASE_CLAIM, {"token": token})
 
     async def set_progress(self, conn: Conn, task_id: int, token: UUID, progress_json: str) -> bool:
         params = {"id": task_id, "token": token, "progress": progress_json}

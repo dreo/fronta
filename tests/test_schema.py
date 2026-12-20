@@ -121,8 +121,9 @@ async def test_heartbeats_are_heap_only_updates(client, conn):
     await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
     [row] = await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=1)
     await conn.execute("SELECT pg_stat_reset()")
+    lease = (row.id, row.token)
     for _ in range(50):
-        assert await client.store.renew(conn, [(row.id, row.token)], 30) == {row.token: False}
+        assert await client.store.renew(conn, [lease], 30) == {lease: False}
     await conn.execute("SELECT pg_stat_force_next_flush()")
 
     async def counted():

@@ -110,8 +110,8 @@ async def test_renewal_batches_fence_each_row_and_report_cancellation(client, co
         conn, [(rows[0].id, rows[0].token), (rows[1].id, rows[1].token), (rows[2].id, uuid4())], 30
     )
     assert result == {
-        rows[0].token: False,
-        rows[1].token: True,
+        (rows[0].id, rows[0].token): False,
+        (rows[1].id, rows[1].token): True,
     }  # the third row belongs to another token
 
 
@@ -124,6 +124,7 @@ async def test_expired_attempt_does_not_consume_healthy_renewal_budget(
     rows = await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=2)
     worker = Worker(client, [sleep_task])
     expired, healthy = [Attempt(worker, row) for row in rows]
+    expired.started = healthy.started = True
     expired._renewed_at -= settings.lease_s * 2
     original = client.store.renew
     seen = []
@@ -134,7 +135,7 @@ async def test_expired_attempt_does_not_consume_healthy_renewal_budget(
         return await original(c, renewals, lease_s)
 
     monkeypatch.setattr(client.store, "renew", delayed)
-    assert await worker._renew_attempts([expired, healthy])
+    await worker._renew_attempts([expired, healthy])
     assert expired.cause is Reason.WORKER_LOST
     assert healthy.cause is None
     assert seen == [healthy.row.id]
@@ -156,9 +157,9 @@ async def test_renewal_loop_splits_more_than_one_thousand_attempts_oldest_first(
     slow = Client(settings=settings.model_copy(update={"heartbeat_s": 10, "lease_s": 30}))
     worker = Worker(slow, [sleep_task])
     worker.attempts = {
-        row.token: Attempt(worker, row, claimed_at=time.monotonic() - 10) for row in rows
+        (row.id, row.token): Attempt(worker, row, claimed_at=time.monotonic() - 10) for row in rows
     }
-    worker.attempts[rows[-1].token]._renewed_at -= 1
+    worker.attempts[rows[-1].id, rows[-1].token]._renewed_at -= 1
     original = slow.store.renew
     batches = []
 
@@ -174,7 +175,7 @@ async def test_renewal_loop_splits_more_than_one_thousand_attempts_oldest_first(
         await asyncio.wait_for(worker._renewals(), 10)
     assert [len(batch) for batch in batches] == [1000, 1]
     assert batches[0][0] == rows[-1].id  # the oldest lease goes first
-    assert worker.attempts[rows[-1].token].cause is Reason.CANCELLED
+    assert worker.attempts[rows[-1].id, rows[-1].token].cause is Reason.CANCELLED
     assert all(a.cause is not Reason.WORKER_LOST for a in worker.attempts.values())
 
 

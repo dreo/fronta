@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
     from contextlib import AbstractAsyncContextManager
-    from datetime import datetime
     from uuid import UUID
 
     from fronta.model import (
@@ -86,10 +85,21 @@ class Store[TxT](Protocol):
         `notify`: the application owns the commit, so the hints must be part of its transaction.
         """
 
-    async def claim(
-        self, tx: TxT, types: list[str], worker: str, lease_s: float, count: int
+    async def claim(  # noqa: PLR0913  # every argument is a distinct input of the claim
+        self,
+        tx: TxT,
+        types: list[str],
+        worker: str,
+        lease_s: float,
+        count: int,
+        *,
+        token: UUID | None = None,
     ) -> list[TaskRow]:
-        """Start up to `count` due tasks with a fresh token and a full lease, in queue order."""
+        """Start up to `count` due tasks with a full lease, in queue order.
+
+        `token` fences all attempts of this claim and must be new for each one. A caller that makes
+        it can give the tasks back if the answer gets lost.
+        """
 
     async def complete(self, tx: TxT, completions: list[Completion]) -> list[Applied]:
         """Settle at most 256 different attempts together.
@@ -99,17 +109,16 @@ class Store[TxT](Protocol):
 
     async def renew(
         self, tx: TxT, leases: list[tuple[int, UUID]], lease_s: float
-    ) -> dict[UUID, bool]:
-        """Extend the leases that are still valid: token -> whether a cancel request waits."""
+    ) -> dict[tuple[int, UUID], bool]:
+        """Extend the leases that are still valid: lease -> whether a cancel request waits."""
 
     async def reap(self, tx: TxT, limit: int = 100) -> list[Applied]:
         """End attempts whose lease has ended as `worker_lost`."""
 
-    async def release_orphans(self, tx: TxT, worker: str, after: datetime | None) -> list[Applied]:
-        """Give back the tasks that this worker claimed later than `after`, its last known claim.
+    async def release_claim(self, tx: TxT, token: UUID) -> list[Applied]:
+        """Give back all tasks of a claim whose answer got lost: none of them started.
 
-        The answer of the later claim got lost, so none of its tasks started. A task that started
-        and lost its lease has an earlier `started_at` and stays for the reaper: it used an attempt.
+        Waits for a claim that the database still runs.
         """
 
     async def set_progress(self, tx: TxT, task_id: int, token: UUID, progress_json: str) -> bool:

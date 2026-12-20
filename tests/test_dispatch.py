@@ -5,6 +5,7 @@ and a claim that reached the worker late renews or steps aside before anything r
 from __future__ import annotations
 
 import asyncio
+import time
 from collections import Counter
 from dataclasses import replace
 from typing import Any
@@ -70,11 +71,11 @@ async def test_a_heartbeat_delayed_by_a_row_lock_carries_a_full_lease(client, co
         await asyncio.sleep(1.5)
         assert not beating.done()
         await holder.rollback()
-        assert await beating == {row.token: False}
+        assert await beating == {(task_id, row.token): False}
     assert await _remaining_lease(conn, task_id) > 1.5
 
 
-@pytest.mark.parametrize("operation", ["complete", "orphans"])
+@pytest.mark.parametrize("operation", ["complete", "release_claim"])
 async def test_completion_locks_follow_renewal_id_order(client, conn, dsn, operation):
     await client.store.publish_types(conn, [sleep_task.spec])
     for _ in range(2):
@@ -87,11 +88,12 @@ async def test_completion_locks_follow_renewal_id_order(client, conn, dsn, opera
     async with await psycopg.AsyncConnection.connect(dsn) as holder:
         # Renewal creates a new row version before the completion's snapshot. The completion
         # must follow that version after waiting; targeting the new ctid would silently miss it.
-        assert await client.store.renew(holder, [(low.id, low.token)], 30) == {low.token: False}
+        lease = (low.id, low.token)
+        assert await client.store.renew(holder, [lease], 30) == {lease: False}
         write = asyncio.create_task(
             client.store.complete(conn, [completion(r, "succeed", "null") for r in rows[::-1]])
             if operation == "complete"
-            else client.store.release_orphans(conn, "w", None)
+            else client.store.release_claim(conn, low.token)
         )
         try:
 
@@ -191,6 +193,101 @@ async def test_a_claim_returned_after_its_lease_expired_does_not_run(
     assert row.attempt == 2  # the stale claim was reaped and the row claimed again
     assert runs == [2]  # only the fresh attempt ever ran the handler
     assert row.result == 5
+
+
+def _late_claims(store, monkeypatch, seconds):
+    """The first claim reaches the database late: the worker must take its lease for an old one."""
+    original = store.claim
+    late = []
+
+    async def claim(*args, **kwargs):
+        if not late:
+            late.append(True)
+            await asyncio.sleep(seconds)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(store, "claim", claim)
+
+
+async def test_a_claim_that_took_longer_than_a_lease_runs_its_tasks(
+    client, settings, run_worker, monkeypatch
+):
+    ids = [await client.enqueue(sleep_task, In()) for _ in range(3)]
+    _late_claims(client.store, monkeypatch, 1.2 * settings.lease_s)
+    async with run_worker(Worker(client, [sleep_task])):
+        for task_id in ids:
+            await wait_until(lambda i=task_id: _finished(client, i))
+    rows = [await client.get_task(i) for i in ids]
+    assert [(r.state, r.attempt) for r in rows] == [(State.SUCCEEDED, 1)] * 3
+
+
+@pytest.mark.parametrize("event", ["signal", "outage"])
+async def test_a_late_claim_goes_back_when_its_handler_must_not_start(
+    client, settings, run_worker, monkeypatch, event
+):
+    """The shutdown signal or an outage comes while the worker renews the leases of the claim."""
+    starts = []
+
+    @task("not_started", input=In)
+    async def handler(ctx, _inp):
+        starts.append(ctx.attempt)
+
+    original = client.store.renew
+    worker = Worker(client, [handler])
+    renewals = []
+
+    async def renew(*args):
+        renewals.append(args)
+        if event == "signal":
+            worker.request_shutdown()
+        elif len(renewals) == 1:
+            raise psycopg.OperationalError("simulated outage")
+        return await original(*args)
+
+    task_id = await client.enqueue(handler, In())
+    _late_claims(client.store, monkeypatch, 1.2 * settings.lease_s)
+    monkeypatch.setattr(client.store, "renew", renew)
+    async with run_worker(worker):
+        await wait_until(lambda: _seen(renewals))
+        if event == "outage":
+            await wait_until(lambda: _finished(client, task_id))
+    row = await client.get_task(task_id)
+    if event == "signal":
+        assert (row.state, row.attempt, starts) == (State.QUEUED, 0, [])
+    else:  # it went back without a charge, and the next claim started it
+        assert (row.state, row.attempt, starts) == (State.SUCCEEDED, 1, [1])
+
+
+async def _seen(items):
+    return bool(items)
+
+
+async def test_a_handler_never_starts_with_an_old_lease_after_the_loop_was_blocked(
+    client, settings, run_worker
+):
+    """The first handler of the batch blocks the event loop before the second one starts."""
+    slow = Client(settings=settings.model_copy(update={"lease_s": 2.0, "heartbeat_s": 0.4}))
+    started = {}
+
+    @task("blocks_loop", input=In)
+    async def blocks(_ctx, inp):
+        time.sleep(inp.sleep_s)  # the fault under test
+
+    @task("started_late", input=In)
+    async def second(ctx, _inp):
+        started[ctx.task_id] = time.time()
+        await asyncio.sleep(0)
+
+    blocker = await client.enqueue(blocks, In(sleep_s=1.5), priority=1)
+    ids = [await client.enqueue(second, In()) for _ in range(2)]
+    async with run_worker(Worker(slow, [blocks, second])):
+        for task_id in ids:
+            await wait_until(lambda i=task_id: _finished(client, i))
+    assert (await client.get_task(blocker)).state is State.SUCCEEDED
+    for task_id in ids:
+        row = await client.get_task(task_id)
+        assert (row.state, row.attempt) == (State.SUCCEEDED, 1)
+        assert started[task_id] - row.started_at.timestamp() < 1.0
 
 
 # Folded batch regressions

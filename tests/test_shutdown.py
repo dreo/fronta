@@ -328,6 +328,27 @@ async def test_the_release_of_an_unstarted_claim_retries_through_an_outage(
     assert (row.state, row.attempt) == (State.QUEUED, 0)
 
 
+async def test_a_worker_cancelled_during_a_claim_gives_the_tasks_back(client, monkeypatch):
+    original, claimed = client.store.claim, asyncio.Event()
+
+    async def claim(*args, **kwargs):
+        rows = await original(*args, **kwargs)
+        if rows:
+            claimed.set()
+            await asyncio.sleep(60)  # the answer is on its way
+        return rows
+
+    task_id = await client.enqueue(sleep_task, In())
+    monkeypatch.setattr(client.store, "claim", claim)
+    run = asyncio.create_task(Worker(client, [sleep_task]).run())
+    await asyncio.wait_for(claimed.wait(), 10)
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(run, 10)
+    row = await client.get_task(task_id)
+    assert (row.state, row.attempt) == (State.QUEUED, 0)
+
+
 @requires_linux
 async def test_a_second_signal_during_phase_two_settles_a_process_runner_and_its_sandbox(
     client, conn, settings, monkeypatch, caplog

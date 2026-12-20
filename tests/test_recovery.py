@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import signal
+import subprocess
+import sys
 import time
+from uuid import uuid4
 
 import psycopg
+import pytest
 
 from fronta import Client, Reason, Settings, State, Worker, task
 from fronta.model import NewTask
-from tests.conftest import FAST, wait_until
+from tests.conftest import FAST, REPO, wait_until, worker_env
 from tests.workers import In, sleep_task
 
 
@@ -207,24 +212,24 @@ async def test_lost_claim_response_releases_orphans_without_using_an_attempt(
 
     await client.store.publish_types(conn, [sleep_task.spec])
     ids = [await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False) for _ in range(5)]
-    original_claim, original_release = client.store.claim, client.store.release_orphans
+    original_claim, original_release = client.store.claim, client.store.release_claim
     lost, released = [], []
 
-    async def lose_response(c, *args):
-        rows = await original_claim(c, *args)
+    async def lose_response(c, *args, **kwargs):
+        rows = await original_claim(c, *args, **kwargs)
         if rows and not lost:
             lost.extend(r.id for r in rows)
             await c.close()
             raise psycopg.OperationalError("committed claim response lost")
         return rows
 
-    async def release(c, owner, after):
-        rows = await original_release(c, owner, after)
+    async def release(c, token):
+        rows = await original_release(c, token)
         released.extend(i for i, _, _ in rows)
         return rows
 
     monkeypatch.setattr(client.store, "claim", lose_response)
-    monkeypatch.setattr(client.store, "release_orphans", release)
+    monkeypatch.setattr(client.store, "release_claim", release)
     async with run_worker(Worker(client, [sleep_task])):
 
         async def done():
@@ -236,31 +241,136 @@ async def test_lost_claim_response_releases_orphans_without_using_an_attempt(
         assert (await client.get_task(i)).attempt == 1
 
 
-async def test_orphan_release_takes_only_the_claims_after_the_last_known_one(client, conn):
+async def test_the_release_of_a_claim_takes_only_its_own_tasks(client, conn):
 
     await client.store.publish_types(conn, [sleep_task.spec])
-    for _ in range(4):
+    for _ in range(3):
         await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
 
-    async def claim(worker, count):
-        return await client.store.claim(
-            conn, types=["sleep"], worker=worker, lease_s=30, count=count
-        )
+    async def claim(count, token):
+        return await client.store.claim(conn, ["sleep"], "one", 30, count, token=token)
 
-    (known,) = await claim("one", 1)
-    lost = await claim("one", 2)
-    (other,) = await claim("two", 1)
+    token = uuid4()
+    (known,) = await claim(1, uuid4())
+    lost = await claim(2, token)
     await client.store.request_cancel(conn, lost[1].id)
-    assert await client.store.release_orphans(conn, "one", known.started_at) == [
+    assert await client.store.release_claim(conn, token) == [
         (lost[0].id, "sleep", State.QUEUED),
         (lost[1].id, "sleep", State.CANCELLED),
     ]
+    assert await client.store.release_claim(conn, token) == []
     assert (await client.get_task(known.id)).state is State.RUNNING
-    assert (await client.get_task(other.id)).state is State.RUNNING
-    # No claim is known yet: every task of this worker is an orphan.
-    assert await client.store.release_orphans(conn, "two", None) == [
-        (other.id, "sleep", State.QUEUED)
-    ]
+    assert (await client.get_task(lost[0].id)).attempt == 0
+
+
+@pytest.mark.parametrize("clock", ["now() - interval '2 s' * NEW.id", "date_trunc('hour', now())"])
+async def test_a_lost_claim_gives_back_exactly_its_own_tasks_with_any_clock(
+    client, conn, run_worker, monkeypatch, clock
+):
+    """Claims get times that go back, or that are all equal."""
+    starts = []
+
+    @task("any_clock", input=In)
+    async def handler(ctx, inp):
+        starts.append(ctx.task_id)
+        await asyncio.sleep(inp.sleep_s)
+
+    original, lost = client.store.claim, []
+
+    async def lose_the_third(c, *args, **kwargs):
+        rows = await original(c, *args, **kwargs)
+        if rows and rows[0].id == 3 and not lost:
+            lost.append(rows)
+            await c.close()
+            raise psycopg.OperationalError("committed claim response lost")
+        return rows
+
+    monkeypatch.setattr(client.store, "claim", lose_the_third)
+    await conn.execute(
+        "CREATE FUNCTION fronta.other_clock() RETURNS trigger LANGUAGE plpgsql AS"
+        f" $$ BEGIN NEW.started_at := {clock}; RETURN NEW; END $$;"
+        " CREATE TRIGGER other_clock BEFORE UPDATE ON fronta.tasks FOR EACH ROW"
+        " WHEN (OLD.state = 'queued' AND NEW.state = 'running')"
+        " EXECUTE FUNCTION fronta.other_clock()"
+    )
+    try:
+        async with run_worker(Worker(client, [handler])):
+            ids = []
+            for sleep_s in (1.5, 0, 0):
+                ids.append(await client.enqueue(handler, In(sleep_s=sleep_s)))
+                await wait_until(lambda: _started(starts, ids[-1]))
+            for i in ids:
+                await wait_until(lambda i=i: _state(client, i, State.SUCCEEDED))
+    finally:
+        await conn.execute("DROP FUNCTION fronta.other_clock() CASCADE")
+    assert lost
+    assert starts == ids
+    assert [(await client.get_task(i)).attempt for i in ids] == [1, 1, 1]
+
+
+async def _started(starts, task_id):
+    return task_id in starts
+
+
+async def test_a_claim_that_commits_after_its_connection_was_lost_goes_back(
+    client, conn, dsn, run_worker, monkeypatch
+):
+    original, late = client.store.claim, []
+
+    async def commit_later(args, kwargs):
+        async with await psycopg.AsyncConnection.connect(dsn) as other:
+            rows = await original(other, *args, **kwargs)
+            late.append(rows)
+            await asyncio.sleep(0.5)  # the block commits at its end
+
+    async def claim(c, *args, **kwargs):
+        if not late:
+            background.append(asyncio.create_task(commit_later(args, kwargs)))
+            await wait_until(lambda: _started(late, late[0] if late else None), interval=0.01)
+            raise psycopg.OperationalError("connection lost during the claim")
+        return await original(c, *args, **kwargs)
+
+    background = []
+    await client.store.publish_types(conn, [sleep_task.spec])
+    task_id = await client.enqueue(sleep_task, In())
+    monkeypatch.setattr(client.store, "claim", claim)
+    async with run_worker(Worker(client, [sleep_task])):
+        await asyncio.gather(*background)
+        await wait_until(lambda: _over(client, task_id))
+    assert [r.id for r in late[0]] == [task_id]
+    row = await client.get_task(task_id)
+    assert (row.state, row.attempt) == (State.SUCCEEDED, 1)
+
+
+async def _over(client, task_id):
+    return (await client.get_task(task_id)).finished_at is not None
+
+
+async def test_workers_forked_from_one_application_have_their_own_identity(client, conn, settings):
+    application = """
+import asyncio, os
+from tests.workers import sleep_task
+from fronta import Client, Worker
+worker = Worker(Client(), [sleep_task])
+child = os.fork()
+asyncio.run(worker.run())
+if child:
+    os.waitpid(child, 0)
+"""
+    await client.store.publish_types(conn, [sleep_task.spec])
+    ids = [await client.enqueue(sleep_task, In(sleep_s=0.5)) for _ in range(8)]
+    env = worker_env(settings, FRONTA_CONCURRENCY="4")
+    processes = subprocess.Popen(  # noqa: S603  # our own code, fixed argv
+        [sys.executable, "-c", application], cwd=REPO, env=env, start_new_session=True
+    )
+    try:
+        for i in ids:
+            await wait_until(lambda i=i: _state(client, i, State.SUCCEEDED), timeout=20)
+    finally:
+        os.killpg(processes.pid, signal.SIGTERM)
+        await asyncio.to_thread(processes.wait, 20)
+    workers = {(await client.get_task(i)).worker for i in ids}
+    assert len(workers) == len({w.split(":")[1] for w in workers}) == 2
 
 
 async def test_an_outage_longer_than_the_lease_never_starts_a_task_without_retries_again(
@@ -279,14 +389,14 @@ async def test_an_outage_longer_than_the_lease_never_starts_a_task_without_retri
     def cut(name):
         real = getattr(client.store, name)
 
-        async def call(*args):
+        async def call(*args, **kwargs):
             if outage.is_set():
                 raise psycopg.OperationalError("simulated outage")
-            return await real(*args)
+            return await real(*args, **kwargs)
 
         monkeypatch.setattr(client.store, name, call)
 
-    for name in ("claim", "release_orphans", "renew", "reap"):
+    for name in ("claim", "release_claim", "renew", "reap"):
         cut(name)
     async with run_worker(Worker(client, [once])) as worker:
         task_id = await client.enqueue(once, In())
