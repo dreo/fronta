@@ -307,3 +307,22 @@ async def test_a_claim_finds_tasks_behind_many_that_others_hold(client, conn, ds
         await busy.execute("SELECT 1 FROM fronta.tasks WHERE id = ANY(%s) FOR UPDATE", (ids[:55],))
         claim = await client.store.claim(conn, ["sleep"], "w", 30, 2)
         assert [r.id for r in claim.tasks] == ids[55:57]
+
+
+@pytest.mark.postgres
+async def test_a_claim_reads_few_rows_also_behind_the_tasks_of_many_workers(client, conn, dsn):
+    """It read all that others hold again for each 20 of them: 16 workers had 1/4 of the rate."""
+    ids = await batch_seed(client, conn, count=3000)
+
+    async def rows_read(expected):
+        query = "SELECT idx_tup_fetch FROM pg_stat_xact_user_tables WHERE relname = 'tasks'"
+        async with conn.transaction(force_rollback=True):
+            before = (await (await conn.execute(query)).fetchone())[0] or 0
+            assert [row.id for row in await batch_claims(client, conn, count=4)] == expected
+            return (await (await conn.execute(query)).fetchone())[0] - before
+
+    assert await rows_read(ids[:4]) < 40
+    async with await psycopg.AsyncConnection.connect(dsn) as busy:
+        held = "SELECT 1 FROM fronta.tasks WHERE id = ANY(%s) FOR UPDATE"
+        await busy.execute(held, (ids[:2000],))
+        assert await rows_read(ids[2000:2004]) < 10_000

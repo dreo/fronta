@@ -825,12 +825,13 @@ def _publish(db: sqlite3.Connection, spec: TaskTypeSpec) -> Published:
         "fingerprint": spec.fingerprint,
         "updated_at": time.time(),
     }
-    db.execute(
-        f"INSERT INTO fronta_task_types ({', '.join(columns)})"  # noqa: S608  # our own names
-        f" VALUES ({', '.join(f':{c}' for c in columns)}) ON CONFLICT (name) DO UPDATE SET "
-        + ", ".join(f"{c} = excluded.{c}" for c in columns[1:]),
-        values,
-    )
+    if before is None or before[0] != spec.fingerprint:
+        db.execute(
+            f"INSERT INTO fronta_task_types ({', '.join(columns)})"  # noqa: S608  # our own names
+            f" VALUES ({', '.join(f':{c}' for c in columns)}) ON CONFLICT (name) DO UPDATE SET "
+            + ", ".join(f"{c} = excluded.{c}" for c in columns[1:]),
+            values,
+        )
     return Published(
         spec.name,
         None if before is None else before[0],

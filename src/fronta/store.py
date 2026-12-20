@@ -210,8 +210,8 @@ class Store[TxT](Protocol):
     ) -> set[int]:
         """Record the start of claimed tasks with a gate, each with a full lease and one attempt.
 
-        Returns the ids that may start now. The others have lost their lease, have a cancel request
-        or have started before: give them back with `release`.
+        Returns the ids that may start now. The others have lost their lease, have a cancel request,
+        are paused or have started before: give them back with `release`.
         """
 
     async def renew(

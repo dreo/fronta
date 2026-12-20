@@ -201,3 +201,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS events_subscription_seq_uidx
     ON fronta.events (subscription, seq);
 -- Expiry checks must not scan a large backlog that is still within retention.
 CREATE INDEX IF NOT EXISTS events_created_at_idx ON fronta.events (created_at);
+
+-- Publishers and deliveries lock the registration before they write or lock events, so no event comes after its
+-- deletion. One statement: a claim can wait for this row, and a pause for that claim (see limits.sql).
+CREATE OR REPLACE FUNCTION fronta.unregister(p_name text) RETURNS void LANGUAGE sql VOLATILE AS $fronta$
+    DELETE FROM fronta.subscriptions WHERE name = p_name;
+    DELETE FROM fronta.events WHERE subscription = p_name;
+$fronta$;

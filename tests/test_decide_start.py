@@ -10,16 +10,19 @@ from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
+import psycopg
 import pytest
 from pydantic import BaseModel
 
 from fronta import (
     Client,
+    ConfigurationError,
     Context,
     Reason,
     RunAt,
     State,
     Stop,
+    Waiting,
     Worker,
     task,
 )
@@ -48,7 +51,7 @@ async def job_task(ctx: Context[Any], job: Job) -> int:
     return job.n
 
 
-@task("limited", input=Job, limit="service")
+@task("limited", input=Job, limit="service", tags=["external"])
 async def limited_task(ctx: Context[Any], job: Job) -> None:
     STARTED.append((job.n, ctx.attempt))
 
@@ -361,6 +364,124 @@ async def test_cancel_and_shutdown_while_it_decides(client, run_worker):
     back = await client.get_task(two)
     assert (back.state, back.attempt, back.started_at) == (State.QUEUED, 0, None)
     assert STARTED == []
+
+
+class Slow(Gate):
+    """The first question lasts until `go`."""
+
+    def __init__(self) -> None:
+        super().__init__({0: [self._wait]})
+        self.begun, self.go = asyncio.Event(), asyncio.Event()
+
+    async def _wait(self, _run) -> None:
+        self.begun.set()
+        await self.go.wait()
+
+
+@pytest.mark.parametrize("what", [{"task": "limited"}, {"tag": "external"}])
+async def test_a_pause_while_it_decides_comes_before_the_start(client, run_worker, what):
+    """The task started after `pause` had returned."""
+    await client.set_limit(
+        "service", rate=1, per=timedelta(hours=1), burst=1, running=1, running_per_key=1
+    )
+    gate = Slow()
+    async with run_worker(Worker(client, [limited_task], workflows=[gate])):
+        async with client.run(gate, "a") as run:
+            first = await run.enqueue(limited_task, Job(n=0), limit_key="k")
+            second = await run.enqueue(limited_task, Job(n=1), limit_key="k")
+        await asyncio.wait_for(gate.begun.wait(), 10)
+        before = await client.get_task(first)
+        await asyncio.wait_for(client.pause(**what), 5)
+        gate.go.set()
+
+        async def returned() -> bool:
+            return (await client.get_task(first)).state is State.QUEUED
+
+        await wait_until(returned)
+        await asyncio.sleep(0.3)
+        back = await client.get_task(first)
+        assert (back.waiting, back.attempt, back.started_at) == (Waiting.PAUSED, 0, None)
+        assert back.run_at == before.run_at
+        assert (STARTED, len(gate.asked)) == ([], 1)  # and nobody claims it again and again
+        resumed = time.monotonic()
+        await client.resume(**what)
+        await ended(client, [first])
+        assert time.monotonic() - resumed < 1  # its place, its slots and its token were free
+    assert STARTED == [(0, 1)]
+    assert gate.asked == [(0, 0), (0, 0)]
+    assert (await client.get_task(second)).waiting is Waiting.RATE_LIMIT
+
+
+async def test_a_cancel_after_a_pause_while_it_decides(client, run_worker):
+    gate = Slow()
+    async with run_worker(Worker(client, [job_task], workflows=[gate])):
+        (one,) = await add(client, gate, "a", Job(n=0))
+        await asyncio.wait_for(gate.begun.wait(), 10)
+        await client.pause(task="job")
+        assert await client.cancel(one) is State.RUNNING
+        gate.go.set()
+        await ended(client, [one])
+    row = await client.get_task(one)
+    assert (row.state, row.reason, row.attempt) == (State.CANCELLED, Reason.CANCELLED, 0)
+    assert STARTED == []
+
+
+async def test_until_idle_names_the_pause_of_a_task_that_was_decided(client):
+    gate = Slow()
+    await add(client, gate, "a", Job(n=0))
+    working = asyncio.create_task(Worker(client, [job_task], workflows=[gate]).run(until_idle=True))
+    await asyncio.wait_for(gate.begun.wait(), 10)
+    await client.pause(task="job")
+    gate.go.set()
+    with pytest.raises(ConfigurationError, match=r"1 of 'job': the type is paused"):
+        await asyncio.wait_for(working, 10)
+
+
+@pytest.mark.postgres
+async def test_a_decided_start_and_a_pause_wait_for_each_other(client, conn, dsn):
+    store = client.store
+    await store.publish_types(conn, [job_task.spec])
+    ids = await add(client, Gate(), "a", Job(n=0), Job(n=1))
+    claim = await store.claim(conn, ["job"], "w", 30, 2, workflows=["Gate"], token=CLAIM_TOKEN)
+    first, second = [(row.id, CLAIM_TOKEN) for row in claim.tasks]
+    assert [first[0], second[0]] == ids
+    async with await psycopg.AsyncConnection.connect(dsn) as other:
+        assert await store.mark_started(other, [first], 30) == {first[0]}
+        pausing = asyncio.create_task(client.pause(task="job"))
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(pausing), 0.1)
+        await other.commit()
+        await asyncio.wait_for(pausing, 5)
+        await client.resume(task="job")
+
+        await store.set_paused(other, "task", "job", paused=True)
+        starting = asyncio.create_task(store.mark_started(conn, [second], 30))
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(starting), 0.1)
+        await other.commit()
+        assert await asyncio.wait_for(starting, 5) == set()
+
+
+@pytest.mark.postgres
+async def test_a_decided_start_that_waits_for_its_task_stops_no_other(client, conn, dsn):
+    """An open transaction has cancelled the task. The start must not stop all claims meanwhile."""
+    store, gate = client.store, Gate()
+    await store.publish_types(conn, [job_task.spec, limited_task.spec])
+    await client.set_limit("service", running=5)
+    (one,) = await add(client, gate, "a", Job(n=0))
+    await client.enqueue(limited_task, Job(n=1))
+    await store.claim(conn, ["job"], "w", 30, 1, workflows=["Gate"], token=CLAIM_TOKEN)
+    async with await psycopg.AsyncConnection.connect(dsn) as user, store.short() as starter:
+        async with client.bind(user).run(gate, "a") as run:
+            assert await run.cancel_task(one)
+        starting = asyncio.create_task(store.mark_started(starter, [(one, CLAIM_TOKEN)], 30))
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(starting), 0.1)
+        await asyncio.wait_for(client.pause(task="job"), 2)
+        claim = await asyncio.wait_for(store.claim(conn, ["limited"], "w", 30, 1), 2)
+        assert len(claim.tasks) == 1
+        await user.commit()
+        assert await asyncio.wait_for(starting, 5) == set()
 
 
 async def test_a_shutdown_does_not_wait_for_a_decision(client, run_worker):

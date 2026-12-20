@@ -314,7 +314,8 @@ async def test_open_reaction_batch_does_not_stall_workers_or_other_feeds(
         assert not await scalar(
             conn,
             "SELECT EXISTS(SELECT FROM pg_locks WHERE pid=%s "
-            "AND relation='fronta.subscriptions'::regclass)",
+            "AND relation='fronta.subscriptions'::regclass "
+            "AND mode <> 'AccessShareLock')",  # it reads the registration every 10 ms
             (captures[0][0],),
         )
         for _ in range(10):

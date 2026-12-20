@@ -1,7 +1,7 @@
 """Million-row backfill, durable live load, nonblocking barriers and vacuum measurements.
 
 Run through tests.stress.acceptance backfill. Worker, producer and concurrency counts
-come from the feed case in benchmarks/matrix.json.
+come from the feed case in matrix.json.
 """
 
 # ruff: noqa: PLR0915, T201

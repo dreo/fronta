@@ -21,7 +21,7 @@ from fronta.worker import _Completions
 from tests.conftest import CLAIM_TOKEN, FAST, completion, settle, wait_until
 from tests.workers import In, limited_task, sleep_task
 
-LOCK_TYPE_ROW = "SELECT 1 FROM fronta.task_types WHERE name = 'limited' FOR UPDATE"
+STOP_CLAIMS = "SELECT fronta.stop_claims()"  # as a pause or a deployment that is not finished
 
 
 async def _state(client, task_id, state):
@@ -42,19 +42,18 @@ async def _remaining_lease(conn, task_id) -> float:
 
 
 @pytest.mark.postgres
-async def test_a_claim_skips_a_locked_type_and_later_returns_a_full_lease(client, conn, dsn):
+async def test_a_claim_that_waits_for_a_change_returns_a_full_lease(client, conn, dsn):
     await client.set_limit("service", running=2)
     await client.store.publish_types(conn, [limited_task.spec])
     await client.store.enqueue(conn, NewTask("limited", "{}"))
     async with await psycopg.AsyncConnection.connect(dsn) as holder:
-        await holder.execute(LOCK_TYPE_ROW)
-        assert await asyncio.wait_for(
-            client.store.claim(conn, types=["limited"], worker="w", lease_s=2, count=16),
-            0.5,
-        ) == Claim([], again=True)
-    rows = (
-        await client.store.claim(conn, types=["limited"], worker="w", lease_s=2, count=16)
-    ).tasks
+        await holder.execute(STOP_CLAIMS)
+        claiming = asyncio.create_task(
+            client.store.claim(conn, types=["limited"], worker="w", lease_s=2, count=16)
+        )
+        await asyncio.sleep(1)
+        assert not claiming.done()
+    rows = (await asyncio.wait_for(claiming, 1)).tasks
     assert len(rows) == 1
     assert await _remaining_lease(conn, rows[0].id) > 1.5
 
@@ -142,7 +141,7 @@ async def test_a_worker_behind_a_long_type_lock_runs_the_task_once_with_a_fresh_
     await client.set_limit("service", running=2)
     async with run_worker(Worker(client, [limited_task])):
         async with await psycopg.AsyncConnection.connect(dsn) as holder:
-            await holder.execute(LOCK_TYPE_ROW)
+            await holder.execute(STOP_CLAIMS)
             task_id = await client.enqueue(limited_task, In(n=1, sleep_s=0.3))
             await asyncio.sleep(2.5 * settings.lease_s)
             assert (await client.get_task(task_id)).state is State.QUEUED  # nothing started stale

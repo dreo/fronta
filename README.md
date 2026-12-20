@@ -332,7 +332,7 @@ All functions exist on both. [The rules for SQLite](REFERENCE.md#sqlite).
 `uv sync --all-extras`, then `make check` (fast) and `make checkall` (with all tests; they start PostgreSQL in
 Docker, or use the server in `FRONTA_TEST_DSN`).
 
-[Reference](REFERENCE.md) · [Changelog](CHANGELOG.md) · [Benchmarks](benchmarks/README.md). License: MIT; the
+[Reference](REFERENCE.md) · [Changelog](CHANGELOG.md) · [Benchmarks](benchmarks/RESULTS.md). License: MIT; the
 dashboard contains Alpine.js ([notice](THIRD_PARTY_NOTICES.md)). Report vulnerabilities privately to the
 maintainer named in `pyproject.toml`.
 

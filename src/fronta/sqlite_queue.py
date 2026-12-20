@@ -81,6 +81,7 @@ WHERE id = :id RETURNING {_RETURNING}
 _MARK_STARTED = """
 UPDATE fronta_tasks SET attempt = attempt + 1, started_at = :now, lease_until = :now + :lease_s
 WHERE id = :id AND token = :token AND started_at IS NULL AND cancel_requested_at IS NULL
+    AND type NOT IN (SELECT name FROM fronta_task_types WHERE paused)
 """
 _RUNNING = """
 SELECT count(*) FROM fronta_tasks INDEXED BY fronta_tasks_running_key_idx

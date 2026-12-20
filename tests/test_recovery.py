@@ -692,7 +692,7 @@ async def test_a_registration_without_an_answer_fails(client):
 
 @pytest.mark.postgres
 async def test_many_slow_answers_are_not_one_silent_connection(client):
-    """The limit is for one answer: a pause needs five, and all of them together take longer."""
+    """The limit is for one answer, 1.5 s: this needs four, and all of them together take longer."""
     slow, answers = False, 0
 
     async def hold(_request, _answer):
@@ -707,9 +707,9 @@ async def test_many_slow_answers_are_not_one_silent_connection(client):
         Client(settings=Settings(dsn=relayed, **limits)) as remote,
     ):
         slow = True
-        await remote.pause(task="sleep")
+        await remote.unsubscribe("feed")
         slow = False
-    assert answers >= 5
+    assert answers >= 4
 
 
 @pytest.mark.postgres

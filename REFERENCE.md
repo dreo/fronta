@@ -324,6 +324,11 @@ any type with this tag, also of a type that is published later. Running tasks go
 argument ends this pause; a type starts again when neither its name nor one of its tags is paused. A name that
 no type has is accepted, with a warning in the log. `fronta pause` and `fronta resume` do the same.
 
+A change of a pause, of a limit, or of a task type by a deployment waits for the starts that have begun. Until it has
+finished, some milliseconds later, no worker starts another task, also of other types. A task that waits for
+[`decide_start`](#decide_start) at this moment goes back to its place in the queue, and `resume` brings the question
+again.
+
 ### Why a task waits
 
 `waiting` in `get_task` says what holds a queued task at this moment, and `stats()` says it for each type:
@@ -578,8 +583,8 @@ class Budget:
   with the text in `error`. Waiting and stopping use no attempt and nothing of a `rate`.
 - `task` is the row, as from `get_task`. The method can change `run.state`, enqueue and cancel, with the rules of
   `on_events`.
-- **It can be asked more than once for one start**, for example if the worker dies after the answer. So do not
-  count calls in `run.state`; reserve for each task id, as above.
+- **It can be asked more than once for one start**, for example if the worker dies after the answer, or if somebody
+  has paused the type meanwhile. So do not count calls in `run.state`; reserve for each task id, as above.
 - After an error, a wrong answer or `FRONTA_WORKFLOW_TIMEOUT_S`, the task waits 10 s with the error in its row,
   and the question comes again. It never starts without an answer.
 - While the method decides, the task is `running` with `started_at` null, and uses a place of the worker and its

@@ -57,8 +57,8 @@ class Workflow(Protocol):
     It can also have `async def decide_start(self, run: Run, task: TaskRow) -> RunAt | Stop | None`.
     Then a worker asks it before each start of a task of the run, also before a retry: None permits
     the start. It can change `run.state` and enqueue tasks like `on_events`, and the same rules are
-    true for it: the answer commits together with these changes, and the same question can come
-    again after an error or a crash. After an error, the task waits 10 s and does not start.
+    true for it: these changes commit before the task starts, and the same question can come again
+    after an error, a crash or a pause. After an error, the task waits 10 s and does not start.
 
     The class name is the stored name of the workflow. `name = "report"` in the class replaces it;
     then the class can get another name while it has open runs.
