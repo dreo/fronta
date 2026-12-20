@@ -26,6 +26,7 @@ log = logging.getLogger("fronta.worker")
 _MAX_EVENTS = 256
 _MAX_EVENT_BYTES = 1024 * 1024
 """For one call of `on_events`. A single event can be larger: an input and a result of 1 MiB."""
+_SILENCE_S = 10.0  # psycopg gives up a cancelled query without an answer after 5 s + 5 s
 _OUTAGE_PAUSE_S = 1.0
 
 
@@ -43,15 +44,13 @@ class WorkflowCode:
         exit of the process frees them. But a database that has fallen silent can also hold it up,
         until its connection is given up, and that is no reason to exit.
         """
-        settings = self.settings
-        silence_s = settings.connect_timeout_s + settings.statement_timeout_s
         task = asyncio.ensure_future(code)
         try:
             await asyncio.wait({task})
         finally:
             if not task.done():
                 task.cancel()
-                await asyncio.wait({task}, timeout=settings.kill_timeout_s + silence_s)
+                await asyncio.wait({task}, timeout=self.settings.kill_timeout_s + _SILENCE_S)
                 if not task.done():
                     self._on_stuck()
         if task.cancelled():

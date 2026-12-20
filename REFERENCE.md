@@ -522,8 +522,8 @@ are no events.
   database happen once for each event. After an error or a crash the same events come again, and
   everything else that the method did happens again: do not call other services in it, enqueue a task.
 - The completion of a task does not wait for a run that is in use.
-- The worker stops the method after `workflow_timeout_s`. If it ignores that, the worker exits with
-  status 70.
+- The worker stops the method after `workflow_timeout_s`. If it ignores that for `kill_timeout_s` and
+  10 s more, the worker exits with status 70.
 - A worker without the class leaves the events where they are. If some wait for more than a minute, it
   writes a warning each minute.
 
