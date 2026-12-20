@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Protocol
 
 from pydantic import BaseModel, ValidationError
+from typing_extensions import TypeVar
 
 from fronta import codec
 from fronta.errors import InvalidInput, PayloadTooLarge
@@ -27,7 +28,11 @@ if TYPE_CHECKING:
     from fronta.model import JSON
 
 
-class Context[StateT](Protocol):
+# The default permits `fronta.Context` and a `Worker` without a lifespan in strict type checks.
+StateT = TypeVar("StateT", default=Any)
+
+
+class Context(Protocol[StateT]):
     """What a handler receives. Implemented by the worker."""
 
     task_id: int

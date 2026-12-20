@@ -26,13 +26,13 @@ import time
 from collections import deque
 from contextlib import AbstractAsyncContextManager
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Generic, Literal, cast
 from uuid import uuid4
 
 from fronta import cgroup, codec, sandbox
 from fronta.cleanup import finish_cleanup, in_own_thread
 from fronta.client import LOOK_S
-from fronta.definitions import ProcessTaskDefinition
+from fronta.definitions import ProcessTaskDefinition, StateT
 from fronta.delivery import Decision, Decisions, Deliveries, Question, WorkflowCode
 from fronta.errors import (
     ConfigurationError,
@@ -106,10 +106,10 @@ class TaskLogAdapter(logging.LoggerAdapter[logging.Logger]):
         return f"{prefix} {msg}", kwargs
 
 
-class TaskContext[StateT]:
+class TaskContext[ContextStateT]:
     """`Context` implementation handed to handlers."""
 
-    def __init__(self, attempt: Attempt, state: StateT) -> None:
+    def __init__(self, attempt: Attempt, state: ContextStateT) -> None:
         self._attempt = attempt
         self.task_id = attempt.row.id
         self.attempt = attempt.row.attempt
@@ -495,7 +495,7 @@ class _Completions:
             await asyncio.gather(self._task, return_exceptions=True)
 
 
-class Worker[StateT]:
+class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 there
     """Runs the listed task types and workflows until SIGTERM/SIGINT; `run()` returns the exit code.
 
     `workflows` are objects of your workflow classes: this worker brings the events of their runs to

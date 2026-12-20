@@ -585,6 +585,7 @@ dependencies = [
     { name = "pydantic-settings" },
     { name = "rfc3339-validator" },
     { name = "rfc3986-validator" },
+    { name = "typing-extensions" },
     { name = "uri-template" },
 ]
 
@@ -638,6 +639,7 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.5,<3" },
     { name = "rfc3339-validator", specifier = ">=0.1.4,<1" },
     { name = "rfc3986-validator", specifier = ">=0.1.1,<1" },
+    { name = "typing-extensions", specifier = ">=4.14.1" },
     { name = "uri-template", specifier = ">=1.2,<2" },
     { name = "uvicorn", marker = "extra == 'dashboard'", specifier = ">=0.31.1,<1" },
     { name = "uvicorn", marker = "extra == 'mcp'", specifier = ">=0.31.1,<1" },
