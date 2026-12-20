@@ -157,6 +157,14 @@ await client.bind(conn).enqueue(word_count, Text(text="hello"))  # you commit yo
 `bind` takes a psycopg `AsyncConnection`; [with SQLAlchemy](REFERENCE.md#transactions), pass its
 driver connection.
 
+For many tasks, use one call. It adds all of them in one commit, or none, and returns the ids in the
+order of the inputs. `key` and `limit_key` can have one value for each input:
+
+```python
+texts = [Text(text="hello"), Text(text="world")]
+ids = await client.enqueue_many(word_count, texts, key=["document:1", "document:2"])
+```
+
 Use `run_at=` with a timezone-aware datetime for scheduling. A `key`
 deduplicates only while a task with that key is queued or running; it is not permanent
 idempotency. Handlers must honor `asyncio.CancelledError` and, if you enqueue with retries, be safe

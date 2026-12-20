@@ -164,7 +164,7 @@ WHERE type = %(type)s AND key = %(key)s AND state IN ('queued', 'running')
 # Tasks that differ only in input, key and limit key. The ids follow the list, so the tasks also
 # start in its order; the inserts follow the keys, as in every other call. A task that is missing in
 # `applied` has a taken key: the subquery finds the owner at the begin of the statement, or NULL if
-# the owner is newer.
+# the owner is newer, for example a task of the same insert.
 _INSERT_MANY = """
 WITH new AS MATERIALIZED (
     SELECT n, coalesce(id, nextval('fronta.tasks_id_seq')) AS id, key, limit_key, input
@@ -178,7 +178,7 @@ WITH new AS MATERIALIZED (
     OVERRIDING SYSTEM VALUE
     SELECT id, %(type)s, 'queued', %(priority)s, key, limit_key, input, %(max_attempts)s,
         coalesce(%(run_at)s, now()), %(metadata)s::jsonb
-    FROM new ORDER BY key COLLATE "C"
+    FROM new ORDER BY key COLLATE "C", n
     ON CONFLICT (type, key) WHERE key IS NOT NULL AND state IN ('queued', 'running') DO NOTHING
     RETURNING id, type, state, attempt, reason
 ), published AS ({published})
@@ -798,13 +798,8 @@ class PostgresStore:
                 raise TimeoutError(msg)
 
     async def enqueue_many(self, conn: Conn, tasks: list[NewTask], *, notify: bool) -> list[int]:
-        # A task without a key has only its place as a name. NUL occurs in no type and no key.
-        names = [task.key and f"{task.type}\0{task.key}" for task in tasks]
-        first: dict[str | int, int] = {}
-        for n, name in enumerate(names):
-            first.setdefault(name or n, n)
-        places = sorted(first.values(), key=lambda n: names[n] or "")
-        chunks = list(_chunks(tasks, places))
+        names = [f"{task.type}\0{task.key or ''}" for task in tasks]  # no type contains NUL
+        chunks = list(_chunks(tasks, sorted(range(len(tasks)), key=names.__getitem__)))
         new_ids: list[int | None] = [None] * len(tasks)
         ids: dict[int, int] = {}
         if len(chunks) > 1:  # with keys, each insert has tasks from everywhere in the list
@@ -818,7 +813,7 @@ class PostgresStore:
                 some, some_ids = [tasks[n] for n in chunk], [new_ids[n] for n in chunk]
                 found = await self._insert_many(conn, some, some_ids, notify=notify)
                 ids.update(zip(chunk, found, strict=True))
-        return [ids[first[name or n]] for n, name in enumerate(names)]
+        return [ids[n] for n in range(len(tasks))]
 
     async def _insert_many(
         self, conn: Conn, tasks: list[NewTask], ids: list[int | None], *, notify: bool
@@ -841,7 +836,7 @@ class PostgresStore:
         newer = [n for n, id in enumerate(found) if id is None]
         if newer:  # a second insert would break the order of the keys
             keys = [tasks[n].key for n in newer]
-            await cur.execute(_FIND_BY_KEYS, {"type": tasks[0].type, "keys": keys})
+            await cur.execute(_FIND_BY_KEYS, {"type": tasks[0].type, "keys": keys}, prepare=False)
             owners: dict[str | None, int] = dict(await cur.fetchall())
             for n, key in zip(newer, keys, strict=True):
                 if key not in owners:

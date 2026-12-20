@@ -85,9 +85,11 @@ async def test_a_taken_key_gives_the_id_of_its_task(client, conn):
 
     new = [f"new{n}" for n in range(STATEMENTS)]
     keys = ["twice", "queued", "running", *new, "ended", "twice"]
-    ids = await client.enqueue_many(sleep_task, [In(n=5)] * len(keys), key=keys)
+    inputs = [In(n=n + 100) for n in range(len(keys))]
+    ids = await client.enqueue_many(sleep_task, inputs, key=keys)
     assert ids[1:3] == [queued, running]
     assert ids[0] == ids[-1]
+    assert (await client.get_task(ids[0])).input["n"] == 100  # the first input wins
     assert ids[-2] != ended
     assert (await client.get_task(queued)).input["n"] == 1  # the old task stays as it is
     assert await stored(conn) == 3 + len(new) + 2
