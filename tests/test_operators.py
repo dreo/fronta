@@ -254,6 +254,28 @@ async def test_an_operator_finds_out_with_the_cli_what_happens(client, conn, dsn
         assert code == 2, text
 
 
+async def test_an_operator_cancels_a_task_and_starts_it_again_with_the_cli(client, dsn, run_worker):
+    task_id = await client.enqueue(sleep_task, In(sleep_s=60))
+    assert await run_cli(dsn, "task", "cancel", f"{task_id}") == (
+        0,
+        f"task {task_id} is cancelled\n",
+    )
+    assert await run_cli(dsn, "task", "requeue", f"{task_id}") == (0, f"task {task_id} is queued\n")
+    async with run_worker(Worker(client, [sleep_task])):
+        await wait_until(lambda: _is(client, task_id, State.RUNNING))
+        code, text = await run_cli(dsn, "task", "cancel", f"{task_id}")
+        assert (code, text) == (0, f"task {task_id} is asked to stop\n")
+        await wait_until(lambda: _is(client, task_id, State.CANCELLED))
+    code, text = await run_cli(dsn, "task", "cancel", f"{task_id}")
+    assert (code, text) == (1, f"Error: task {task_id} is cancelled\n")
+    await run_cli(dsn, "task", "requeue", f"{task_id}")
+    code, text = await run_cli(dsn, "task", "requeue", f"{task_id}")
+    assert (code, "is queued; only failed or cancelled tasks" in text) == (1, True)
+    for action in ("cancel", "requeue"):
+        assert await run_cli(dsn, "task", action, "999999") == (1, "Error: no task 999999\n")
+        assert (await run_cli(dsn, "task", action, "1_0"))[0] == 2
+
+
 async def test_task_get_does_not_print_the_token_of_the_attempt(client, conn, dsn):
     await client.store.publish_types(conn, [sleep_task.spec])
     task_id = await client.enqueue(sleep_task, In())

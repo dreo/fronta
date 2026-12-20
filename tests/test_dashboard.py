@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -336,6 +337,29 @@ async def test_an_operator_cancels_a_run_after_a_question(dash, client):
         await _text(page, "[data-testid=run-tasks]", "2 cancelled")
         assert not await page.is_visible(button)
         assert not await page.is_visible("[role=alert]")
+
+
+async def test_an_operator_starts_a_task_again(dash, client):
+    tomorrow = datetime.now(UTC) + timedelta(days=1)
+    task_id = await client.enqueue(sleep_task, In(), run_at=tomorrow)
+    async with client.run(Gate(), "a") as run:
+        of_a_run = await run.enqueue(sleep_task, In())
+    for id in (task_id, of_a_run):
+        await client.cancel(id)
+    pages = [await dash.page(), await dash.page()]
+    state, button = "[data-testid=task-state]", "button:text-is('Start again')"
+    for page in pages:
+        await _sign_in(page, dash.base, f"#/tasks?task={task_id}")
+        await page.wait_for_selector(button)
+    await pages[0].click(button)
+    await _text(pages[0], state, "succeeded")  # it follows the task
+    assert not await pages[0].is_visible(button)
+    await pages[1].click(button)  # the page is old: the server decides
+    await _text(pages[1], "[role=alert]", "only failed or cancelled tasks can be requeued")
+    assert (await client.get_task(task_id)).attempt == 1
+    await pages[0].goto(f"{dash.base}/#/tasks?task={of_a_run}")
+    await _text(pages[0], "[data-testid=task-run]", "Only the workflow can start it again")
+    assert not await pages[0].is_visible(button)
 
 
 async def test_a_refresh_of_the_list_shows_why_its_tasks_wait_now(dash, client, conn):

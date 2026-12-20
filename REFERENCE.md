@@ -335,8 +335,8 @@ limits and between workers. A type that starts some tasks, but too few, has null
 |---|---|---|
 | `get_task(id)` | `fronta task get ID` | the whole row; `TaskNotFound` if it does not exist or was deleted |
 | `list_tasks(type=, state=, key=, run_id=, before=, limit=50)` | `fronta task list` | newest first, without input and result; `before` is the last id of the page before |
-| `cancel(id)` | | [cancels](#cancel-and-timeout) and returns the state; `NotCancellable` if the task has ended |
-| `requeue(id)` | | starts a failed or cancelled task once more, now and without retries; `NotRequeueable` in another state, if another active task has its `key`, or if it belongs to a [run](#workflow-runs) |
+| `cancel(id)` | `fronta task cancel ID` | [cancels](#cancel-and-timeout) and returns the state; `NotCancellable` if the task has ended |
+| `requeue(id)` | `fronta task requeue ID` | starts a failed or cancelled task once more, now and without retries; `NotRequeueable` in another state, if another active task has its `key`, or if it belongs to a [run](#workflow-runs) |
 | `set_limit(...)`, `limits()` | `fronta limit set`, `fronta limit list` | [limits](#limits) |
 | `pause(...)`, `resume(...)` | `fronta pause`, `fronta resume` | [pauses](#pauses) |
 | `list_runs(...)`, `cancel_run(id)` | `fronta run list`, `get`, `cancel` | [runs](#look-at-a-run) |

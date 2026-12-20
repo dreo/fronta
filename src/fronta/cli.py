@@ -380,7 +380,7 @@ def stats(dsn: str) -> None:
 
 @main.group()
 def task() -> None:
-    """Look at tasks."""
+    """Look at tasks, cancel them, and start them again."""
 
 
 def _print_fields(fields: Mapping[str, object], prefix: str = "") -> None:
@@ -419,6 +419,33 @@ def task_get(dsn: str, id: int) -> None:
 
     async def operation(client: Client) -> None:
         _print_fields({**asdict(await client.get_task(id)), "token": None})  # it is a secret
+
+    _operate(dsn, operation)
+
+
+@task.command("cancel")
+@click.argument("id", type=integer)
+@_dsn
+def task_cancel(dsn: str, id: int) -> None:
+    """Cancel the queued task ID at once, or ask the running one to stop."""
+
+    async def operation(client: Client) -> None:
+        state = await client.cancel(id)
+        is_running = state is State.RUNNING
+        click.echo(f"task {id} " + ("is asked to stop" if is_running else "is cancelled"))
+
+    _operate(dsn, operation)
+
+
+@task.command("requeue")
+@click.argument("id", type=integer)
+@_dsn
+def task_requeue(dsn: str, id: int) -> None:
+    """Start the failed or cancelled task ID once more, now and without retries."""
+
+    async def operation(client: Client) -> None:
+        await client.requeue(id)
+        click.echo(f"task {id} is queued")
 
     _operate(dsn, operation)
 
