@@ -212,7 +212,7 @@ async def test_lost_claim_response_releases_orphans_without_using_an_attempt(
 ):
 
     await client.store.publish_types(conn, [sleep_task.spec])
-    ids = [await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False) for _ in range(5)]
+    ids = [await client.store.enqueue(conn, NewTask("sleep", "{}")) for _ in range(5)]
     original_claim, original_release = client.store.claim, client.store.release_claim
     lost, released = [], []
 
@@ -246,7 +246,7 @@ async def test_the_release_of_a_claim_takes_only_its_own_tasks(client, conn):
 
     await client.store.publish_types(conn, [sleep_task.spec])
     for _ in range(3):
-        await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
+        await client.store.enqueue(conn, NewTask("sleep", "{}"))
 
     async def claim(count, token):
         return (await client.store.claim(conn, ["sleep"], "one", 30, count, token=token)).tasks
@@ -470,7 +470,7 @@ async def test_a_cancelled_application_leaves_a_silent_connection(client, conn, 
 
 
 async def test_a_feed_reports_a_silent_connection(client):
-    limits = {"statement_timeout_s": 0.5, "connect_timeout_s": 1.0, "poll_interval_s": 0.1}
+    limits = {"statement_timeout_s": 0.5, "connect_timeout_s": 1.0}
 
     async def consume(remote, links):
         async with remote.subscribe("feed") as feed:
@@ -533,14 +533,17 @@ async def test_all_types_are_published_in_one_round_trip(client):
 
 
 async def test_hints_come_again_after_their_connection_fell_silent(client, conn, monkeypatch):
-    monkeypatch.setattr(hints, "_SEND_LIMIT_S", 0.5)
+    """The hint on the silent connection is lost, the next one finds that out."""
+    monkeypatch.setattr(hints, "_ANSWER_LIMIT_S", 0.5)
     await conn.execute("LISTEN fronta_wake")
     async with _relay(client.settings.dsn) as (relayed, links), Client(relayed) as remote:
         await remote.enqueue(sleep_task, In())
-        assert [n.payload async for n in conn.notifies(timeout=10, stop_after=1)] == ["sleep"]
+        assert [n.payload async for n in conn.notifies(timeout=10, stop_after=1)] == ["task:sleep"]
         list(links.values())[-1].clear()  # it connected last
-        await remote.enqueue(sleep_task, In())
-        assert [n.payload async for n in conn.notifies(timeout=10, stop_after=1)] == ["sleep"]
+        for _ in range(2):
+            await remote.enqueue(sleep_task, In())
+            await asyncio.sleep(0.02)
+        assert [n.payload async for n in conn.notifies(timeout=10, stop_after=1)] == ["task:sleep"]
 
 
 async def test_workers_forked_from_one_application_have_their_own_identity(client, conn, settings):

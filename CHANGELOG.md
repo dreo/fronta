@@ -38,6 +38,8 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   `invalid_result`, `timeout`, `shutdown`, `worker_lost` or `cancelled`. It is in `get_task`,
   `list_tasks`, events, REST, MCP, the dashboard and the column `fronta.tasks.reason`.
 - The settings `FRONTA_ATTEMPT_TIMEOUT_S` (3600) and `FRONTA_BACKOFF_S` (1) of the worker.
+- Scheduled tasks, retries and the tasks of a rate start on time: a worker sleeps exactly until the next
+  of them. Before, it looked once per second. Several workers use all of a slow rate.
 
 ### Fixed
 
@@ -83,8 +85,17 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - Workers, servers and subscriptions refuse a database whose schema version differs from their
   release, older or newer. A 0.5.0 database passed the 0.6 check and failed later.
 
+- A commit of the application never waits for Fronta. `client.bind(conn)` sends no NOTIFY in your
+  transaction any more: it made all commits of the server wait for one lock. The client wakes the
+  workers from its own connection some milliseconds after your commit.
+- A worker whose listener lost its connection looks for tasks as soon as it is back, and notices a
+  listener connection that fell silent.
+
 ### Changed
 
+- `client.bind(conn)` needs an open client, on the event loop that opened it. Before, it needed none.
+- Workers listen on one channel, `fronta_wake`, with payloads such as `task:<type>`. The channels
+  `fronta_limit` and `fronta_cancel` are gone.
 - `fronta db init` refuses a database that belongs to any other release, older or newer.
 - A shutdown uses an attempt of each task that it stops after the grace period: without an attempt
   left, the task is `failed` with the reason `shutdown`. Before, it always went back to the queue. A
@@ -103,6 +114,7 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 
 ### Removed
 
+- `FRONTA_POLL_INTERVAL_S`. A worker looks once per second in case a hint got lost; nothing else polls.
 - The global functions and the calls that took a connection:
 
   | Before | Now |

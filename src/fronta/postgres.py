@@ -34,7 +34,7 @@ from fronta.errors import (
     ResultSerializationError,
     TaskNotFound,
 )
-from fronta.hints import CHANNELS, Hints
+from fronta.hints import CHANNEL, FEED_CHANNEL, Hints, parse
 from fronta.model import (
     Applied,
     Claim,
@@ -75,7 +75,11 @@ _OTHER_SCHEMA = (
 )
 """There is no migration."""
 
+_CLAIM_DEADLINE_S = 1.0
+"""Then a claim returns what it has and asks for another look."""
 _LISTEN_RETRY_S = 1.0
+_LISTEN_CHECK_S = 10.0
+"""A connection that fell silent hears nothing more, so the listener asks for an answer."""
 _BACKFILL_CHUNK = 5_000
 _BACKFILL_POLL_S = 0.25
 _BACKFILL_WARN_S = 5.0
@@ -146,9 +150,6 @@ ON CONFLICT (type, key) WHERE key IS NOT NULL AND state IN ('queued', 'running')
 RETURNING id, type, state, attempt, reason
 """)
 _ENQUEUE = _with_events(_INSERT, "id")
-_ENQUEUE_AND_NOTIFY = _with_events(  # one statement: both or nothing, also in autocommit mode
-    _INSERT, "id, pg_notify('fronta_wake', type), pg_notify('fronta_feed', 'queued')"
-)
 
 _FIND_ACTIVE_BY_KEY = sql.SQL("""
 SELECT id FROM fronta.tasks
@@ -471,6 +472,31 @@ _PRIORITIES = """priorities(priority) AS (
         ORDER BY t.priority DESC LIMIT 1)
     FROM priorities p WHERE p.priority IS NOT NULL)"""
 
+# One index step for each priority of each type, as in a claim: to the first task later than
+# `since`, or, while the limit of the type has no token, to its first task at all. A limit without a
+# free slot is left out: the end of a running task gives a hint.
+_NEXT_WAKE = sql.SQL("""
+SELECT extract(epoch FROM min(x.at) - clock_timestamp())::float8
+FROM (SELECT now() - make_interval(secs => %(since_s)s::float8) AS at) since,
+    fronta.task_types ty LEFT JOIN fronta.limits l ON l.name = ty.limit_name
+    CROSS JOIN LATERAL (
+        SELECT coalesce(l.empty_at + make_interval(secs => l.per_s / l.rate), '-infinity') AS at
+    ) token
+    CROSS JOIN LATERAL (
+        WITH RECURSIVE {priorities}
+        SELECT greatest(t.run_at, token.at) AS at FROM priorities p CROSS JOIN LATERAL (
+            SELECT t.run_at FROM fronta.tasks t
+            WHERE t.type = ty.name AND t.priority = p.priority AND t.state = 'queued'
+                AND NOT t.parked
+                AND t.run_at > CASE WHEN token.at > since.at THEN '-infinity' ELSE since.at END
+            ORDER BY t.run_at, t.id LIMIT 1
+        ) t
+    ) x
+WHERE ty.name = ANY(%(types)s::text[]) AND NOT ty.paused
+    AND (ty.limit_name IS NULL OR l.name IS NOT NULL)
+    AND (l.running IS NULL OR fronta.free_slots(l) > 0)
+""").format(priorities=sql.SQL(_PRIORITIES))
+
 
 def schema_sql() -> str:
     """The complete DDL. It can run again on a database that has this version."""
@@ -536,6 +562,11 @@ class PostgresStore:
             "application_name": name,
         }
 
+    def _hint_kwargs(self) -> dict[str, Any]:
+        kwargs = self._connection_kwargs("fronta-hints", 5)
+        kwargs["options"] += " -c synchronous_commit=off"
+        return {**kwargs, "client_encoding": "utf8"}
+
     def _pool(
         self, name: str, max_size: int, timeout_s: float | None = None
     ) -> AsyncConnectionPool[Any]:
@@ -582,7 +613,7 @@ class PostgresStore:
             # never holds a transaction needs no connection for it.
             self._pool("fronta-transaction", settings.pool_size),
             self._pool("fronta-renewal", 1, settings.renew_timeout_s),
-            Hints(self._dsn, self._connection_kwargs("fronta-hints", 5)),
+            Hints(self._dsn, self._hint_kwargs()),
         )
 
     async def close(self, *, immediate: bool = False) -> None:
@@ -664,34 +695,40 @@ class PostgresStore:
             raise TypeError(msg)
         return conn
 
+    def in_transaction(self, conn: Conn) -> bool:
+        info = conn.info
+        return (
+            info.pipeline_status is not PipelineStatus.OFF  # its commit waits for the end
+            or info.transaction_status not in (TransactionStatus.IDLE, TransactionStatus.UNKNOWN)
+        )
+
     # ------------------------------------------------------------------ hints
 
     def wake(self, hints: Iterable[Hint]) -> None:
-        if self._open is not None:  # closed after a commit: polling finds the rows
-            self._open.hints.add(hints)
+        if self._open is not None:  # closed after a commit: the workers look themselves
+            self._open.hints.send(hints)
 
     async def listen(self, on_hint: Callable[[Hint], None]) -> None:
-        kinds: dict[str, Literal["task", "limit", "cancel"]] = {
-            CHANNELS["task"]: "task",
-            CHANNELS["limit"]: "limit",
-            CHANNELS["cancel"]: "cancel",
-        }
+        listen = sql.SQL("LISTEN {}").format(sql.Identifier(CHANNEL))
         while True:
             try:
                 async with await self._connect("fronta-listener") as conn:
-                    for channel in kinds:
-                        await conn.execute(sql.SQL("LISTEN {}").format(sql.Identifier(channel)))
+                    with AnswerLimit(conn, self.settings.connect_timeout_s):
+                        await conn.execute(listen)
                     log.info("listening for notifications")
+                    on_hint(Hint("missed", ""))
                     while True:
-                        async for notice in conn.notifies(timeout=self.settings.poll_interval_s):
-                            on_hint(Hint(kinds[notice.channel], notice.payload))
+                        async for notice in conn.notifies(timeout=_LISTEN_CHECK_S):
+                            on_hint(parse(notice.payload))
+                        with AnswerLimit(conn, self.settings.connect_timeout_s):
+                            await conn.execute("SELECT 1")
             except (psycopg.Error, OSError) as exc:
                 log.warning("listener lost the connection (%s); reconnecting", exc)
                 await asyncio.sleep(_LISTEN_RETRY_S)
 
     # ------------------------------------------------------------------ tasks
 
-    async def enqueue(self, conn: Conn, task: NewTask, *, notify: bool) -> int:
+    async def enqueue(self, conn: Conn, task: NewTask) -> int:
         params = {
             "type": task.type,
             "priority": task.priority,
@@ -706,7 +743,7 @@ class PostgresStore:
         cur = conn.cursor(row_factory=tuple_row)  # not the caller's: it may fail on our columns
         while True:
             try:
-                await cur.execute(_ENQUEUE_AND_NOTIFY if notify else _ENQUEUE, params)
+                await cur.execute(_ENQUEUE, params)
             except psycopg.DataError as exc:  # backstop: the codec lets only known values pass
                 msg = f"the database refused a value of {task.type!r}: {exc}"
                 raise InvalidInput(msg) from exc
@@ -737,7 +774,7 @@ class PostgresStore:
             "types": types,
             "worker": worker,
             "lease_s": lease_s,
-            "deadline_s": self.settings.poll_interval_s,
+            "deadline_s": _CLAIM_DEADLINE_S,
             "count": count,
             "token": token or uuid4(),
         }
@@ -746,6 +783,12 @@ class PostgresStore:
             rows = await cur.fetchall()
         again = bool(rows) and rows[-1]["id"] is None
         return Claim([_task(rec) for rec in (rows[:-1] if again else rows)], again)
+
+    async def next_wake(self, conn: Conn, types: list[str], since_s: float) -> float | None:
+        cur = await conn.execute(_NEXT_WAKE, {"types": types, "since_s": since_s})
+        row = await cur.fetchone()
+        assert row is not None  # noqa: S101  # an aggregate always returns a row
+        return row[0]  # type: ignore[no-any-return]
 
     async def complete(self, conn: Conn, completions: list[Completion]) -> list[Applied]:
         if len(completions) > 256 or len({c.id for c in completions}) != len(completions):  # noqa: PLR2004
@@ -949,7 +992,7 @@ class PostgresStore:
         _ = self._connections  # like every other operation, only on an open client
         async with await self._connect("fronta-feed") as conn:
             await self.check_schema(conn)
-            await conn.execute("LISTEN fronta_feed")
+            await conn.execute(sql.SQL("LISTEN {}").format(sql.Identifier(FEED_CHANNEL)))
             yield conn
 
     async def register(

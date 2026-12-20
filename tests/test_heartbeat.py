@@ -103,7 +103,7 @@ async def test_renewal_batches_fence_each_row_and_report_cancellation(client, co
 
     await client.store.publish_types(conn, [sleep_task.spec])
     for _ in range(3):
-        await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
+        await client.store.enqueue(conn, NewTask("sleep", "{}"))
     rows = (
         await client.store.claim(conn, types=["sleep"], worker="batch", lease_s=30, count=3)
     ).tasks
@@ -122,7 +122,7 @@ async def test_expired_attempt_does_not_consume_healthy_renewal_budget(
 ):
     await client.store.publish_types(conn, [sleep_task.spec])
     for _ in range(2):
-        await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
+        await client.store.enqueue(conn, NewTask("sleep", "{}"))
     rows = (await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=2)).tasks
     worker = Worker(client, [sleep_task])
     expired, healthy = [Attempt(worker, row) for row in rows]
@@ -149,7 +149,7 @@ async def test_renewal_loop_splits_more_than_one_thousand_attempts_oldest_first(
     await client.store.publish_types(conn, [sleep_task.spec])
     async with conn.transaction():
         for _ in range(1001):
-            await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
+            await client.store.enqueue(conn, NewTask("sleep", "{}"))
     rows = []
     while len(rows) < 1001:
         rows.extend(
@@ -198,8 +198,7 @@ async def test_many_running_tasks_share_renewal_statements(
     monkeypatch.setattr(wide.store, "renew", heartbeat)
     await client.store.publish_types(conn, [sleep_task.spec])
     ids = [
-        await client.store.enqueue(conn, NewTask("sleep", '{"sleep_s":1.5}'), notify=False)
-        for _ in range(120)
+        await client.store.enqueue(conn, NewTask("sleep", '{"sleep_s":1.5}')) for _ in range(120)
     ]
     async with run_worker(Worker(wide, [sleep_task])):
 

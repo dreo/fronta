@@ -52,7 +52,6 @@ async def main():
             dsn=os.environ["FRONTA_DSN"],
             pool_size=config.get("pool", 4),
             concurrency=config.get("concurrency", 10),
-            poll_interval_s=config.get("poll_s", 1),
             heartbeat_s=config.get("heartbeat_s", 10),
             lease_s=config.get("lease_s", 30),
             reaper_interval_s=config.get("reaper_interval_s", 15),

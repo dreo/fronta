@@ -38,7 +38,6 @@ FAST = {
     "heartbeat_s": 0.2,
     "lease_s": 1.0,
     "reaper_interval_s": 0.5,
-    "poll_interval_s": 0.2,
     "grace_s": 1.0,
     "kill_timeout_s": 2.0,
     "concurrency": 5,

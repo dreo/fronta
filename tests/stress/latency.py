@@ -5,8 +5,6 @@ from __future__ import annotations
 import asyncio
 import time
 
-import psycopg
-
 from fronta import Client, Worker, task
 from fronta.hints import Hints
 from tests.conftest import running, running_all
@@ -72,7 +70,7 @@ async def idle_polling(definition, dsn):
 async def measure(_conn, dsn, repetitions):  # noqa: PLR0915  # linear measurement procedure
     client = Client(dsn)
     completed, received, last_ids = {}, {}, set()
-    completion, send = client.store.complete, Hints._send
+    completion, send = client.store.complete, Hints.send
     finished = asyncio.Event()
     entered, cancelled = asyncio.Event(), asyncio.Event()
 
@@ -102,9 +100,6 @@ async def measure(_conn, dsn, repetitions):  # noqa: PLR0915  # linear measureme
             cancelled.set()
             raise
 
-    async def broken_send(*_args, **_kwargs):
-        raise psycopg.OperationalError("latency test: hints disconnected")
-
     async def consume(feed):
         async for batch in feed:
             stamp = time.monotonic()
@@ -120,7 +115,7 @@ async def measure(_conn, dsn, repetitions):  # noqa: PLR0915  # linear measureme
             consumer = asyncio.create_task(consume(feed))
             try:
                 for broken in (False, True):
-                    Hints._send = broken_send if broken else send
+                    Hints.send = (lambda *_: None) if broken else send
                     durations = []
                     for _ in range(int(repetitions)):
                         finished.clear()
@@ -137,7 +132,7 @@ async def measure(_conn, dsn, repetitions):  # noqa: PLR0915  # linear measureme
                         upper = [received[i] - start for i, (start, _) in completed.items()]
                         lower = [received[i] - end for i, (_, end) in completed.items()]
                         feed_bounds = {"upper": percentiles(upper), "lower": percentiles(lower)}
-                Hints._send = send
+                Hints.send = send
                 await asyncio.sleep(1)  # the last hints of the chains go out
                 for _ in range(int(repetitions)):
                     entered.clear()
@@ -153,7 +148,7 @@ async def measure(_conn, dsn, repetitions):  # noqa: PLR0915  # linear measureme
                 consumer.cancel()
                 await asyncio.gather(consumer, return_exceptions=True)
     finally:
-        client.store.complete, Hints._send = completion, send
+        client.store.complete, Hints.send = completion, send
     result = {
         "chains": chains,
         "feed_commit_latency_bounds": feed_bounds,

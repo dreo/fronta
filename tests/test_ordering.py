@@ -15,10 +15,7 @@ from tests.workers import sleep_task
 async def setup(client, conn, n=1, retries=2):
     """Publish, enqueue `n` tasks and claim them all."""
     await client.store.publish_types(conn, [sleep_task.spec])
-    ids = [
-        await client.store.enqueue(conn, NewTask("sleep", "{}", retries), notify=False)
-        for _ in range(n)
-    ]
+    ids = [await client.store.enqueue(conn, NewTask("sleep", "{}", retries)) for _ in range(n)]
     rows = [
         (
             (await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=1)).tasks

@@ -242,7 +242,7 @@ async def test_term_ignoring_setsid_tree_is_killed_after_the_grace_period_on_tim
     client, conn, dsn, settings, run_worker
 ):
     async with run_worker(Worker(impatient(dsn), [hostile_proc])):
-        task_id = await client.store.enqueue(conn, _new_task(hostile_proc, In()), notify=False)
+        task_id = await client.store.enqueue(conn, _new_task(hostile_proc, In()))
         await wait_until(lambda: _state(client, task_id, State.RUNNING))
         await wait_until(lambda: _marked(task_id), timeout=10)
         started = time.monotonic()
@@ -264,7 +264,7 @@ async def test_term_ignoring_tree_is_killed_on_cancel_and_the_task_is_cancelled(
         sandbox=Sandbox(max_pids=20),
     )
     async with run_worker(Worker(client, [stubborn])):
-        task_id = await client.store.enqueue(conn, _new_task(stubborn, In()), notify=False)
+        task_id = await client.store.enqueue(conn, _new_task(stubborn, In()))
         await wait_until(lambda: _state(client, task_id, State.RUNNING))
         await wait_until(lambda: _marked(task_id), timeout=10)
         assert await client.store.request_cancel(conn, task_id) is State.RUNNING
@@ -311,7 +311,7 @@ async def test_cooperative_process_gets_sigterm_and_exits_in_time(
 ):
     polite = script("polite", "trap 'echo bye; exit 0' TERM; sleep 600 & wait")
     async with run_worker(Worker(client, [polite])):
-        task_id = await client.store.enqueue(conn, _new_task(polite, In()), notify=False)
+        task_id = await client.store.enqueue(conn, _new_task(polite, In()))
         await wait_until(lambda: _state(client, task_id, State.RUNNING))
         await wait_until(lambda: _marked(task_id), timeout=10)
         with threads():
@@ -324,7 +324,7 @@ async def test_cooperative_process_gets_sigterm_and_exits_in_time(
 
 async def test_sigkill_of_the_worker_leaves_no_sandboxed_process(client, conn, settings):
     await client.store.publish_types(conn, [long_proc.spec])
-    task_id = await client.store.enqueue(conn, _new_task(long_proc, In()), notify=False)
+    task_id = await client.store.enqueue(conn, _new_task(long_proc, In()))
     proc = spawn_worker("tests.subworkers:sandbox_crash_worker", worker_env(settings))
     try:
         await wait_until(lambda: _state(client, task_id, State.RUNNING), timeout=20)
@@ -384,7 +384,7 @@ async def test_a_stop_during_the_sandbox_spawn_leaves_nothing_behind(
     wrapper.chmod(0o755)
     lazy = script("lazy", "sleep 600")
     async with run_worker(Worker(impatient(dsn, bwrap_path=str(wrapper)), [lazy])):
-        task_id = await client.store.enqueue(conn, _new_task(lazy, In()), notify=False)
+        task_id = await client.store.enqueue(conn, _new_task(lazy, In()))
         await wait_until(lambda: _state(client, task_id, State.FAILED), timeout=30)
     assert (await client.get_task(task_id)).reason is Reason.TIMEOUT
     assert marked(task_id) == []
@@ -401,7 +401,7 @@ async def test_a_failing_graceful_stop_still_ends_in_a_verified_kill(
     monkeypatch.setattr(sandbox, "signal_marked", broken)
     stubborn = script("stubborn2", "trap '' TERM; sleep 600")
     async with run_worker(Worker(client, [stubborn])):
-        task_id = await client.store.enqueue(conn, _new_task(stubborn, In()), notify=False)
+        task_id = await client.store.enqueue(conn, _new_task(stubborn, In()))
         await wait_until(lambda: _state(client, task_id, State.RUNNING))
         await wait_until(lambda: _marked(task_id), timeout=10)
         assert await client.store.request_cancel(conn, task_id) is State.RUNNING
@@ -515,7 +515,7 @@ async def test_a_runner_that_crashes_after_the_spawn_does_not_leak_the_sandbox(
     monkeypatch.setattr(sandbox.SandboxProcess, "run", crash)
     sleeper = script("sleeper2", "sleep 600")
     async with run_worker(Worker(client, [sleeper])):
-        task_id = await client.store.enqueue(conn, _new_task(sleeper, In()), notify=False)
+        task_id = await client.store.enqueue(conn, _new_task(sleeper, In()))
         await wait_until(lambda: _state(client, task_id, State.FAILED), timeout=30)
         assert marked(task_id) == []
     row = await client.get_task(task_id)
@@ -552,7 +552,7 @@ async def test_a_crashed_runner_has_its_sandbox_killed_before_the_outcome_is_wri
     monkeypatch.setattr(worker_module, "_TRANSITION_RETRY_MAX_S", 0.1)
     sleeper = script("sleeper3", "sleep 600")
     async with run_worker(Worker(client, [sleeper])):
-        task_id = await client.store.enqueue(conn, _new_task(sleeper, In()), notify=False)
+        task_id = await client.store.enqueue(conn, _new_task(sleeper, In()))
         await wait_until(lambda: _calls_at_least(gate, 3), timeout=15)  # the transition is retrying
         assert marked(task_id) == []  # ... and the sandbox is already dead
         gate["open"] = True
@@ -596,7 +596,7 @@ async def test_an_unverified_kill_blocks_the_outcome_until_the_sandbox_is_verifi
     monkeypatch.setattr(worker_client.store, "complete", counting_fail)
     lingering = script("lingering", "trap '' TERM; sleep 600")
     async with run_worker(Worker(worker_client, [lingering])):
-        task_id = await client.store.enqueue(conn, _new_task(lingering, In()), notify=False)
+        task_id = await client.store.enqueue(conn, _new_task(lingering, In()))
         await wait_until(lambda: _state(client, task_id, State.FAILED), timeout=40)
     assert state["refusals"] == 0
     assert state["alive_at_refusal"] == [(True, 0)] * 3  # alive each time, outcome not yet written
@@ -621,7 +621,7 @@ async def test_kill_errors_never_spin_the_event_loop(client, conn, dsn, run_work
     monkeypatch.setattr(sandbox.SandboxProcess, "kill", failing_kill)
     stubborn = script("stubborn3", "trap '' TERM; sleep 600")
     async with run_worker(Worker(impatient(dsn), [stubborn])):
-        task_id = await client.store.enqueue(conn, _new_task(stubborn, In()), notify=False)
+        task_id = await client.store.enqueue(conn, _new_task(stubborn, In()))
         await wait_until(lambda: _state(client, task_id, State.FAILED), timeout=40)
     assert state["errors"] == 0
     assert leftover_sandboxes() == []

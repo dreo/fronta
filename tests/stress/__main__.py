@@ -318,7 +318,7 @@ def worker_metrics(files, start, end):
 
 async def wake(conn, definitions):
     await conn.execute(
-        "SELECT pg_notify('fronta_wake', name) FROM unnest(%s::text[]) AS name",
+        "SELECT pg_notify('fronta_wake', 'task:' || name) FROM unnest(%s::text[]) AS name",
         ([d.name for d in definitions],),
     )
 

@@ -119,7 +119,7 @@ async def test_init_applies_the_measured_index_design(conn):
 
 async def test_heartbeats_are_heap_only_updates(client, conn):
     await client.store.publish_types(conn, [sleep_task.spec])
-    await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
+    await client.store.enqueue(conn, NewTask("sleep", "{}"))
     [row] = (await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=1)).tasks
     await conn.execute("SELECT pg_stat_reset()")
     lease = (row.id, row.token)

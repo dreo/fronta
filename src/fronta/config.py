@@ -16,8 +16,7 @@ def _split(value: str | None) -> list[str]:
 class Settings(BaseSettings):
     """Runtime settings. Durations are seconds; caps are UTF-8 bytes of the JSON encoding.
 
-    `dsn` is checked when a client opens, so `client.bind(conn)` on a connection of the application
-    needs no DSN at all.
+    `dsn` is checked when a client opens.
     """
 
     model_config = SettingsConfigDict(
@@ -33,7 +32,6 @@ class Settings(BaseSettings):
     lease_s: float = Field(30.0, gt=0, allow_inf_nan=False)
     heartbeat_s: float = Field(10.0, gt=0, allow_inf_nan=False)
     reaper_interval_s: float = Field(15.0, gt=0, allow_inf_nan=False)
-    poll_interval_s: float = Field(1.0, gt=0, allow_inf_nan=False)
     grace_s: float = Field(30.0, ge=0, allow_inf_nan=False)
     kill_timeout_s: float = Field(5.0, gt=0, allow_inf_nan=False)
 

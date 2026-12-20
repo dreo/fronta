@@ -134,10 +134,10 @@ class Hint(NamedTuple):
     """News after a commit. It can get lost, so it only makes somebody look at the rows earlier.
 
     The value is a task type, a limit, the id of a task with a cancel request, or a new state for
-    feeds.
+    feeds. `missed` has no value: earlier hints may be lost.
     """
 
-    kind: Literal["task", "limit", "cancel", "feed"]
+    kind: Literal["task", "limit", "cancel", "feed", "missed"]
     value: str
 
 

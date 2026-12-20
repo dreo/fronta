@@ -44,7 +44,7 @@ async def _remaining_lease(conn, task_id) -> float:
 async def test_a_claim_skips_a_locked_type_and_later_returns_a_full_lease(client, conn, dsn):
     await client.set_limit("service", running=2)
     await client.store.publish_types(conn, [limited_task.spec])
-    await client.store.enqueue(conn, NewTask("limited", "{}"), notify=False)
+    await client.store.enqueue(conn, NewTask("limited", "{}"))
     async with await psycopg.AsyncConnection.connect(dsn) as holder:
         await holder.execute(LOCK_TYPE_ROW)
         assert await asyncio.wait_for(
@@ -60,7 +60,7 @@ async def test_a_claim_skips_a_locked_type_and_later_returns_a_full_lease(client
 
 async def test_a_heartbeat_delayed_by_a_row_lock_carries_a_full_lease(client, conn, dsn):
     await client.store.publish_types(conn, [sleep_task.spec])
-    task_id = await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
+    task_id = await client.store.enqueue(conn, NewTask("sleep", "{}"))
     row = (
         (await client.store.claim(conn, types=["sleep"], worker="w", lease_s=2.0, count=1)).tasks
         or [None]
@@ -80,7 +80,7 @@ async def test_a_heartbeat_delayed_by_a_row_lock_carries_a_full_lease(client, co
 async def test_completion_locks_follow_renewal_id_order(client, conn, dsn, operation):
     await client.store.publish_types(conn, [sleep_task.spec])
     for _ in range(2):
-        await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
+        await client.store.enqueue(conn, NewTask("sleep", "{}"))
     rows = sorted(
         (await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=2)).tasks,
         key=lambda row: row.id,
@@ -303,7 +303,7 @@ async def batch_claims(client, conn, count=16, types=None):
 async def batch_seed(client, conn, definition=sleep_task, count=16):
     await client.store.publish_types(conn, [definition.spec])
     return [
-        await client.store.enqueue(conn, NewTask(definition.name, "{}", retries=1), notify=False)
+        await client.store.enqueue(conn, NewTask(definition.name, "{}", retries=1))
         for _ in range(count)
     ]
 
@@ -454,7 +454,7 @@ async def test_a_refused_result_inside_a_transaction_fails_only_its_own_task(cli
     rows = await batch_claims(client, conn)
     data = ["1", "1" + "0" * 140_000, "1"]
     async with client.store.long() as tx:
-        await client.store.enqueue(tx, NewTask("sleep", "{}"), notify=False)
+        await client.store.enqueue(tx, NewTask("sleep", "{}"))
         applied = await client.store.complete(
             tx,
             [completion(r, "succeed", d) for r, d in zip(rows, data, strict=True)],
@@ -513,8 +513,7 @@ async def test_batched_retry_events_and_attempts(client, conn, run_worker):
 
     await client.store.publish_types(conn, [retry.spec])
     ids = [
-        await client.store.enqueue(conn, NewTask(retry.name, "{}", retries=1), notify=False)
-        for _ in range(100)
+        await client.store.enqueue(conn, NewTask(retry.name, "{}", retries=1)) for _ in range(100)
     ]
     async with run_worker(Worker(client, [retry])):
         await wait_until(lambda: batch_all_done(conn, ids), timeout=20)
@@ -538,9 +537,7 @@ async def test_batch_cap_never_reserves_more_than_free_worker_slots(client, conn
             active -= 1
 
     await client.store.publish_types(conn, [handler.spec])
-    ids = [
-        await client.store.enqueue(conn, NewTask("slots", "{}"), notify=False) for _ in range(100)
-    ]
+    ids = [await client.store.enqueue(conn, NewTask("slots", "{}")) for _ in range(100)]
     worker = Worker(client, [handler])
     async with run_worker(worker):
         await wait_until(lambda: batch_all_done(conn, ids), timeout=10)
@@ -579,30 +576,45 @@ async def test_sparse_completion_writes_immediately_and_coalesces_inflight_sibli
 
 
 @pytest.mark.parametrize("jitter", [0.8, 1, 1.2])
-async def test_poll_backoff_resets_on_dispatch_and_wake(settings, monkeypatch, jitter):
-
-    worker = Worker(
-        Client(settings=settings.model_copy(update={"poll_interval_s": 0.2})), [sleep_task]
-    )
-    waits = []
-    claims = 0
+async def test_the_pauses_between_the_looks_of_a_worker(settings, monkeypatch, jitter):
+    worker = Worker(Client(settings=settings), [sleep_task])
+    steps = [  # when the next task can start, and the pause
+        *((None, pause * jitter) for pause in (0.05, 0.1, 0.2, 0.4, 1, 1)),
+        # Exact, but at least 10 ms. Each time in vain doubles this, because others are faster.
+        *((0, pause) for pause in (0.01, 0.02, 0.04, 0.08, 0.16, 0.2, 0.2)),
+        (0.5, 0.5),  # a single time stays exact
+        "task",
+        (0, 0.01),
+        (5, 0.05 * jitter),
+        (5, 0.1 * jitter),
+        "hint",
+        (5, 0.05 * jitter),
+    ]
+    pauses, expected = [], [step[1] for step in steps if isinstance(step, tuple)]
 
     async def claim(_types, _count):
-        nonlocal claims
-        claims += 1
-        return Claim([object()] if claims == 4 else [])
+        if steps[0] == "task":
+            del steps[0]
+            return Claim([object()])
+        return Claim([])
+
+    async def next_wake(_types, _looked):
+        return steps[0][0]
 
     async def wait(coro, timeout):
         coro.close()
-        waits.append(timeout)
-        if len(waits) == 6:
-            return True  # a hint resets the backoff
-        if len(waits) == 9:
+        pauses.append(timeout)
+        del steps[0]
+        if steps[:1] == ["hint"]:
+            del steps[0]
+            return True
+        if not steps:
             worker._stopping.set()
         raise TimeoutError
 
     monkeypatch.setattr(worker, "_claim_and_dispatch", claim)
+    monkeypatch.setattr(worker, "_next_wake", next_wake)
     monkeypatch.setattr(worker_module.random, "uniform", lambda _lo, _hi: jitter)
     monkeypatch.setattr(worker_module.asyncio, "wait_for", wait)
     await worker._claim_loop()
-    assert waits == [min(0.2, t * jitter) for t in [0.05, 0.1, 0.2, 0.05, 0.1, 0.2, 0.05, 0.1, 0.2]]
+    assert pauses == pytest.approx(expected)

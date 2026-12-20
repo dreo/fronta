@@ -219,10 +219,7 @@ async def _chunks(total, size=65536):
 
 @pytest.mark.usefixtures("published")
 async def test_list_returns_summaries_with_keyset_pagination_and_filters(client, api, conn):
-    ids = [
-        await client.store.enqueue(conn, NewTask("sleep", "{}", key=f"k{i}"), notify=False)
-        for i in range(7)
-    ]
+    ids = [await client.store.enqueue(conn, NewTask("sleep", "{}", key=f"k{i}")) for i in range(7)]
     page = await api.get("/tasks")
     assert page.status_code == 200
     body = page.json()

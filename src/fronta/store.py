@@ -73,21 +73,24 @@ class Store[TxT](Protocol):
     def join(self, conn: Any) -> TxT:  # noqa: ANN401  # the driver connection of the application
         """The handle of a connection of the application, which owns the commit."""
 
+    def in_transaction(self, tx: TxT) -> bool:
+        """Whether a transaction is open on a handle of `join()`. Asks only local values."""
+
     # ------------------------------------------------------------------ hints
 
     def wake(self, hints: Iterable[Hint]) -> None:
         """Tell the other processes after a commit. Never blocks and never fails."""
 
     async def listen(self, on_hint: Callable[[Hint], None]) -> None:
-        """Pass on the hints of all processes, except `feed`, until cancelled; survive outages."""
+        """Pass on the hints of all processes, except `feed`, until cancelled; survive outages.
+
+        A hint of the kind `missed` comes whenever it starts to hear them.
+        """
 
     # ------------------------------------------------------------------ tasks
 
-    async def enqueue(self, tx: TxT, task: NewTask, *, notify: bool) -> int:
-        """Insert a queued task, or return the active task with the same type and key.
-
-        `notify`: the application owns the commit, so the hints must be part of its transaction.
-        """
+    async def enqueue(self, tx: TxT, task: NewTask) -> int:
+        """Insert a queued task, or return the active task with the same type and key."""
 
     async def claim(  # noqa: PLR0913  # every argument is a distinct input of the claim
         self,
@@ -106,6 +109,13 @@ class Store[TxT](Protocol):
 
         `token` fences all attempts of this claim and must be new for each one. A caller that makes
         it can give the tasks back if the answer gets lost.
+        """
+
+    async def next_wake(self, tx: TxT, types: list[str], since_s: float) -> float | None:
+        """Seconds until the next task of these types can start; None: no time is known.
+
+        Counts scheduled tasks, retries and the next token of a rate, also a time up to `since_s`
+        ago: a claim that began before it cannot have seen it. All else gives a hint.
         """
 
     async def complete(self, tx: TxT, completions: list[Completion]) -> list[Applied]:
