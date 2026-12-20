@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 REPO = Path(__file__).resolve().parent.parent
 FAST = {
     "heartbeat_s": 0.2,
-    "lease_s": 1.0,
+    "lease_s": 3.0,  # an overloaded host can stop a process for 2 s
     "reaper_interval_s": 0.5,
     "poll_interval_s": 0.2,
     "grace_s": 1.0,

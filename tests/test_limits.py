@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -437,12 +436,9 @@ async def _waiting(client, task_id):
 
 
 async def test_a_rate_holds_over_several_workers_and_is_used(client, conn, settings):
-    starts = []
-
     @task("call", input=In, limit="service")
     async def call(ctx, inp):
         del ctx, inp
-        starts.append(time.monotonic())
 
     await client.set_limit("service", rate=40, burst=4)
     await client.store.publish_types(conn, [call.spec])
@@ -450,10 +446,12 @@ async def test_a_rate_holds_over_several_workers_and_is_used(client, conn, setti
     fleet = [Worker(Client(settings=settings), [call]) for _ in range(4)]
     async with running_all(fleet):
         await wait_until(lambda: batch_all_done(conn, ids), timeout=15)
-    starts.sort()
+    # The limit counts the claims. A handler starts a little later, and not always equally late.
+    cur = await conn.execute("SELECT started_at FROM fronta.tasks ORDER BY started_at")
+    starts = [started_at.timestamp() for (started_at,) in await cur.fetchall()]
     for first, start in enumerate(starts):
         for n, later in enumerate(starts[first:], 1):
-            # 50 ms: a handler starts a little later than its task, and not always equally late.
+            # 50 ms: `started_at` is the begin of the claim, and the claim counts a little later.
             assert n <= 4 + 40 * (later - start + 0.05), (first, n, later - start)
     assert starts[-1] - starts[0] < 4  # 76 tasks after the burst need 1.9 s
 
