@@ -581,11 +581,11 @@ Delegate=yes
 The worker moves itself into the child `fronta-worker` of this cgroup and makes one more child for
 each sandbox. To try it in a terminal: `systemd-run --user --scope -p Delegate=yes fronta worker ...`.
 
-A single process that reaches `cpu_seconds` gets SIGXCPU (exit code 152). If it handles the signal, it has
-one more second before SIGKILL. A program can also end with this exit code itself, so the error then
-says only that it probably used too much CPU time.
+Without a cgroup, a process that reaches `cpu_seconds` gets SIGXCPU (exit code 152); if it handles the
+signal, it gets SIGKILL one second later. A program can also end with the exit code 152 itself, so
+the error says only that it probably used too much CPU time.
 
-For each process, `memory` also counts memory that the program reserves as writable and does not
+Without a cgroup, `memory` also counts memory that the program reserves as writable and does not
 use. Node.js with four or more worker threads needs a higher `memory`, or None, or a worker with its
 own cgroup; with the default it ends with `Failed to reserve virtual memory for CodeRange`. The error
 of the task cannot name this limit: the program itself reports that it gets no more memory.
