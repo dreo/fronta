@@ -705,9 +705,11 @@ async def test_many_slow_answers_are_not_one_silent_connection(client):
     async with (
         _relay(client.settings.dsn, hold) as (relayed, _links),
         Client(settings=Settings(dsn=relayed, **limits)) as remote,
+        remote.store.short() as conn,
     ):
         slow = True
-        await remote.unsubscribe("feed")
+        for _ in range(4):
+            await conn.execute("SELECT 1")
         slow = False
     assert answers >= 4
 
