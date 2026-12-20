@@ -45,7 +45,6 @@ async def test_graceful_signal_finishes_quick_attempts_and_stops_the_rest(
     assert finished.state is State.SUCCEEDED
     stopped = await client.get_task(slow)
     assert (stopped.state, stopped.reason, stopped.attempt) == (State.QUEUED, Reason.SHUTDOWN, 1)
-    assert stopped.token is None
     failed = await client.get_task(once)  # its handler ran: without retries it never starts again
     assert (failed.state, failed.reason, failed.attempt) == (State.FAILED, Reason.SHUTDOWN, 1)
     cur = await conn.execute("SELECT run_at <= now() FROM fronta.tasks WHERE id = %s", (slow,))
@@ -147,7 +146,6 @@ async def test_a_claim_that_lands_after_the_shutdown_signal_is_released_not_star
     row = await client.get_task(task_id)
     assert row.state is State.QUEUED
     assert row.attempt == 0  # given back: the handler never ran, so no attempt was used
-    assert row.token is None
     assert entered == []
 
 

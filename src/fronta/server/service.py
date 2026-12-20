@@ -21,11 +21,7 @@ _VALIDATOR_CACHE_SIZE = 128
 
 if TYPE_CHECKING:
     from fronta.client import Client
-    from fronta.model import LimitRow, RunRow, State, TaskRow, TaskTypeRow
-
-
-def task_to_dict(row: TaskRow) -> dict[str, Any]:
-    return {**asdict(row), "token": None}  # never expose the execution token
+    from fronta.model import LimitRow, RunRow, State, TaskTypeRow
 
 
 def _limit_to_dict(row: LimitRow) -> dict[str, Any]:

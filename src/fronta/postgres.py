@@ -102,7 +102,7 @@ class Backfill(TypedDict):
 
 _TASK_COLUMNS = (
     "id", "type", "state", "reason", "priority", "key", "limit_key", "input", "result",
-    "error", "progress", "attempt", "max_attempts", "token", "lease_until", "worker",
+    "error", "progress", "attempt", "max_attempts", "lease_until", "worker",
     "cancel_requested_at", "created_at", "run_at", "started_at", "finished_at", "metadata",
     "run_id", "workflow",
 )  # fmt: skip

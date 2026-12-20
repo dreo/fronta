@@ -58,7 +58,6 @@ async def test_cancelling_run_settles_a_running_attempt_before_the_client_closes
     await _cancelled(run, timeout=30)
     row = await client.get_task(task_id)
     assert (row.state, row.reason) == (State.QUEUED, Reason.SHUTDOWN)  # through the protocol
-    assert row.token is None
     assert worker.attempts == {}
     assert live_worker_tasks() == []
     with pytest.raises(RuntimeError, match="not open"):

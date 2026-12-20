@@ -173,6 +173,7 @@ class Decision(NamedTuple):
 
 class Question(NamedTuple):
     task: TaskRow
+    lease: tuple[int, UUID]
     decision: asyncio.Future[Decision]
 
     def decide(self, decision: Decision) -> None:
@@ -239,8 +240,8 @@ class Decisions:
 
     async def _ask(self, questions: list[Question]) -> bool:
         """All answers commit, or nothing. False: the class failed for one of several tasks."""
-        store, tasks = self.client.store, [question.task for question in questions]
-        name, run_id = tasks[0].workflow, tasks[0].run_id
+        store, first = self.client.store, questions[0].task
+        name, run_id = first.workflow, first.run_id
         assert name is not None and run_id is not None  # noqa: S101, PT018  # a gate needs a run
         limit = asyncio.timeout(self.settings.workflow_timeout_s)
         in_code = False
@@ -249,18 +250,18 @@ class Decisions:
                 locked = await store.lock_run(tx.conn, run_id)
                 answers: dict[int, Completion] = {}
                 if locked is None or locked[0].cancelled_at is not None:
-                    answers = {t.id: self._stop(t, "the run is cancelled") for t in tasks}
+                    answers = {q.task.id: self._stop(q, "the run is cancelled") for q in questions}
                 else:
                     ahead = max(timedelta(0), datetime.now(UTC) - locked[1])
                     in_code = True
                     async with Run(tx, locked[0], self.workflows[name])._block() as run:
-                        for task in tasks:
-                            answer = await self._answer(run, task, ahead)
+                        for question in questions:
+                            answer = await self._answer(run, question, ahead)
                             if answer is not None:
-                                answers[task.id] = answer
+                                answers[answer.id] = answer
                     in_code = False
                 renewed_at = time.monotonic()
-                leases = [_lease(task) for task in tasks if task.id not in answers]
+                leases = [q.lease for q in questions if q.task.id not in answers]
                 started: set[int] = set()
                 if leases:
                     started = await store.mark_started(tx.conn, leases, self.settings.lease_s)
@@ -307,29 +308,25 @@ class Decisions:
         questions[0].decide(Decision("postpone", error=error))
         return True
 
-    async def _answer(self, run: Run, task: TaskRow, ahead: timedelta) -> Completion | None:
+    async def _answer(self, run: Run, question: Question, ahead: timedelta) -> Completion | None:
         """None: the task starts. `ahead`: how far the clock here is ahead of the database."""
         if run.cancelled:  # by an answer before; its commit cancels all tasks
             return None
-        answer = await self.code.call(decide_start(self.workflows[run._row.workflow])(run, task))
+        decide = decide_start(self.workflows[run._row.workflow])
+        answer = await self.code.call(decide(run, question.task))
         if answer is None:
             return None
         if isinstance(answer, Stop):
-            return self._stop(task, answer.reason)
+            return self._stop(question, answer.reason)
         if isinstance(answer, RunAt):
             # The time must have passed on both clocks. `now + 1 s` of a clock that is behind has
             # passed for the database only.
             if answer.time <= datetime.now(UTC) - ahead:
                 return None
-            return Completion(*_lease(task), "postpone", run_at=answer.time)
+            return Completion(*question.lease, "postpone", run_at=answer.time)
         msg = f"decide_start must return None, RunAt or Stop, got {answer!r}"
         raise TypeError(msg)
 
-    def _stop(self, task: TaskRow, reason: str) -> Completion:
+    def _stop(self, question: Question, reason: str) -> Completion:
         message = codec.truncate({"message": codec.sanitize(reason)}, self.settings.error_cap)
-        return Completion(*_lease(task), "stop", Reason.STOPPED, codec.encode(message))
-
-
-def _lease(task: TaskRow) -> tuple[int, UUID]:
-    assert task.token is not None  # noqa: S101  # a claimed row always carries a token
-    return task.id, task.token
+        return Completion(*question.lease, "stop", Reason.STOPPED, codec.encode(message))

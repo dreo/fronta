@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import logging
+from dataclasses import asdict
 from typing import TYPE_CHECKING, Annotated, Any
 
 from mcp.server.mcpserver import MCPServer
@@ -14,7 +15,7 @@ from pydantic import Field
 
 from fronta.errors import FrontaError
 from fronta.model import JSON, State
-from fronta.server.service import UNAVAILABLE, first_line, parse_run_at, task_to_dict
+from fronta.server.service import UNAVAILABLE, first_line, parse_run_at
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -131,7 +132,7 @@ def make_mcp(service: Service, body_limit: int) -> tuple[MCPServer[Any], ASGIApp
         " attempt ended; `waiting`: why it cannot start now.",
     )
     async def get_task(id: Integer) -> dict[str, Any]:
-        return task_to_dict(await service.client.get_task(id))
+        return asdict(await service.client.get_task(id))
 
     @tool(name="list_tasks", description="Task summaries, newest first; keyset by `before`.")
     async def list_tasks(  # noqa: PLR0913  # the operation's parameters, as specified

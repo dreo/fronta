@@ -18,7 +18,7 @@ from fronta import Client, Reason, Settings, State, Worker, task
 from fronta import worker as worker_module
 from fronta.model import Claim, Completion, NewTask
 from fronta.worker import _Completions
-from tests.conftest import FAST, completion, settle, wait_until
+from tests.conftest import CLAIM_TOKEN, FAST, completion, settle, wait_until
 from tests.workers import In, limited_task, sleep_task
 
 LOCK_TYPE_ROW = "SELECT 1 FROM fronta.task_types WHERE name = 'limited' FOR UPDATE"
@@ -64,13 +64,17 @@ async def test_a_renewal_does_not_wait_for_a_locked_row(client, conn, dsn):
     await client.store.publish_types(conn, [sleep_task.spec])
     task_id = await client.store.enqueue(conn, NewTask("sleep", "{}"))
     row = (
-        (await client.store.claim(conn, types=["sleep"], worker="w", lease_s=2.0, count=1)).tasks
+        (
+            await client.store.claim(
+                conn, types=["sleep"], worker="w", lease_s=2.0, count=1, token=CLAIM_TOKEN
+            )
+        ).tasks
         or [None]
     )[0]
     assert row is not None
     async with await psycopg.AsyncConnection.connect(dsn) as holder:
         await holder.execute("SELECT 1 FROM fronta.tasks WHERE id = %s FOR UPDATE", (task_id,))
-        lease, lost = (task_id, row.token), (task_id, uuid4())
+        lease, lost = (task_id, CLAIM_TOKEN), (task_id, uuid4())
         async with asyncio.timeout(1):
             assert await client.store.renew(conn, [lease, lost], 60) == {lease: None}
         assert await _remaining_lease(conn, task_id) < 2
@@ -86,19 +90,23 @@ async def test_completion_locks_follow_renewal_id_order(client, conn, dsn, opera
     for _ in range(2):
         await client.store.enqueue(conn, NewTask("sleep", "{}"))
     rows = sorted(
-        (await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=2)).tasks,
+        (
+            await client.store.claim(
+                conn, types=["sleep"], worker="w", lease_s=30, count=2, token=CLAIM_TOKEN
+            )
+        ).tasks,
         key=lambda row: row.id,
     )
     low, high = rows
     async with await psycopg.AsyncConnection.connect(dsn) as holder:
         # Renewal creates a new row version before the completion's snapshot. The completion
         # must follow that version after waiting; targeting the new ctid would silently miss it.
-        lease = (low.id, low.token)
+        lease = (low.id, CLAIM_TOKEN)
         assert await client.store.renew(holder, [lease], 30) == {lease: False}
         write = asyncio.create_task(
             client.store.complete(conn, [completion(r, "succeed", "null") for r in rows[::-1]])
             if operation == "complete"
-            else client.store.release_claim(conn, low.token)
+            else client.store.release_claim(conn, CLAIM_TOKEN)
         )
         try:
 
@@ -299,9 +307,7 @@ async def test_a_handler_never_starts_with_an_old_lease_after_the_loop_was_block
 
 async def batch_claims(client, conn, count=16, types=None):
     return (
-        await client.store.claim(
-            conn, types=types or ["sleep"], worker="batch", lease_s=30, count=count
-        )
+        await client.store.claim(conn, types or ["sleep"], "batch", 30, count, token=CLAIM_TOKEN)
     ).tasks
 
 

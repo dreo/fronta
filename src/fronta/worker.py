@@ -139,15 +139,14 @@ class Attempt:
     """Controller of one claimed task from claim to its final transition."""
 
     def __init__(
-        self, worker: Worker[Any], row: TaskRow, *, claimed_at: float | None = None
+        self, worker: Worker[Any], row: TaskRow, token: UUID, *, claimed_at: float | None = None
     ) -> None:
         self.worker = worker
+        self.token = token
         self.decision: asyncio.Future[Decision] | None = None  # the answer of `decide_start`
         if row.started_at is None:
             row = replace(row, attempt=row.attempt + 1)  # what it will be when it starts
         self.row = row
-        assert row.token is not None  # noqa: S101  # a claimed row always carries a token
-        self.token = row.token
         self.cause: Reason | None = None  # why this worker stops it
         self.started = False  # user code ran, so the attempt counts
         self.lost = False  # the row belongs to the reaper or to a new attempt
@@ -949,7 +948,7 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
                 claim = await store.claim(
                     tx, types, self.worker_id, lease_s, count, workflows=workflows, token=token
                 )
-            attempts = [Attempt(self, row, claimed_at=claimed_at) for row in claim.tasks]
+            attempts = [Attempt(self, row, token, claimed_at=claimed_at) for row in claim.tasks]
             if attempts and not attempts[0].fresh:
                 log.warning("claim took %.1fs; renewing its leases", time.monotonic() - claimed_at)
                 await self._renew_attempts(attempts)
@@ -968,7 +967,7 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
             if row.started_at is None:  # it has a gate
                 assert self._decisions is not None  # noqa: S101  # the claim named its workflows
                 attempt.decision = asyncio.get_running_loop().create_future()
-                self._decisions.ask(Question(row, attempt.decision))
+                self._decisions.ask(Question(row, attempt.lease, attempt.decision))
         for attempt in attempts:
             self._start_attempt(attempt)
         if attempts:

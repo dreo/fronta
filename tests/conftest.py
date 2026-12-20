@@ -25,6 +25,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import httpx
 import psycopg
@@ -168,11 +169,15 @@ async def conn(dsn: str) -> AsyncIterator[Any]:
         yield c
 
 
-def completion(row, outcome, data=None) -> Completion:
+CLAIM_TOKEN = uuid4()
+"""For `store.claim(token=CLAIM_TOKEN)`, if the test also ends the attempts."""
+
+
+def completion(row, outcome, data=None, *, token=CLAIM_TOKEN) -> Completion:
     """What a worker reports for `row`: `outcome` is "succeed", "release" or a `Reason`."""
     if isinstance(outcome, Reason):
-        return Completion(row.id, row.token, "fail", outcome, data)
-    return Completion(row.id, row.token, outcome, data=data)
+        return Completion(row.id, token, "fail", outcome, data)
+    return Completion(row.id, token, outcome, data=data)
 
 
 async def settle(client, conn, row, outcome, data=None) -> State | None:

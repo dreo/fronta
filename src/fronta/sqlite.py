@@ -96,7 +96,6 @@ _PYTHON_VALUES: dict[str, Callable[[Any], Any]] = {
     **dict.fromkeys(("input_schema", "output_schema", "tags"), json.loads),
     **dict.fromkeys(("lease_until", "cancel_requested_at", "created_at", "run_at"), _time),
     **dict.fromkeys(("started_at", "finished_at", "updated_at"), _time),
-    "token": UUID,
     "state": State,
     "reason": Reason,
     "executor": Executor,

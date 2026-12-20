@@ -16,7 +16,7 @@ from psycopg import sql
 from fronta import Client, InvalidInput, Settings, State, Waiting, Worker, task
 from fronta.model import Claim, NewTask
 from tests import workers
-from tests.conftest import FAST, max_overlap, running_all, settle, wait_until
+from tests.conftest import CLAIM_TOKEN, FAST, max_overlap, running_all, settle, wait_until
 from tests.workers import In, Out, limited_task, sleep_task
 
 
@@ -215,7 +215,11 @@ async def test_reaping_a_holder_frees_its_share(client, conn):
 
 async def _claim(client, conn):
     return (
-        (await client.store.claim(conn, types=["limited"], worker="w", lease_s=30, count=1)).tasks
+        (
+            await client.store.claim(
+                conn, types=["limited"], worker="w", lease_s=30, count=1, token=CLAIM_TOKEN
+            )
+        ).tasks
         or [None]
     )[0]
 
@@ -223,10 +227,10 @@ async def _claim(client, conn):
 # Folded batch regressions
 
 
-async def batch_claims(client, conn, count=16, types=None):
+async def batch_claims(client, conn, count=16, types=None, token=None):
     return (
         await client.store.claim(
-            conn, types=types or ["sleep"], worker="batch", lease_s=30, count=count
+            conn, types=types or ["sleep"], worker="batch", lease_s=30, count=count, token=token
         )
     ).tasks
 
@@ -572,7 +576,7 @@ async def _seed_key(client, conn, n=6):
     await client.store.publish_types(conn, [limited_task.spec])
     for _ in range(n):
         await client.store.enqueue(conn, NewTask("limited", "{}", limit_key="k", retries=2))
-    [running] = await batch_claims(client, conn, types=["limited"])
+    [running] = await batch_claims(client, conn, types=["limited"], token=CLAIM_TOKEN)
     assert await batch_claims(client, conn, types=["limited"]) == []
     assert await _succeeded_and_parked(conn) == (0, n - 1)
     return running
@@ -612,7 +616,7 @@ async def test_two_completions_at_the_same_moment_return_two_tasks(client, conn,
     await client.store.publish_types(conn, [limited_task.spec])
     for _ in range(2):
         await client.enqueue(limited_task, In(), limit_key="k")
-    running = await batch_claims(client, conn, types=["limited"])
+    running = await batch_claims(client, conn, types=["limited"], token=CLAIM_TOKEN)
     waiting = await client.enqueue(limited_task, In(), limit_key="k")
     assert await batch_claims(client, conn, types=["limited"]) == []  # parks it
     new = await client.enqueue(limited_task, In(), limit_key="k", priority=1)
@@ -631,7 +635,7 @@ async def test_a_completion_during_the_check_returns_its_task(client, conn, dsn)
     await client.store.publish_types(conn, [limited_task.spec])
     for _ in range(2):
         await client.enqueue(limited_task, In(), limit_key="k")
-    running = await batch_claims(client, conn, types=["limited"])
+    running = await batch_claims(client, conn, types=["limited"], token=CLAIM_TOKEN)
     waiting = [await client.enqueue(limited_task, In(), limit_key="k") for _ in range(2)]
     assert await batch_claims(client, conn, types=["limited"]) == []  # parks them
     assert await settle(client, conn, running[0], "succeed") is State.SUCCEEDED

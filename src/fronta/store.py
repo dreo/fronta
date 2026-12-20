@@ -180,8 +180,8 @@ class Store[TxT](Protocol):
         not started: `started_at` is None, and `attempt` does not count this one before
         `mark_started`. However many tasks of other gates wait, the claim does not become slower.
 
-        `token` fences all attempts of this claim and must be new for each one. A caller that makes
-        it can give the tasks back if the answer gets lost.
+        `token` fences all attempts of this claim and must be new for each one. The rows do not have
+        it. A caller that makes it can also give the tasks back if the answer gets lost.
         """
 
     async def next_wake(

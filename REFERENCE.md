@@ -987,8 +987,7 @@ After a lost connection, each of them tries again at most about once per second.
 
 ## Security
 
-- **Database.** Inputs, results, progress and errors are in your database as JSON without encryption. The server and
-  the terminal never show the token of an attempt.
+- **Database.** Inputs, results, progress and errors are in your database as JSON without encryption.
 - **Server.** A token, and only the local host by default: [access](#server).
 - **Sandbox.** It holds a hostile program as far as the shared kernel does:
   [what it does not do](#what-the-sandbox-does-not-do).
