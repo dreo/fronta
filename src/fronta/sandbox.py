@@ -124,16 +124,10 @@ def is_worker_alive(worker: str) -> bool | None:
 
 
 class Pidfd:
-    """A process handle that a recycled pid can never alias.
-
-    `close()` while `wait_exit()` is in flight is deferred until the wait ends, so the descriptor
-    number can never be recycled under a registered reader.
-    """
+    """A process handle that a recycled pid can never alias."""
 
     def __init__(self, fd: int) -> None:
         self.fd = fd
-        self._waiting = False
-        self._close_requested = False
 
     @classmethod
     def open(cls, pid: int) -> Pidfd | None:
@@ -180,23 +174,20 @@ class Pidfd:
             if not exited.done():
                 exited.set_result(True)
 
-        self._waiting = True
-        loop.add_reader(self.fd, on_exit)
+        # An own descriptor for each wait: the event loop has one reader for a descriptor, but two
+        # can wait for the same death, and `close()` can come meanwhile.
+        fd = os.dup(self.fd)
+        loop.add_reader(fd, on_exit)
         try:
             await asyncio.wait_for(exited, timeout_s)
         except TimeoutError:
             return False
         finally:
-            loop.remove_reader(self.fd)
-            self._waiting = False
-            if self._close_requested:
-                self.close()
+            loop.remove_reader(fd)
+            os.close(fd)
         return True
 
     def close(self) -> None:
-        if self._waiting:
-            self._close_requested = True
-            return
         if self.fd >= 0:
             os.close(self.fd)
             self.fd = -1

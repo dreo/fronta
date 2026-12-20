@@ -179,6 +179,7 @@ class ProcessExecution:
             self._spawning = False
             self._spawned.set()
         if self._stopped:  # while the sandbox was prepared: the program never runs
+            # A controller that was cancelled twice does not come back to kill the sandbox.
             await self._proc.kill(self.kill_timeout_s)
             raise ProcessFailed({"type": "SandboxError", "message": "stopped before the start"})
         result = await self._proc.run(stdin, self.definition.sandbox.max_output)

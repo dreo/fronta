@@ -1,16 +1,20 @@
-"""Executor stop paths never block the event loop and stay bounded (portable: no sandbox)."""
+"""Executor stop paths never block the event loop, stay bounded and leave nothing behind."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 import time
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from fronta import State, process_task
-from fronta.executors import ProcessExecution
+import pytest
+
+from fronta import State, process_task, sandbox
+from fronta.executors import ProcessExecution, ProcessFailed
 from fronta.model import TaskRow
+from tests.conftest import wait_until
 from tests.workers import In
 
 
@@ -105,6 +109,23 @@ async def test_a_graceful_stop_is_bounded_by_the_kill_timeout(caplog):
     assert elapsed < 1.5  # the controller moves on to the hard kill; the thread finishes alone
     assert any("slow" in record.message for record in caplog.records)
     await asyncio.sleep(2.0)  # let the orphaned thread finish before the loop closes
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="process tasks require Linux")
+async def test_a_start_that_was_stopped_kills_its_sandbox_itself():
+    """A controller that is cancelled twice does not come back to kill it."""
+    execution = _execution(kill_timeout_s=5.0)
+    running = asyncio.create_task(execution.run())
+    while not execution._spawning:
+        await asyncio.sleep(0)
+    await execution.stop()
+    with pytest.raises(ProcessFailed):
+        await running
+
+    async def gone():
+        return not sandbox.find_marked(sandbox.SANDBOX_ENV, execution.sandbox_id)
+
+    await wait_until(gone, timeout=2)
 
 
 async def test_stop_before_the_spawn_only_records_the_request():
