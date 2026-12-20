@@ -141,6 +141,15 @@ async def running(worker: Worker[Any], *, start_timeout: float = 15) -> AsyncIte
         await asyncio.wait_for(task, 60)
 
 
+@pytest.fixture(autouse=True)
+def _patient_watchdog(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Workers in this process: an overloaded host can stop it for 2 s, which must not end the run.
+
+    The watchdog still ends a run that hangs. Workers in their own process test the real one.
+    """
+    monkeypatch.setattr("fronta.worker._WATCHDOG_TICK_S", 10.0)
+
+
 @pytest.fixture
 def run_worker() -> Callable[..., contextlib.AbstractAsyncContextManager[Worker[Any]]]:
     return running
