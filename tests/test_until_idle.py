@@ -10,7 +10,7 @@ import pytest
 
 from fronta import Client, ConfigurationError, State, Worker
 from tests.conftest import running, wait_until
-from tests.workers import In, fanout_task, limited_task, sleep_task
+from tests.workers import In, fanout_task, limited_task, progress_task, sleep_task
 
 
 async def _until_idle(client, *definitions):
@@ -58,3 +58,21 @@ async def test_tasks_that_nothing_can_start_are_an_error_and_not_a_test_that_han
     with pytest.raises(ConfigurationError, match=r"1 of 'limited': the type is paused"):
         await _until_idle(client, limited_task, sleep_task)
     assert (await client.get_task(done)).state is State.SUCCEEDED
+
+
+@pytest.mark.postgres  # until the SQLite store has workflow runs
+async def test_it_waits_for_workflow_code_and_for_the_tasks_that_it_adds(client):
+    class Two:
+        async def on_events(self, run, events):
+            for event in events:
+                await asyncio.sleep(0.3)
+                if event.type == "sleep":
+                    await run.enqueue(progress_task, In())
+                run.state["last"] = event.type
+
+    async with client.run(Two(), "one") as run:
+        await run.enqueue(sleep_task, In())
+    async with asyncio.timeout(30):
+        await Worker(client, [sleep_task, progress_task], workflows=[Two()]).run(until_idle=True)
+    (row,) = await client.list_runs(workflow="Two")
+    assert row.state["last"] == "progress"

@@ -911,15 +911,17 @@ class Worker[StateT]:
         return None if due is None else due + _CLOCK_MARGIN_S
 
     async def _is_idle(self) -> bool:
-        """No task of this worker is open. Raises if only such remain that nothing can start."""
+        """No task and no event for this worker. Raises if only tasks remain that cannot start."""
         if self.attempts:
             return False
         try:
-            types = (await self.client.stats()).types
+            stats = await self.client.stats()
         except self.client.store.TEMPORARY_ERRORS:
             return False
+        if any(one.events and one.workflow in self.workflows for one in stats.workflows):
+            return False  # also while `on_events` runs: it can add tasks
         stuck = []
-        for one in types:
+        for one in stats.types:
             queued = one.queued_due + one.queued_scheduled
             if one.type not in self.definitions or not (queued or one.running):
                 continue
