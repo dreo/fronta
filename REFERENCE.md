@@ -36,14 +36,8 @@ security model. Pre-1.0, minor versions may change any of it; see the [changelog
   transaction-level advisory lock on its token, for which only the release of a lost claim waits.
   Timestamps come from the database clock; lease stamps use `clock_timestamp()` when the row is
   written, after any lock wait, so a claim never returns a partly consumed lease.
-- LISTEN/NOTIFY is only a wake-up hint; workers also poll, backing off from 50 ms to
-  `poll_interval_s` after empty claims with ±20% jitter; a claim that found something busy looks again
-  after 10 ms. Channels: `fronta_wake` (new or requeued work, payload = task type), `fronta_limit`
-  (waiting tasks can start, payload = limit), `fronta_cancel` (payload = task id), `fronta_run`
-  (a run has events, payload = workflow), `fronta_feed`
-  (poll the durable outbox). Hints coalesce per client and are sent after the durable commit on a
-  lazy connection whose notify-only transactions use `synchronous_commit = off`; a crash can lose
-  hints but never task or feed rows. Workers that share the client wake directly.
+- LISTEN/NOTIFY is only a hint to look at the rows: a crash can lose hints, but never a task or an
+  event. [How workers learn of a task](#wake-up).
 - Fronta-owned connections are autocommit and pin `read committed`, independent of the DSN or
   database defaults. A single statement is one round trip; multi-statement operations open an
   explicit transaction. Caller-owned connections keep their settings.
@@ -77,7 +71,7 @@ a module can create its client at import time; `dsn` replaces the DSN of the set
 - A client belongs to the event loop in which it is open. Workers and application code that share a
   client share its connections; give a busy worker its own client or a larger `pool_size`.
 - `await client.init()` creates the schema, like `fronta db init`.
-- `client.bind(conn)` needs neither a DSN nor an open client.
+- `client.bind(conn)` needs an open client too, because the client wakes the workers.
 
 ## Tasks
 
@@ -185,7 +179,7 @@ same worker accepts wakes it directly.
 |---|---|---|---|
 | `client.enqueue(...)` | Fronta, at once | of the client | after the commit |
 | `async with client.transaction() as tx` | Fronta, at the end of the block; an exception rolls back | of the client, apart from the ones that claims and completions use | after the commit |
-| `client.bind(conn)` | the application | of the application | NOTIFY in the transaction, so it arrives with the commit and not after a rollback |
+| `client.bind(conn)` | the application | of the application | some milliseconds after the commit, [from the client](#wake-up) |
 | `batch` of a [feed](#event-feed) | `batch.ack()` | of the feed | after the commit |
 
 Each gives an object with `enqueue` and `enqueue_many`, with the same options as on the client, and
@@ -209,11 +203,12 @@ Fronta does not see a savepoint that rolls back: the wake-up for a task in it ca
 wake-up without a task does no harm.
 
 `bind(conn)` takes a psycopg `AsyncConnection` to the database of the client, with any row factory.
-Fronta never commits, rolls back or closes it. On a connection in autocommit mode outside an
-explicit `conn.transaction()` each enqueue commits by itself, together with its NOTIFY. The
-transactional NOTIFYs serialize commits on PostgreSQL's notification lock; several enqueues in one
-transaction amortize it. Use read committed when later statements must observe filter updates or
-unsubscribe; repeatable-read snapshots can retain old filters.
+Fronta never commits, rolls back or closes it, and changes nothing on it. It runs only the INSERT of
+the task there, so your commit never waits for Fronta. On a connection in autocommit mode outside an
+explicit `conn.transaction()` each enqueue commits by itself. `bind` raises `RuntimeError` if the
+client is not open, or on another event loop than the one that opened it. Use read committed when
+later statements must observe filter updates or unsubscribe; repeatable-read snapshots can retain old
+filters.
 
 With SQLAlchemy and its psycopg driver (`postgresql+psycopg://`), pass the driver connection of the
 session. The session commits, the task included:
@@ -224,6 +219,32 @@ async with AsyncSession(engine) as session, session.begin():
     raw = await (await session.connection()).get_raw_connection()
     await client.bind(raw.driver_connection).enqueue(word_count, Text(text="hello world"))
 ```
+
+### Wake-up
+
+A sleeping worker starts a task some milliseconds after the commit, or after its `run_at`.
+
+- **After a commit, the client sends hints**: NOTIFY on the channel `fronta_wake` with the payload
+  `task:<type>`, `limit:<name>`, `run:<workflow>` (a run has events) or `cancel:<id>`, and on
+  `fronta_feed` for subscriptions. They leave from a connection of their own (`fronta-hints`), at most
+  one statement in 10 ms, and nobody waits for the answer. A NOTIFY in the transaction of the task would hold one lock of the whole server until the
+  commit is on disk. Measured with 128 and 256 client processes: that leaves 9% and 6% of the commits
+  per second; the hints of the client leave at least 87%. Workers that share the client wake directly.
+- **With `bind(conn)` nobody tells the client about your commit.** It looks at the transaction status
+  of the connection, a local value, after 1 ms and then again after each tenth of the time since the
+  enqueue. So a task of a transaction that took one second starts at most 0.1 s later. If a pool gives
+  the connection to its next user at once, no look may see the end; then the hint goes out 0.25 s after
+  the enqueue. If your code blocks the event loop directly after the commit, the hint waits for the end
+  of the block. After a rollback the hint finds nothing to do.
+- **Before it sleeps, a worker asks when the next task can start**: the next `run_at` or retry of its
+  types, or the next token of a rate. It sleeps until then, with the clock of the database. All workers
+  of a type wake up for this time and one gets the task. If such times follow each other closely, the
+  workers that got nothing look less often, at least five times per second.
+- **A lost hint costs at most about a second.** After each wake-up a worker looks again after 50, 100,
+  200 and 400 ms, and then at least once per second. It also looks when its listener has a connection
+  again. A claim that found something busy looks again after 10 ms. The same is true for the events of
+  runs: a hint, else a look at least once per second. After an error in `on_events`, the worker that
+  had it tries again exactly after the pause; if it is gone, another one does within a second more.
 
 ### Handler context
 
@@ -401,9 +422,8 @@ await client.set_limit(name, *, rate=None, per=timedelta(seconds=1), burst=None,
   it gives nothing back.
 - A handler begins some milliseconds after its claim. So a service can see a few calls more than the
   rate permits: at 300 per second up to 8, at 50 at most one. If it counts strictly, use a lower rate.
-- A worker learns by polling that the rate permits the next task, so a start can be up to
-  `poll_interval_s` late. Measured: rates of 50 and 300 per second are used completely, but of one task
-  per second, one worker uses 60% and four workers use 90%.
+- A worker sleeps exactly until the rate permits the next task. Measured: of one task per second, one
+  worker uses 98% and four workers use 99%.
 
 `await client.pause(task=type)` or `pause(tag=tag)` stops starts: when the call returns, no worker starts
 a task of this type, or of any type with this tag. This includes a type that a worker publishes later.
@@ -671,7 +691,7 @@ running cancellation requests and rolled-back transitions produce none. A transi
 row per matching subscription in the same statement; with no subscriptions there are no inserts.
 
 Pulls use `ORDER BY seq FOR UPDATE SKIP LOCKED`; empty pulls roll back before waiting on
-`LISTEN fronta_feed` with the poll ceiling as timeout. Sequence numbers are allocated before
+`LISTEN fronta_feed` for at most one second. Sequence numbers are allocated before
 commit, so a lower sequence can arrive later even with one consumer, and delete-on-ack has no
 cursor that could skip it. Several consumers may share a subscription; each gets available
 unlocked rows. Delivery is at least once until acknowledgement or retention expiry. For
@@ -1000,7 +1020,7 @@ at startup. Durations are seconds and must be finite; caps are bytes.
 | `FRONTA_BACKOFF_S` | 1 | delay before the first retry after an error or a timeout, 0 to 3600; it doubles with each attempt, at most one hour |
 | `FRONTA_GRACE_S` | 30 | time a stopped attempt gets to end before it is killed (shutdown, cancel, timeout) |
 | `FRONTA_KILL_TIMEOUT_S` | 5 | each hard-stop/verification wait |
-| `FRONTA_REAPER_INTERVAL_S` / `FRONTA_POLL_INTERVAL_S` | 15 / 1 | reaper interval and maximum idle poll delay |
+| `FRONTA_REAPER_INTERVAL_S` | 15 | how often a worker looks for lost leases and forgotten parked tasks |
 | `FRONTA_RETENTION_S` | 604800 | terminal tasks and unacknowledged events expire after 7 days |
 | `FRONTA_RUN_RETENTION_S` | 7776000 | a run without open tasks, that nobody has opened, expires after 90 days |
 | `FRONTA_RUN_STATE_CAP` | 64 KiB | UTF-8 bytes of the JSON state of a run |
@@ -1122,8 +1142,8 @@ on the same device, and a host that swaps heavily cannot certify performance.
 - Every attempt belongs to its worker until settled, including when `Worker.run()` is cancelled
   or a background loop dies.
 - `running` and `running_per_key` of a limit bound valid leases, not live processes.
-- With an idle worker and a responsive database, hints wake claims promptly; polling and fenced
-  heartbeat replies recover lost hints. A cancellation hint requests a durable check and cannot
+- With an idle worker and a responsive database, hints wake claims promptly; a look each second and
+  fenced heartbeat replies recover lost hints. A cancellation hint requests a durable check and cannot
   cancel a newer attempt by itself.
 - The reaper requeues up to 100 expired leases per pass in every worker: after a whole fleet
   dies, a backlog of `n` expired leases is back in the queue within about `n / (100 × workers)`
@@ -1142,10 +1162,16 @@ still admitted, and stored size does not bound decoded Python memory. Completion
 immediately when idle and coalesce while a write is in flight. Completion and renewal rows lock
 in ascending task-id order.
 
-Wake, cancel and feed hints share a lazy connection per client. Only hint-only
-transactions use asynchronous commit; task transitions and feed acknowledgements stay durable.
-Hints use a five-second statement timeout and retry at 0.1–1 s; a graceful close allows five
-seconds to flush, an immediate close discards them.
+All hints of a client share one connection, opened for the first one. Only hints use asynchronous
+commit; task transitions and feed acknowledgements stay durable. Without an answer for five seconds
+the sender connects again; a graceful close allows five seconds to send what waits, an immediate
+close discards it.
+
+After a lost or refused connection, the listener, the sender and each pool of a client wait before
+each new try: 0.1 s, then twice as long each time, up to 1 s, minus up to 20%. A new connection must
+answer a query before others can follow without a pause, and the pause starts from 0.1 s again only
+after ten seconds without a failure. So a server or a proxy that accepts connections and closes them
+at once gets at most about one new connection per second from each of them.
 
 [Benchmark results](benchmarks/RESULTS.md) record measured capacity and fault recovery;
 [replay instructions](benchmarks/README.md) describe the workloads.

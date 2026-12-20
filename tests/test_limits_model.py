@@ -86,7 +86,7 @@ class Model:
             task_type, key = self.rnd.choice("aabbcd"), self.rnd.choice([None, "k", "k", "l", "m"])
             priority = self.rnd.choice([0, 0, 1, -5])
             new = NewTask(task_type, "{}", limit_key=key, priority=priority, retries=1000)
-            task_id = await self.client.store.enqueue(self.conn, new, notify=False)
+            task_id = await self.client.store.enqueue(self.conn, new)
             self.queued.append(Waiting(task_id, task_type, key, priority, next(self.place)))
 
     async def claim(self):

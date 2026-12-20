@@ -31,6 +31,7 @@ from uuid import uuid4
 
 from fronta import cgroup, codec, sandbox
 from fronta.cleanup import finish_cleanup, in_own_thread
+from fronta.client import LOOK_S
 from fronta.definitions import ProcessTaskDefinition
 from fronta.delivery import Decision, Decisions, Deliveries, Question, WorkflowCode
 from fronta.errors import (
@@ -68,10 +69,16 @@ _WARN_INTERVAL_S = 60.0
 """Pause between two warnings about work that waits for a workflow class."""
 
 _TRANSITION_RETRY_S = 1.0
-_TRANSITION_RETRY_MAX_S = 10.0
+_TRANSITION_RETRY_MAX_S = 1.0
 _WATCHDOG_TICK_S = 0.5
 _BUSY_RETRY_S = 0.01
 """Another worker held a limit for the few milliseconds of its claim."""
+_FIRST_LOOK_S, _LAST_SHORT_LOOK_S = 0.05, 0.4
+"""After a wake-up, the worker looks again after 50, 100, 200 and 400 ms: the hint can come before
+its commit. Then it looks every `LOOK_S`, because a hint can get lost."""
+_MAX_GAP_S = 0.2
+_CLOCK_MARGIN_S = 0.001
+"""A look a moment too early would find nothing."""
 _FINAL_ERRORS = {
     NonRetryableError: Reason.NON_RETRYABLE,
     InputValidationError: Reason.INVALID_INPUT,
@@ -525,6 +532,7 @@ class Worker[StateT]:
         self._decisions: Decisions | None = None
         self._wake = asyncio.Event()
         self._renew_now = asyncio.Event()
+        self._repeat_now = asyncio.Event()  # `_repeat_writes()` sets it and puts a new one here
         self._stopping = asyncio.Event()
         self.started = asyncio.Event()
         self._immediate = asyncio.Event()
@@ -544,6 +552,7 @@ class Worker[StateT]:
         self._signals += 1
         if self._signals > 1:
             self._immediate.set()
+            self._repeat_writes()
         log.info("shutdown requested (%s)", "immediate" if self._immediate.is_set() else "graceful")
         self._stopping.set()
         self._wake.set()
@@ -696,6 +705,7 @@ class Worker[StateT]:
             # them like an immediate shutdown before the resources they need go away.
             self._stopping.set()
             self._immediate.set()
+            self._repeat_writes()
             self._wake.set()
             await self._drain()
             raise
@@ -799,27 +809,50 @@ class Worker[StateT]:
     # ------------------------------------------------------------------ loops
 
     async def _claim_loop(self) -> None:
+        """Claim after each wake-up and exactly when the next task can start.
+
+        All workers wake up for this task and one gets it. If many such times follow each other, the
+        others would only load the database, so a worker that gets nothing doubles the least time
+        between two of these looks. It counts from the last look: single times stay exact.
+        """
         types = sorted(self.definitions)
-        ceiling = self.settings.poll_interval_s
-        initial = min(0.05, ceiling)
-        delay = initial
+        delay, gap = _FIRST_LOOK_S, _BUSY_RETRY_S
         while not self._stopping.is_set():
             self._wake.clear()
+            looked = time.monotonic()
             free = self.settings.concurrency - len(self.attempts) if types else 0
             claim = await self._claim_and_dispatch(types, free) if free > 0 else Claim([])
             if claim.tasks:
-                delay = initial
+                delay, gap = _FIRST_LOOK_S, _BUSY_RETRY_S
                 continue
             if self._stopping.is_set():
                 return
-            pause = _BUSY_RETRY_S if claim.again else delay
-            timeout = min(ceiling, pause * random.uniform(0.8, 1.2))  # noqa: S311  # poll jitter
+            pause = (_BUSY_RETRY_S if claim.again else delay) * random.uniform(0.8, 1)  # noqa: S311
+            exact = False
+            if free > 0 and not claim.again:
+                due = await self._next_wake(types, looked)
+                if due is not None and max(due, gap) < pause:
+                    pause, exact = max(due, gap), True
             try:
-                await asyncio.wait_for(self._wake.wait(), timeout)
-                delay = initial
+                await asyncio.wait_for(self._wake.wait(), pause)
+                delay = _FIRST_LOOK_S
             except TimeoutError:
-                if not claim.again:
-                    delay = min(ceiling, delay * 2)
+                if exact:
+                    gap = min(_MAX_GAP_S, gap * 2)
+                elif not claim.again:
+                    delay = delay * 2 if delay < _LAST_SHORT_LOOK_S else LOOK_S
+
+    async def _next_wake(self, types: list[str], looked: float) -> float | None:
+        store = self.client.store
+        try:
+            async with store.short() as tx:
+                due = await store.next_wake(
+                    tx, types, time.monotonic() - looked, workflows=sorted(self.workflows)
+                )
+        except store.ERRORS as exc:
+            log.warning("the time of the next task is unknown: %s", exc)
+            return None
+        return None if due is None else due + _CLOCK_MARGIN_S
 
     async def _claim_and_dispatch(self, types: list[str], count: int) -> Claim:
         token, claimed_at = uuid4(), time.monotonic()
@@ -845,8 +878,6 @@ class Worker[StateT]:
             log.warning("batch claim failed: %s", exc)
             await asyncio.sleep(_TRANSITION_RETRY_S)
             return Claim([])
-        if attempts:
-            self.client._wake([Hint("feed", State.RUNNING)])
         for attempt, row in zip(attempts, claim.tasks, strict=True):
             if row.started_at is None:  # it has a gate
                 assert self._decisions is not None  # noqa: S101  # the claim named its workflows
@@ -854,6 +885,8 @@ class Worker[StateT]:
                 self._decisions.ask(Question(row, attempt.decision))
         for attempt in attempts:
             self._start_attempt(attempt)
+        if attempts:
+            self.client._wake([Hint("feed", State.RUNNING)])
         return claim
 
     async def _release_claim(self, token: UUID) -> None:
@@ -877,7 +910,7 @@ class Worker[StateT]:
         A task that is missing in the answer has another owner now: the reaper acted while the
         database was unreachable. Any other error is a bug and is logged, not retried. `abort`
         (an immediate shutdown) permits only one try and cuts a retry sleep short; cancellation ends
-        it at once.
+        it at once. When the listener has its connection back, the next try comes at once.
         """
         store = self.client.store
         delay = _TRANSITION_RETRY_S
@@ -887,8 +920,9 @@ class Worker[StateT]:
                     applied = await op(tx)
             except store.TEMPORARY_ERRORS as exc:
                 log.warning("%s failed (%s); retrying in %.0fs", what, exc, delay)
+                wake = abort if abort is not None and abort.is_set() else self._repeat_now
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for((abort or asyncio.Event()).wait(), delay)
+                    await asyncio.wait_for(wake.wait(), delay)
                 if abort is not None and abort.is_set():
                     log.error("%s abandoned by an immediate shutdown", what)
                     return None
@@ -900,6 +934,10 @@ class Worker[StateT]:
                 self.client._announce(applied)
                 return applied
 
+    def _repeat_writes(self) -> None:
+        self._repeat_now.set()
+        self._repeat_now = asyncio.Event()
+
     def _start_attempt(self, attempt: Attempt) -> None:
         self.attempts[attempt.lease] = attempt
         attempt.ctx.log.info("claimed")
@@ -907,6 +945,8 @@ class Worker[StateT]:
         attempt.task.add_done_callback(lambda _: self._attempt_done(attempt))
 
     def _attempt_done(self, attempt: Attempt) -> None:
+        if len(self.attempts) >= self.settings.concurrency:
+            self._wake.set()  # it did not look for tasks
         self.attempts.pop(attempt.lease, None)
         task = attempt.task
         if task is not None and not task.cancelled() and task.exception() is not None:
@@ -916,7 +956,6 @@ class Worker[StateT]:
             self._exit_code = EXIT_FATAL
             if not self._stopping.is_set():
                 self.request_shutdown()
-        self._wake.set()
 
     def _loop_ended(self, task: asyncio.Task[None]) -> None:
         """A background loop must only end by cancellation; anything else is a worker bug.
@@ -935,13 +974,18 @@ class Worker[StateT]:
             self.request_shutdown()
 
     def _on_hint(self, hint: Hint) -> None:
-        if (hint.kind == "task" and hint.value in self.definitions) or (
-            hint.kind == "limit" and hint.value in self._limits
+        if hint.kind == "missed":
+            self._repeat_writes()
+        if self._deliveries is not None and (
+            hint.kind == "missed" or (hint.kind == "run" and hint.value in self.workflows)
+        ):
+            self._deliveries.wake()
+        if (
+            hint.kind == "missed"
+            or (hint.kind == "task" and hint.value in self.definitions)
+            or (hint.kind == "limit" and hint.value in self._limits)
         ):
             self._wake.set()
-        elif hint.kind == "run" and hint.value in self.workflows:
-            if self._deliveries is not None:
-                self._deliveries.wake()
         elif hint.kind == "cancel":
             for attempt in self.attempts.values():
                 if str(attempt.row.id) == hint.value:

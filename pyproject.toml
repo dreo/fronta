@@ -134,7 +134,7 @@ layers = [
     "fronta.postgres",
     "fronta.postgres_runs | fronta.hints",
     "fronta.silence",
-    "fronta.store | fronta.codec",
+    "fronta.store | fronta.codec | fronta.transactions | fronta.pace",
     "fronta.model | fronta.config",
     "fronta.errors | fronta.cleanup",
 ]
@@ -161,6 +161,8 @@ source_modules = [
     "fronta.proxy",
     "fronta.cgroup",
     "fronta.store",
+    "fronta.transactions",
+    "fronta.pace",
     "fronta.codec",
     "fronta.model",
     "fronta.config",

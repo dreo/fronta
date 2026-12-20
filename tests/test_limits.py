@@ -37,7 +37,6 @@ async def test_type_limit_holds_under_twenty_workers(client, conn, dsn):
         await client.store.enqueue(
             conn,
             NewTask("limited", f'{{"n": {i}, "sleep_s": 0.1}}'),
-            notify=False,
         )
         for i in range(30)
     ]
@@ -70,7 +69,6 @@ async def test_per_key_limit_holds_and_other_keys_run_concurrently(client, conn,
                     f'{{"n": {i}, "sleep_s": 0.2, "key": "{key}"}}',
                     limit_key=key,
                 ),
-                notify=False,
             )
         )
     async with running_all(fleet):
@@ -97,7 +95,6 @@ async def test_both_limits_are_acquired_atomically(client, conn, dsn):
                     f'{{"n": {i}, "sleep_s": 0.15, "key": "{key}"}}',
                     limit_key=key,
                 ),
-                notify=False,
             )
         )
     async with running_all(fleet):
@@ -117,14 +114,11 @@ async def test_a_saturated_type_does_not_starve_other_types_or_lower_priorities(
         await client.store.enqueue(
             conn,
             NewTask("limited", '{"sleep_s": 4}', priority=10),
-            notify=False,
         )
         for _ in range(6)
     ]
     quick = [
-        await client.store.enqueue(
-            conn, NewTask("sleep", '{"sleep_s": 0}', priority=0), notify=False
-        )
+        await client.store.enqueue(conn, NewTask("sleep", '{"sleep_s": 0}', priority=0))
         for _ in range(3)
     ]
     async with run_worker(Worker(client, [limited_task, sleep_task])):
@@ -166,7 +160,6 @@ async def test_the_limit_of_a_type_is_the_published_one_not_the_workers_own(
                 await client.store.enqueue(
                     conn,
                     NewTask("shared", f'{{"n": {i}, "sleep_s": 0.15}}'),
-                    notify=False,
                 )
             )
         await wait_until(lambda: all_done(conn, ids), timeout=60)
@@ -177,7 +170,7 @@ async def test_shrinking_a_limit_admits_nothing_until_running_drops_below_it(cli
     await client.set_limit("service", running=3)
     await client.store.publish_types(conn, [limited_task.spec])
     for _ in range(5):
-        await client.store.enqueue(conn, NewTask("limited", "{}"), notify=False)
+        await client.store.enqueue(conn, NewTask("limited", "{}"))
     running = [await _claim(client, conn) for _ in range(3)]
     assert all(running)
     assert await _claim(client, conn) is None
@@ -195,7 +188,7 @@ async def test_shrinking_a_limit_admits_nothing_until_running_drops_below_it(cli
 async def test_enabling_a_limit_counts_tasks_already_running(client, conn):
     await client.store.publish_types(conn, [replace(limited_task.spec, limit_name=None)])
     for _ in range(3):
-        await client.store.enqueue(conn, NewTask("limited", "{}"), notify=False)
+        await client.store.enqueue(conn, NewTask("limited", "{}"))
     assert await _claim(client, conn)
     assert await _claim(client, conn)
     await client.set_limit("service", running=2)
@@ -207,7 +200,7 @@ async def test_reaping_a_holder_frees_its_share(client, conn):
     await client.set_limit("service", running=1)
     await client.store.publish_types(conn, [limited_task.spec])
     for _ in range(2):
-        await client.store.enqueue(conn, NewTask("limited", "{}", retries=4), notify=False)
+        await client.store.enqueue(conn, NewTask("limited", "{}", retries=4))
     holder = await _claim(client, conn)
     assert await _claim(client, conn) is None
     await conn.execute(
@@ -241,7 +234,7 @@ async def batch_claims(client, conn, count=16, types=None):
 async def batch_seed(client, conn, definition=sleep_task, count=16):
     await client.store.publish_types(conn, [definition.spec])
     return [
-        await client.store.enqueue(conn, NewTask(definition.name, "{}", retries=1), notify=False)
+        await client.store.enqueue(conn, NewTask(definition.name, "{}", retries=1))
         for _ in range(count)
     ]
 
@@ -279,7 +272,7 @@ async def test_batch_per_key_limits_include_its_uncommitted_reservations(client,
 
     await client.store.publish_types(conn, [keyed.spec])
     for key in ["hot"] * 20 + ["cold"] * 3 + [None] * 4:
-        await client.store.enqueue(conn, NewTask("sleep", "{}", limit_key=key), notify=False)
+        await client.store.enqueue(conn, NewTask("sleep", "{}", limit_key=key))
     batch = await batch_claims(client, conn)
     assert Counter(r.limit_key for r in batch) == {"hot": 1, "cold": 1, None: 4}
     assert await batch_claims(client, conn) == []
@@ -296,7 +289,7 @@ async def test_busy_type_and_rejected_key_do_not_skip_another_types_candidates(c
 
         await client.store.publish_types(conn, [keyed.spec])
     ids = [
-        await client.store.enqueue(conn, NewTask(typ, "{}", limit_key=key), notify=False)
+        await client.store.enqueue(conn, NewTask(typ, "{}", limit_key=key))
         for typ, key in [("a", "hot"), ("a", "hot"), ("b", "hot"), ("b", "cold")]
     ]
     async with await psycopg.AsyncConnection.connect(dsn) as holder:
@@ -310,8 +303,7 @@ async def test_batched_fleet_limits_and_slot_caps(client, conn, dsn):
     await client.set_limit("service", running=2, running_per_key=1)
     await client.store.publish_types(conn, [limited_task.spec])
     ids = [
-        await client.store.enqueue(conn, NewTask("limited", '{"sleep_s":0.04}'), notify=False)
-        for _ in range(80)
+        await client.store.enqueue(conn, NewTask("limited", '{"sleep_s":0.04}')) for _ in range(80)
     ]
     settings = Settings(dsn=dsn, **FAST)
     fleet = [Worker(Client(settings=settings), [limited_task]) for _ in range(8)]
@@ -406,7 +398,6 @@ async def test_twenty_multi_type_workers_hold_type_and_key_limits(client, conn, 
                 f'{{"key":"k{i % 5}"}}',
                 limit_key=f"k{i % 5}",
             ),
-            notify=False,
         )
         for i in range(150)
     ]
@@ -442,7 +433,7 @@ async def test_a_rate_holds_over_several_workers_and_is_used(client, conn, setti
 
     await client.set_limit("service", rate=40, burst=4)
     await client.store.publish_types(conn, [call.spec])
-    ids = [await client.store.enqueue(conn, NewTask("call", "{}"), notify=False) for _ in range(80)]
+    ids = [await client.store.enqueue(conn, NewTask("call", "{}")) for _ in range(80)]
     fleet = [Worker(Client(settings=settings), [call]) for _ in range(4)]
     async with running_all(fleet):
         await wait_until(lambda: batch_all_done(conn, ids), timeout=15)
@@ -511,9 +502,7 @@ async def test_types_share_the_numbers_of_one_limit(client, conn):
     await client.store.publish_types(conn, [d.spec for d in definitions])
     for definition in definitions:
         for key in ("k", "k", "other", None):
-            await client.store.enqueue(
-                conn, NewTask(definition.name, "{}", limit_key=key), notify=False
-            )
+            await client.store.enqueue(conn, NewTask(definition.name, "{}", limit_key=key))
     rows = await batch_claims(client, conn, types=["one", "two"])
     assert len(rows) == 3
     assert Counter(r.limit_key for r in rows)["k"] <= 2
@@ -532,9 +521,7 @@ async def test_limit_and_key_stay_two_values(client, conn):
     for definition, key in zip(definitions, ("b:c", "c"), strict=True):
         await client.set_limit(definition.limit, running_per_key=1)
         await client.store.publish_types(conn, [definition.spec])
-        await client.store.enqueue(
-            conn, NewTask(definition.name, "{}", limit_key=key), notify=False
-        )
+        await client.store.enqueue(conn, NewTask(definition.name, "{}", limit_key=key))
     assert len(await batch_claims(client, conn, types=["of a", "of a:b"])) == 2
 
 
@@ -580,9 +567,7 @@ async def _seed_key(client, conn, n=6):
     await client.set_limit("service", running_per_key=1)
     await client.store.publish_types(conn, [limited_task.spec])
     for _ in range(n):
-        await client.store.enqueue(
-            conn, NewTask("limited", "{}", limit_key="k", retries=2), notify=False
-        )
+        await client.store.enqueue(conn, NewTask("limited", "{}", limit_key="k", retries=2))
     [running] = await batch_claims(client, conn, types=["limited"])
     assert await batch_claims(client, conn, types=["limited"]) == []
     assert await _succeeded_and_parked(conn) == (0, n - 1)
@@ -661,7 +646,6 @@ async def test_a_claim_with_many_full_keys_takes_nothing_before_a_better_task(cl
                 await client.store.enqueue(
                     conn,
                     NewTask(definition.name, "{}", limit_key=str(i), priority=priority),
-                    notify=False,
                 )
             if priority == 9:
                 started = await batch_claims(client, conn, count=100, types=[definition.name])

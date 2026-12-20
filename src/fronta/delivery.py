@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from fronta import codec
+from fronta.client import LOOK_S
 from fronta.model import Completion, Hint, Reason, State
 from fronta.workflow import Run, RunAt, Stop, decide_start
 
@@ -99,7 +100,7 @@ class Deliveries:
             while not self._stopping:
                 await places.acquire()
                 with contextlib.suppress(TimeoutError):  # hints can get lost
-                    pause = self.settings.poll_interval_s * random.uniform(0.8, 1.2)  # noqa: S311
+                    pause = LOOK_S * random.uniform(0.8, 1)  # noqa: S311
                     await asyncio.wait_for(self._news.wait(), pause)
                 self._news.clear()
                 group.create_task(work(), name="fronta-delivery")

@@ -195,7 +195,7 @@ async def test_a_failed_background_loop_shuts_the_worker_down_in_order(client, m
 async def test_cancelling_run_kills_a_running_sandbox_and_ends_its_attempt(client, conn):
     worker = Worker(client, [long_proc])
     run = await _started(worker)
-    task_id = await client.store.enqueue(conn, NewTask("long_proc", "{}", retries=1), notify=False)
+    task_id = await client.store.enqueue(conn, NewTask("long_proc", "{}", retries=1))
     await wait_until(lambda: _state(client, task_id, State.RUNNING))
     await wait_until(lambda: _marked(task_id), timeout=10)
     await _cancelled(run, timeout=60)

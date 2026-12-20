@@ -4,13 +4,16 @@
 -- A claim locks the limits under which it starts tasks, so its counts are exact. VOLATILE gives each
 -- statement a fresh READ COMMITTED snapshot, which sees what the last holder of a lock did.
 --
+-- One plan for all values: new plans took 70% of the time of a claim that finds nothing. They are not
+-- better, because each step here reads a range of an index, whatever the values are.
+--
 -- A task with a gate is only claimed for a worker that has this workflow, and it has not started yet:
 -- `started_at` and `attempt` wait for the answer of decide_start.
 CREATE OR REPLACE FUNCTION fronta.claim(
     p_types text[], p_workflows text[], p_worker text, p_lease double precision, p_deadline double precision,
     p_count integer, p_token uuid
 ) RETURNS SETOF fronta.tasks
-LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, fronta
+LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, fronta SET plan_cache_mode = force_generic_plan
 AS $fronta$
 DECLARE
     v_c record;
@@ -214,6 +217,39 @@ BEGIN
     IF cardinality(v_ids) < v_cap AND v_again THEN
         RETURN NEXT NULL::fronta.tasks;
     END IF;
+END;
+$fronta$;
+
+-- Seconds until the next task of these types can start, see `Store.next_wake`. One index step for each
+-- priority of each type and gate, as in a claim: to the first task later than `v_since`, or, while the limit of
+-- the type has no token, to its first task at all. A limit without a free slot is left out: the end of a
+-- running task gives a hint.
+CREATE OR REPLACE FUNCTION fronta.next_wake(p_types text[], p_workflows text[], p_since double precision)
+RETURNS double precision
+LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, fronta SET plan_cache_mode = force_generic_plan
+AS $fronta$
+DECLARE
+    v_since timestamptz := now() - make_interval(secs => p_since);
+BEGIN
+    RETURN (
+        SELECT extract(epoch FROM min(x.at) - clock_timestamp())
+        FROM fronta.task_types ty LEFT JOIN fronta.limits l ON l.name = ty.limit_name
+            CROSS JOIN unnest(p_workflows || ''::text) g(gate)
+            CROSS JOIN LATERAL (
+                SELECT coalesce(l.empty_at + make_interval(secs => l.per_s / l.rate), '-infinity') AS at
+            ) token
+            CROSS JOIN LATERAL (
+                WITH RECURSIVE {priorities}
+                SELECT greatest(t.run_at, token.at) AS at FROM priorities p CROSS JOIN LATERAL (
+                    SELECT t.run_at FROM fronta.tasks t
+                    WHERE t.type = ty.name AND t.gate = g.gate AND t.priority = p.priority
+                        AND t.state = 'queued' AND NOT t.parked
+                        AND t.run_at > CASE WHEN token.at > v_since THEN '-infinity' ELSE v_since END
+                    ORDER BY t.run_at, t.id LIMIT 1
+                ) t
+            ) x
+        WHERE ty.name = ANY(p_types) AND NOT ty.paused AND (ty.limit_name IS NULL OR l.name IS NOT NULL)
+            AND (l.running IS NULL OR fronta.free_slots(l) > 0));
 END;
 $fronta$;
 

@@ -50,6 +50,8 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   `Stop(reason)`. New reason `stopped` and new value `workflow` of `waiting`.
   [Rules](REFERENCE.md#decide_start).
 - The settings `FRONTA_ATTEMPT_TIMEOUT_S` (3600) and `FRONTA_BACKOFF_S` (1) of the worker.
+- Scheduled tasks, retries and the tasks of a rate start on time: a worker sleeps exactly until the next
+  of them. Before, it looked once per second. Several workers use all of a slow rate.
 - `Sandbox(network=["api.example.com:443", "*.example.org:443"])` opens single hosts for a process,
   through a proxy in the worker. It refuses all others, and private addresses that are not on the
   list. [Network list](REFERENCE.md#network-list).
@@ -119,6 +121,11 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - A handler never starts with an old lease or after a shutdown signal. Before, it could start after
   its task had already failed, when another handler had blocked the event loop.
 - A task whose claim was answered late no longer ends as `worker_lost` without a start.
+- If PostgreSQL or a proxy accepted each connection and closed it at once, a client connected again for
+  each call, up to 200 times per second in one process. Some processes could use all local ports of the
+  host. Now the listener, the sender of hints and each pool try about once per second.
+- After such an outage a free worker could wait 10 s before it looked for tasks again. Now it looks
+  within about one second.
 - A database connection that falls silent without an end no longer hangs a worker, which then claimed
   nothing more, a call of the client, the begin or the end of a `client.transaction()` block,
   `subscribe()` or its consumer. After `FRONTA_CONNECT_TIMEOUT_S` plus `FRONTA_STATEMENT_TIMEOUT_S`
@@ -135,8 +142,17 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - Workers, servers and subscriptions refuse a database whose schema version differs from their
   release, older or newer. A 0.5.0 database passed the 0.6 check and failed later.
 
+- A commit of the application never waits for Fronta. `client.bind(conn)` sends no NOTIFY in your
+  transaction any more: it made all commits of the server wait for one lock. The client wakes the
+  workers from its own connection some milliseconds after your commit.
+- A worker whose listener lost its connection looks for tasks as soon as it is back, and notices a
+  listener connection that fell silent.
+
 ### Changed
 
+- `client.bind(conn)` needs an open client, on the event loop that opened it. Before, it needed none.
+- Workers listen on one channel, `fronta_wake`, with payloads such as `task:<type>`. The channels
+  `fronta_limit` and `fronta_cancel` are gone.
 - `fronta db init` refuses a database that belongs to any other release, older or newer.
 - A shutdown uses an attempt of each task that it stops after the grace period: without an attempt
   left, the task is `failed` with the reason `shutdown`. Before, it always went back to the queue. A
@@ -175,6 +191,7 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 
 ### Removed
 
+- `FRONTA_POLL_INTERVAL_S`. A worker looks once per second in case a hint got lost; nothing else polls.
 - The global functions and the calls that took a connection:
 
   | Before | Now |
