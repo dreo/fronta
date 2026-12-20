@@ -9,7 +9,7 @@ The rules behind the [README](README.md). Before 1.0, each release can change th
   [process tasks](#sandboxed-processes) only on Linux. Python 3.12 or later. Windows is not supported.
 - The database is PostgreSQL 16 or later (18 is recommended) or [SQLite](#sqlite). Nothing else is necessary.
 - A task goes to any worker that has its type. There are no other queue names.
-- Fronta does not have: cron, replay of workflow code, an end time for waiting tasks, a higher priority for
+- Fronta does not have: cron (but a workflow can [repeat a task each night](#each-night)), replay of workflow code, an end time for waiting tasks, a higher priority for
   old tasks, cancellation of the tasks that a task has added, streaming of results, a global order, separate
   tenants. It cannot make effects outside of the database happen exactly once.
 
@@ -137,6 +137,19 @@ The call commits the task and returns its id. The input is an object of the mode
 | `key` | None | 1 to 1024 bytes. While a task of this type with this key is queued or running, the call changes nothing and returns its id. After its end, the same key adds a new task |
 | `limit_key` | None | 1 to 1024 bytes, for [`running_per_key`](#limits) |
 | `metadata` | None | a JSON value, in `ctx.metadata` and `get_task` |
+
+**A `key` does not stop a double click:** a fast task can end before the second click, and then its key is free
+again. Use a unique column in a table of yours, and store the row and the task in one
+[transaction](#transactions), here or as in [this web shop](examples/shop/shop.py) with SQLAlchemy:
+
+```python
+async with client.transaction() as tx:
+    new = await tx.conn.execute(
+        "INSERT INTO customers VALUES (%s) ON CONFLICT DO NOTHING", ("b@example.com",)
+    )
+    if new.rowcount:  # 0 for the second click
+        await tx.enqueue(send_mail, Mail(to="b@example.com"))
+```
 
 A wrong argument raises `InvalidInput`, which is also a `ValueError`. Names of types, limits and tags have 1 to
 255 bytes.
@@ -455,7 +468,7 @@ Each task of the run that ends for good, also one that `on_events` added, is one
 - `error` has `type` (the name of the exception class; `ProcessFailed` or `SandboxError` for a program), `message`
   and, from a handler, `traceback`, if the `reason` is `error`, `non_retryable`, `invalid_input` or
   `invalid_result`. After `timeout`, `worker_lost`, `shutdown` and `stopped` it has only `message`. After
-  `cancelled` it is None or the error of an attempt before.
+  `cancelled` it is None or the error of an attempt before, so look at `event.reason` first.
 
 ### A person with a time limit
 
@@ -493,6 +506,39 @@ async def answer(order: Order, text: str) -> bool:  # for example from your web 
         await run.cancel_task(run.state["timer"])
         return True
 ```
+
+### Each night
+
+Fronta has no cron, but the end of each task can add the next one, as in [this
+pipeline](examples/pipeline/pipeline.py):
+
+```python
+class Clean(BaseModel):
+    days: int
+
+
+@fronta.task("clean", input=Clean)
+async def clean(ctx: fronta.Context, job: Clean) -> None: ...
+
+
+class Nightly:
+    async def on_events(self, run: fronta.Run, events: list[fronta.RunEvent]) -> None:
+        await self.plan(run)  # also after a failure or a cancellation
+
+    async def plan(self, run: fronta.Run) -> None:
+        tomorrow = datetime.now(UTC) + timedelta(days=1)
+        night = tomorrow.replace(hour=3, minute=0, second=0, microsecond=0)
+        await run.enqueue(clean, Clean(days=30), run_at=night, retries=2)
+
+
+async with client.run(Nightly(), "clean") as run:  # at each deployment; only the first one plans
+    if not run.state:
+        run.state["planned"] = True
+        await Nightly().plan(run)
+```
+
+A task cannot do this for itself. If it enqueues itself with its own `key`, it is still running and has the key: the
+call returns its own id, adds nothing, and the chain ends. Without a `key`, each repetition adds one more chain.
 
 ### Errors in workflow code
 
@@ -584,7 +630,10 @@ async with client.subscribe("texts", types=["uppercase"], states=["succeeded"]) 
 - Several consumers with one name share the events. The order is not exact, also with one consumer.
 - Events wait for at most `FRONTA_RETENTION_S`; then workers delete them, with a warning. Watch `backlog` and
   `oldest_event_age_s` in [`stats()`](#operator-actions).
-- If the connection is lost, the loop raises. Call `subscribe` again with the same name.
+- **If the database restarts, the loop ends with an error:** `psycopg.OperationalError`. On SQLite, a lock that others
+  hold for longer than `FRONTA_STATEMENT_TIMEOUT_S` raises `sqlite3.OperationalError`. No event is lost. Let
+  systemd or your container platform start the program again, or catch the error, wait a second and call
+  `subscribe` again with the same name; the client can stay open.
 - `await client.unsubscribe(name)` deletes the subscription and its events, and ends the loops of its consumers. It
   waits for open batches; after `statement_timeout_s` it raises, and you can repeat it. Do not call it at a
   normal restart.

@@ -93,9 +93,3 @@ async def test_each_customer_gets_one_mail(web):
     consumer.cancel()
     texts = {(await shop.client.get_task(m.id)).input["text"] for m in mails}
     assert texts == {f"your order {orders[0]} is shipped", f"your order {orders[1]} is cancelled"}
-
-
-async def test_two_clicks_on_mail_again_are_one_mail(web):
-    order = await buy(web)
-    first, second = [(await web.post(f"/orders/{order}/mail")).json() for _ in range(2)]
-    assert first == second

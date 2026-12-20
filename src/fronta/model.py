@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from uuid import UUID
 
 type JSON = dict[str, Any] | list[Any] | str | int | float | bool | None
-"""Any JSON value. `Any` inside containers is the honest type of decoded JSON."""
+"""A JSON value that you give. What you get back is `Any`, so that `result["words"]` type-checks."""
 
 MAX_NAME_BYTES = 255
 """Names of task types, limits and tags travel in NOTIFY payloads and indexes."""
@@ -186,9 +186,9 @@ class TaskRow:
     key: str | None
     limit_key: str | None
     input: dict[str, Any]
-    result: JSON
+    result: Any
     error: dict[str, Any] | None
-    progress: JSON
+    progress: Any
     attempt: int
     max_attempts: int
     lease_until: datetime | None
@@ -198,7 +198,7 @@ class TaskRow:
     run_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
-    metadata: JSON = None
+    metadata: Any = None
     run_id: int | None = None
     workflow: str | None = None
     waiting: Waiting | None = None
@@ -527,7 +527,7 @@ class RunEvent:
     attempt: int
     finished_at: datetime
     input: dict[str, Any]
-    result: JSON
+    result: Any
     error: dict[str, Any] | None
 
 

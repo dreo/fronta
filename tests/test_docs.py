@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import inspect
 import re
+import subprocess
 import sys
 from functools import partial
 from typing import Any
@@ -166,6 +167,8 @@ async def test_reference(names, dsn, client):
                 await Worker(client, [names["uppercase"]]).run(until_idle=True)
             continue
         await execute(code, names)
+        if "ON CONFLICT" in code:  # the second click
+            await execute(code, names)
         if test := names.pop("test_page_is_fetched_again", None):
             await test()
     await engine.dispose()
@@ -181,6 +184,18 @@ async def test_reference(names, dsn, client):
     assert [run.state["answer"] for run in await client.list_runs(workflow="Approval")] == ["yes"]
     words = {run.key: run.state["words"] for run in await client.list_runs(workflow="Report")}
     assert words == {"monday": 2, "1": 2, "2": 2, "3": 2}
+    mails = [(await client.get_task(t.id)).input for t in await client.list_tasks(type="send_mail")]
+    assert mails.count({"to": "b@example.com"}) == 1
+
+
+async def test_the_examples_pass_a_strict_type_check(tmp_path):
+    for code in blocks(README):
+        if name := re.match(r"# (\w+\.py)", code):
+            (tmp_path / name[1]).write_text(code)
+    command = [sys.executable, "-m", "mypy", "--strict", "--config-file=", tmp_path, "examples"]
+    process = await asyncio.create_subprocess_exec(*command, cwd=REPO, stdout=subprocess.PIPE)
+    output, _ = await process.communicate()
+    assert process.returncode == 0, output.decode()
 
 
 def test_links():

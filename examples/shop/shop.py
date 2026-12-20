@@ -19,8 +19,7 @@ import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
-from typing import Any, NoReturn
+from typing import Any
 
 import httpx
 from fastapi import FastAPI, HTTPException
@@ -45,7 +44,7 @@ class Base(DeclarativeBase): ...
 class Order(Base):
     __tablename__ = "orders"
     id: Mapped[int] = mapped_column(primary_key=True)
-    cart: Mapped[str] = mapped_column(unique=True)  # two clicks on "buy" are one order
+    cart: Mapped[str] = mapped_column(unique=True)  # so two clicks on "buy" are one order
     email: Mapped[str]
     item: Mapped[str]
     cents: Mapped[int]
@@ -98,7 +97,7 @@ type Ctx = fronta.Context[Resources]
 
 
 @fronta.task("pay", input=Job, limit="payments", tags=["payments"])
-async def pay(ctx: Ctx, job: Job) -> dict[str, str]:
+async def pay(ctx: Ctx, job: Job) -> None:
     async with ctx.state.db() as db:
         order = await db.get_one(Order, job.order)
     answer = await ctx.state.payments.post(
@@ -108,7 +107,7 @@ async def pay(ctx: Ctx, job: Job) -> dict[str, str]:
     )
     if answer.status_code == httpx.codes.PAYMENT_REQUIRED:
         raise fronta.NonRetryableError(answer.json()["detail"])
-    return answer.raise_for_status().json()
+    answer.raise_for_status()
 
 
 @fronta.task("reserve", input=Job)
@@ -119,7 +118,7 @@ async def reserve(ctx: Ctx, job: Job) -> None:
         if item is None:
             return  # an earlier start of this task did it
         take = update(Stock).where(Stock.item == item, Stock.left > 0).values(left=Stock.left - 1)
-        if not (await db.execute(take)).rowcount:
+        if await db.scalar(take.returning(Stock.left)) is None:
             raise fronta.NonRetryableError(f"{item} is sold out")
 
 
@@ -139,10 +138,9 @@ async def ship(ctx: Ctx, job: Job) -> None:
 async def undo(ctx: Ctx, job: Job) -> None:
     (await ctx.state.payments.delete(f"/charges/order-{job.order}")).raise_for_status()
     async with ctx.state.db.begin() as db:
-        mine = update(Order).where(Order.id == job.order, Order.status == "open")
-        item = await db.scalar(mine.values(status="cancelled").returning(Order.item))
+        await db.execute(update(Order).where(Order.id == job.order).values(status="cancelled"))
         back = update(Order).where(Order.id == job.order, Order.reserved).values(reserved=False)
-        if item and (await db.execute(back)).rowcount:
+        if item := await db.scalar(back.returning(Order.item)):  # not again at a second start
             await db.execute(update(Stock).where(Stock.item == item).values(left=Stock.left + 1))
 
 
@@ -185,7 +183,7 @@ class OrderFlow:
 
 
 flow = OrderFlow()
-TASKS: list[fronta.TaskDefinition[Any, Any]] = [pay, reserve, invoice, ship, undo, mail]
+TASKS: list[fronta.TaskDefinition] = [pay, reserve, invoice, ship, undo, mail]
 worker = fronta.Worker(client, TASKS, workflows=[flow], lifespan=resources)
 
 
@@ -228,7 +226,9 @@ async def buy(new: NewOrder) -> dict[str, int]:
 @web.get("/orders/{order}")
 async def look(order: int) -> dict[str, Any]:
     async with web.state.shop.db() as db:
-        found = await db.get(Order, order) or _not_found()
+        found = await db.get(Order, order)
+    if found is None:
+        raise HTTPException(404, "no such order")
     (run,) = await client.list_runs(workflow="OrderFlow", id=str(order))
     return {"status": found.status} | {k: run.state[k] for k in ("waits_for", "failed")}
 
@@ -239,19 +239,6 @@ async def approve(order: int, *, ok: bool) -> None:
         if "approval" not in run.state.get("waits_for", []):
             raise HTTPException(409, "this order does not wait for an approval")
         await flow.done(run, "approval", None if ok else "we cannot accept this order")
-
-
-@web.post("/orders/{order}/mail")
-async def mail_again(order: int) -> dict[str, int]:
-    async with web.state.shop.db() as db:
-        found = await db.get(Order, order) or _not_found()
-    job = Mail(to=found.email, text=f"your order {order} is {found.status}")
-    soon = datetime.now(UTC) + timedelta(seconds=10)  # until then, each more click is the same mail
-    return {"task": await client.enqueue(mail, job, key=f"order-{order}", run_at=soon)}
-
-
-def _not_found() -> NoReturn:
-    raise HTTPException(404, "no such order")
 
 
 # ---------------------------------------------------------------- two more programs
