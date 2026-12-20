@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import sqlite3
 from collections import Counter
@@ -16,7 +17,15 @@ import aiosqlite
 import pytest
 import pytest_asyncio
 
-from fronta import Client, NotRequeueable, Settings, TaskNotFound, Worker, sqlite_runs
+from fronta import (
+    Client,
+    ConfigurationError,
+    NotRequeueable,
+    Settings,
+    TaskNotFound,
+    Worker,
+    sqlite_runs,
+)
 from tests.conftest import FAST, running, running_all, wait_until
 from tests.workers import In, sleep_task
 
@@ -299,13 +308,14 @@ async def _ended(client):
 
 
 @pytest.mark.parametrize("first", ["nothing", "a write"])
-async def test_a_client_call_in_workflow_code_says_what_to_use(client, first):
+@pytest.mark.parametrize("call", ["enqueue", "cancel"])
+async def test_a_client_call_in_workflow_code_says_what_to_use(client, first, call):
     """It would wait for its own transaction, so it is refused before the first write too."""
 
     async def work(run, _call):
         if first == "a write":
             await run.enqueue(sleep_task, In())
-        await client.enqueue(sleep_task, In())
+        await (client.enqueue(sleep_task, In()) if call == "enqueue" else client.cancel(1))
 
     workflow = Seen(work)
     async with running(Worker(client, [sleep_task], workflows=[workflow])):
@@ -316,7 +326,7 @@ async def test_a_client_call_in_workflow_code_says_what_to_use(client, first):
 
         await wait_until(failed)
         (row,) = await client.list_runs()
-    assert "in a workflow: `run.enqueue`" in row.error["message"]
+    assert "in a workflow: `run.enqueue`, `run.cancel_task`" in row.error["message"]
     assert len(await client.list_tasks()) == 1
 
 
@@ -350,18 +360,23 @@ async def _sqlite3(path, **options):
         yield db
 
 
+BY_ITSELF = [{"isolation_level": None}, {"autocommit": True}]
+"""On such a connection, each statement commits by itself."""
+
+
 @pytest.mark.parametrize("connect", [_sqlite3, aiosqlite.connect])
-@pytest.mark.parametrize(
-    ("options", "by_itself"),
-    [
-        ({}, False),
-        ({"autocommit": False}, False),
-        ({"isolation_level": None}, True),
-        ({"autocommit": True}, True),
-    ],
-)
-async def test_a_run_in_a_transaction_of_the_application(client, connect, options, by_itself):
-    """The application commits, except on a connection that commits each statement by itself."""
+@pytest.mark.parametrize("options", BY_ITSELF)
+async def test_a_bound_run_needs_an_open_transaction(client, connect, options):
+    async with connect(client.settings.dsn.removeprefix("sqlite:///"), **options) as conn:
+        with pytest.raises(ConfigurationError, match="BEGIN IMMEDIATE"):
+            async with client.bind(conn).run(Seen(), "a") as run:
+                await run.enqueue(sleep_task, In())
+    assert await client.list_runs() == []
+
+
+@pytest.mark.parametrize("connect", [_sqlite3, aiosqlite.connect])
+@pytest.mark.parametrize("options", [{}, {"autocommit": False}, *BY_ITSELF])
+async def test_a_run_in_a_transaction_of_the_application(client, connect, options):
     workflow, path = Seen(), client.settings.dsn.removeprefix("sqlite:///")
     (old,) = await _add(client, workflow, "a", In())
     await client.cancel(old)
@@ -369,11 +384,17 @@ async def test_a_run_in_a_transaction_of_the_application(client, connect, option
         conn.row_factory, conn.text_factory = sqlite3.Row, bytes  # only for the application
 
         async def end(what):
-            ending = getattr(conn, what)()
-            if ending is not None:
+            by_hand = options in BY_ITSELF
+            ending = conn.execute(what) if by_hand else getattr(conn, what)()
+            if inspect.isawaitable(ending):
                 await ending
 
+        async def begin():
+            if options in BY_ITSELF:
+                await client.bind(conn).conn.execute("BEGIN IMMEDIATE")
+
         bound = client.bind(conn)
+        await begin()
         with contextlib.suppress(ZeroDivisionError):
             async with bound.run(workflow, "undone") as run:
                 await run.enqueue(sleep_task, In())
@@ -389,21 +410,25 @@ async def test_a_run_in_a_transaction_of_the_application(client, connect, option
         async with bound.run(workflow, "b") as run:
             closed = await run.enqueue(sleep_task, In(n=1))
             await run.cancel()
-        assert len(await client.list_runs()) == (2 if by_itself else 1)
+        assert len(await client.list_runs()) == 1
         await end("rollback")
-        assert len(await client.list_tasks()) == (4 if by_itself else 1)
-        if not by_itself:
-            async with bound.run(workflow, "a") as run:
-                run.state["x"] = 1
-            await end("commit")
+        assert len(await client.list_tasks()) == 1
+        await begin()
+        async with bound.run(workflow, "a") as run:
+            assert run.state == {}
+            run.state["x"] = "é"
+            assert await run.retry(old)
+            assert await run.cancel_task(old)
+            assert not await run.cancel_task(old)
+        async with bound.run(workflow, "b") as run:
+            closed = await run.enqueue(sleep_task, In(n=1))
+            await run.cancel()
+        await end("commit")
     states = {r.key: (r.state, r.cancelled_at is None) for r in await client.list_runs()}
-    if by_itself:
-        assert states == {"a": ({"x": "é"}, True), "b": ({}, False)}
-        assert (await client.get_task(closed)).state == "cancelled"
-        with pytest.raises(NotRequeueable, match="only the workflow"):
-            await client.requeue(closed)
-    else:
-        assert states == {"a": ({"x": 1}, True)}
+    assert states == {"a": ({"x": "é"}, True), "b": ({}, False)}
+    assert (await client.get_task(closed)).state == "cancelled"
+    with pytest.raises(NotRequeueable, match="only the workflow"):
+        await client.requeue(closed)
 
 
 # ------------------------------------------------------------------ several clients

@@ -31,7 +31,8 @@ used, so a module can create it at import; `dsn` replaces the address in them.
   `psycopg.OperationalError`. Repeat the call. Workers repeat their own calls.
 - A worker that shares the client also shares its connections. Give a busy worker its own client or a larger
   `pool_size`.
-- `await client.init()` creates the tables, like [`fronta db init`](#initialization-and-upgrades).
+- `await client.init()` creates the tables, like [`fronta db init`](#initialization-and-upgrades). Without them,
+  each call raises `ConfigurationError`.
 
 ## Tasks
 
@@ -62,6 +63,8 @@ async def resources(worker: fronta.Worker) -> AsyncIterator[Path]:
 worker = fronta.Worker(client, [resize], lifespan=resources)
 ```
 
+- The handler is an `async def`, or anything else that returns an awaitable. A plain `def` raises `TypeError` when
+  its module is imported.
 - `input` is a Pydantic model. `output` is one too, or left out: then each JSON value is a result.
 - `limit` names a [limit](#limits), and `tags` are names for [`pause`](#pauses).
 - A definition has no retry rules: [`retries`](#retries-and-reasons) belongs to the call, the timeout and the
@@ -428,6 +431,10 @@ together at the end, or nothing after an error.
   returns False if the task already runs again or has ended again since this event.
   `NotRequeueable`: the task has succeeded. `TaskNotFound`: it is not of this run, or it was deleted after
   `retention_s`; then add a new task.
+- `await run.cancel_task(event or id)` cancels one task of this run, [like `client.cancel`](#cancel-and-timeout), but
+  together with the run. A queued task ends, and its `key` is free for a new one. A running one gets the request at
+  the end of the block, so it can still succeed. In a `tx.run`, commit soon, as below. The end is an event
+  in both cases. False: the task has already ended. `TaskNotFound` as above. [Example](#a-person-with-a-time-limit).
 - `await run.cancel()` cancels all open tasks and closes the run for good: `on_events` is not called any more,
   and new tasks and retries raise `RunClosed`. `run.cancelled` says if this was done. In a `tx.run`, commit
   soon: until then the running tasks of the run cannot renew their leases, and could end as `worker_lost`.
@@ -450,6 +457,43 @@ Each task of the run that ends for good, also one that `on_events` added, is one
   and, from a handler, `traceback`, if the `reason` is `error`, `non_retryable`, `invalid_input` or
   `invalid_result`. After `timeout`, `worker_lost`, `shutdown` and `stopped` it has only `message`. After
   `cancelled` it is None or the error of an attempt before.
+
+### A person with a time limit
+
+A task that does nothing can be the timer. Its end is an event, and the answer of the person cancels it:
+
+```python
+class Order(BaseModel):
+    id: str
+
+
+@fronta.task("deadline", input=Order)
+async def deadline(ctx: fronta.Context, order: Order) -> None:
+    """Its end is the news."""
+
+
+class Approval:
+    async def on_events(self, run: fronta.Run, events: list[fronta.RunEvent]) -> None:
+        for event in events:  # of a cancelled timer too
+            if event.type == "deadline" and event.state == "succeeded":
+                run.state["answer"] = run.state["answer"] or "too late"
+
+
+async def ask(order: Order) -> None:
+    async with client.run(Approval(), order.id) as run:
+        if not run.state:
+            time = datetime.now(UTC) + timedelta(days=3)
+            run.state.update(answer=None, timer=await run.enqueue(deadline, order, run_at=time))
+
+
+async def answer(order: Order, text: str) -> bool:  # for example from your web page
+    async with client.run(Approval(), order.id) as run:
+        if run.state["answer"] is not None:
+            return False  # too late, or the second click
+        run.state["answer"] = text
+        await run.cancel_task(run.state["timer"])
+        return True
+```
 
 ### Errors in workflow code
 
@@ -877,9 +921,9 @@ this on SQLite; on PostgreSQL an open batch can still be acknowledged after it. 
 
 - `client.run()` takes the lock when it opens the run, so all writers wait until the block ends. Who waits for
   longer than `FRONTA_STATEMENT_TIMEOUT_S` gets `sqlite3.OperationalError`, not `TimeoutError`.
-- `on_events` and `decide_start` take it with their first write: `run.enqueue`, `run.retry`, `run.cancel` or any
-  SQL on `run.conn`. `run.state` is stored at the end. So compute first and write last. Code that keeps the
-  lock for longer than a third of `FRONTA_LEASE_S` fails.
+- `on_events` and `decide_start` take it with their first write: `run.enqueue`, `run.retry`, `run.cancel_task`,
+  `run.cancel` or any SQL on `run.conn`. `run.state` is stored at the end. So compute first and write last. Code
+  that keeps the lock for longer than a third of `FRONTA_LEASE_S` fails.
 - If somebody else changes the run before this first write, the method is called again with the new state and the
   new events. This is no error, and nothing of the call before is stored. With several busy worker processes
   it is frequent: with four, two of three calls, at the same number of tasks per second. After three such
@@ -986,8 +1030,7 @@ After a lost connection, each of them tries again at most about once per second.
 
 ## Security
 
-- **Database.** Inputs, results, progress and errors are in your database as JSON without encryption. The server and
-  the terminal never show the token of an attempt.
+- **Database.** Inputs, results, progress and errors are in your database as JSON without encryption.
 - **Server.** A token, and only the local host by default: [access](#server).
 - **Sandbox.** It holds a hostile program as far as the shared kernel does:
   [what it does not do](#what-the-sandbox-does-not-do).

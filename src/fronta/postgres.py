@@ -22,6 +22,7 @@ from uuid import uuid4
 
 import psycopg
 from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict
 from psycopg.pq import PipelineStatus, TransactionStatus
 from psycopg.rows import dict_row, tuple_row
 from psycopg_pool import AsyncConnectionPool
@@ -101,7 +102,7 @@ class Backfill(TypedDict):
 
 _TASK_COLUMNS = (
     "id", "type", "state", "reason", "priority", "key", "limit_key", "input", "result",
-    "error", "progress", "attempt", "max_attempts", "token", "lease_until", "worker",
+    "error", "progress", "attempt", "max_attempts", "lease_until", "worker",
     "cancel_requested_at", "created_at", "run_at", "started_at", "finished_at", "metadata",
     "run_id", "workflow",
 )  # fmt: skip
@@ -286,10 +287,10 @@ RETURNING id
 
 _REQUEST_CANCEL: sql.SQL | sql.Composed = sql.SQL("""
 UPDATE fronta.tasks
-SET cancel_requested_at = coalesce(cancel_requested_at, now()),
+SET cancel_requested_at = coalesce(cancel_requested_at, clock_timestamp()),
     state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END,
     reason = CASE WHEN state = 'queued' THEN 'cancelled' ELSE reason END,
-    finished_at = CASE WHEN state = 'queued' THEN now() ELSE finished_at END
+    finished_at = CASE WHEN state = 'queued' THEN clock_timestamp() ELSE finished_at END
 WHERE id = %(id)s AND state IN ('queued', 'running')
 RETURNING id, type, state, attempt, reason, run_id, workflow
 """)
@@ -394,9 +395,9 @@ DELETE FROM fronta.tasks WHERE id IN (
     SELECT id FROM fronta.tasks t
     WHERE state IN ('succeeded', 'failed', 'cancelled')
       AND finished_at < now() - make_interval(secs => %(retention_s)s)
-      -- The events of a run bring the results of its tasks.
-      AND (run_id IS NULL OR NOT EXISTS (SELECT 1 FROM fronta.run_events e
-          WHERE e.workflow = t.workflow AND e.run_id = t.run_id))
+      -- The event of a run brings the result of its task.
+      AND (run_id IS NULL OR NOT EXISTS (
+          SELECT 1 FROM fronta.run_events e WHERE e.task_id = t.id))
     ORDER BY finished_at LIMIT %(batch)s FOR UPDATE SKIP LOCKED)
 """)
 
@@ -670,6 +671,7 @@ def schema_sql() -> str:
         "{advice}": _OTHER_SCHEMA,
         "{priorities}": _PRIORITIES,
         "{published}": _PUBLISHED,
+        "{told}": _TOLD,
     }
     ddl = "\n".join(
         _resource(name) for name in ("schema.sql", "limits.sql", "runs.sql", "claim.sql")
@@ -703,6 +705,12 @@ class PostgresStore(PostgresRuns):
         psycopg.OperationalError,
         psycopg.InterfaceError,
     )
+    NOT_FOUND_ERRORS: ClassVar[tuple[type[Exception], ...]] = (
+        psycopg.errors.InvalidSchemaName,
+        psycopg.errors.UndefinedTable,
+        psycopg.errors.UndefinedFunction,
+        psycopg.errors.UndefinedColumn,
+    )
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -716,6 +724,15 @@ class PostgresStore(PostgresRuns):
         if not self.settings.dsn:  # libpq takes its own defaults for an empty one
             msg = "FRONTA_DSN is required to open a database connection"
             raise ConfigurationError(msg)
+        try:
+            conninfo_to_dict(self.settings.dsn)
+        except psycopg.ProgrammingError:  # its text can show the password
+            msg = (
+                "FRONTA_DSN is no valid address or has an unknown option: use"
+                " `postgresql://user:password@host/database`, with %XX for special characters,"
+                " or `sqlite:///file`"
+            )
+            raise ConfigurationError(msg) from None
         return self.settings.dsn
 
     def _connection_kwargs(self, name: str, timeout_s: float | None = None) -> dict[str, Any]:

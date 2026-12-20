@@ -191,7 +191,6 @@ class TaskRow:
     progress: JSON
     attempt: int
     max_attempts: int
-    token: UUID | None
     lease_until: datetime | None
     worker: str | None
     cancel_requested_at: datetime | None
@@ -450,6 +449,16 @@ _LAST_RUN_AT = datetime(9999, 12, 31, tzinfo=UTC)
 in the time zone of the session, and there it can be another year."""
 
 
+def check_run_at(value: datetime) -> None:
+    """For each time from the application at which a task can start."""
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        msg = f"run_at must be a timezone-aware datetime, got {value!r}"
+        raise InvalidInput(msg)
+    if not _FIRST_RUN_AT <= value <= _LAST_RUN_AT:
+        msg = f"run_at must be between {_FIRST_RUN_AT} and {_LAST_RUN_AT}, got {value}"
+        raise InvalidInput(msg)
+
+
 @dataclass(frozen=True, slots=True)
 class NewTask:
     """A checked enqueue request. Input and metadata are already encoded and cap-checked."""
@@ -473,14 +482,8 @@ class NewTask:
         check_key(self.limit_key, "limit_key")
         _check_integer(self.retries, "retries", 0, MAX_RETRIES)
         _check_integer(self.priority, "priority", MIN_PRIORITY, MAX_PRIORITY)
-        if self.run_at is None:
-            return
-        if self.run_at.utcoffset() is None:
-            msg = "run_at must be timezone-aware"
-            raise InvalidInput(msg)
-        if not _FIRST_RUN_AT <= self.run_at <= _LAST_RUN_AT:
-            msg = f"run_at must be between {_FIRST_RUN_AT} and {_LAST_RUN_AT}, got {self.run_at}"
-            raise InvalidInput(msg)
+        if self.run_at is not None:
+            check_run_at(self.run_at)
 
 
 @dataclass(frozen=True, slots=True)

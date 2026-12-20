@@ -157,8 +157,8 @@ CREATE TABLE IF NOT EXISTS fronta.runs (
     failures     integer NOT NULL DEFAULT 0,                                 -- deliveries in a row that failed,
     error        jsonb,                                                      --   the last error, and
     not_before   timestamptz,                                                --   the time of the next try
-    created_at   timestamptz NOT NULL DEFAULT now(),
-    updated_at   timestamptz NOT NULL DEFAULT now(),                         -- last opened or delivered
+    created_at   timestamptz NOT NULL DEFAULT clock_timestamp(),             -- the transaction can be old
+    updated_at   timestamptz NOT NULL DEFAULT clock_timestamp(),             -- last opened or delivered
     UNIQUE (workflow, key)
 );
 CREATE INDEX IF NOT EXISTS runs_workflow_idx ON fronta.runs (workflow, id);  -- lists
@@ -175,6 +175,7 @@ CREATE TABLE IF NOT EXISTS fronta.run_events (
     PRIMARY KEY (workflow, run_id, seq)
 ) WITH (autovacuum_vacuum_scale_factor = 0.01, autovacuum_vacuum_threshold = 1000,
     autovacuum_vacuum_cost_delay = 0);
+CREATE INDEX IF NOT EXISTS run_events_task_idx ON fronta.run_events (task_id);  -- the purge of tasks
 
 CREATE TABLE IF NOT EXISTS fronta.subscriptions (
     name text PRIMARY KEY CHECK (octet_length(name) BETWEEN 1 AND 255),
@@ -193,7 +194,7 @@ CREATE TABLE IF NOT EXISTS fronta.events (
     state text NOT NULL,
     attempt integer NOT NULL,
     reason text,
-    created_at timestamptz NOT NULL DEFAULT now()
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp()                -- the transaction can be old
 ) WITH (autovacuum_vacuum_scale_factor = 0.01, autovacuum_vacuum_threshold = 1000,
     autovacuum_vacuum_cost_delay = 0);
 CREATE UNIQUE INDEX IF NOT EXISTS events_subscription_seq_uidx

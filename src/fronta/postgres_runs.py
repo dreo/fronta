@@ -11,7 +11,7 @@ from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row, tuple_row
 
 from fronta.model import Reason, RunDetail, RunEvent, RunRow, State, WorkflowStats
-from fronta.store import retried
+from fronta.store import not_of_run, retried
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -27,7 +27,7 @@ _COLUMNS = sql.SQL(
 # One statement creates the run or locks it, waits for its last holder and sees what that one wrote.
 _OPEN = sql.SQL("""
 INSERT INTO fronta.runs (workflow, key) VALUES (%(workflow)s, %(key)s)
-ON CONFLICT (workflow, key) DO UPDATE SET updated_at = now() RETURNING {columns}
+ON CONFLICT (workflow, key) DO UPDATE SET updated_at = clock_timestamp() RETURNING {columns}
 """).format(columns=_COLUMNS)
 _LOCK = sql.SQL("""
 WITH locked AS (SELECT {columns} FROM fronta.runs WHERE id = %(id)s FOR UPDATE)
@@ -121,6 +121,15 @@ class PostgresRuns:
         async with conn.cursor(row_factory=tuple_row) as cur:
             await cur.execute("SELECT * FROM fronta.cancel_run(%s, %s)", (run.workflow, run.id))
             return [row[0] for row in await cur.fetchall()]
+
+    async def cancel_queued(self, conn: Conn, run: RunRow, task_id: int) -> State | None:
+        async with conn.cursor(row_factory=tuple_row) as cur:
+            await cur.execute("SELECT fronta.cancel_queued(%s, %s)", (run.id, task_id))
+            row = await cur.fetchone()
+        assert row is not None  # noqa: S101  # it always answers
+        if row[0] is None:
+            raise not_of_run(run, task_id)
+        return None if row[0] == "ended" else State(row[0])
 
     async def retry(  # every argument is a distinct input of the retry
         self,

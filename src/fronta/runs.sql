@@ -76,7 +76,7 @@ RETURNS void LANGUAGE plpgsql VOLATILE SET enable_seqscan = off AS $fronta$
 BEGIN
     IF cardinality(p_seqs) > 0 THEN
         DELETE FROM fronta.run_events e WHERE e.workflow = p_workflow AND e.run_id = p_run AND e.seq = ANY(p_seqs);
-        UPDATE fronta.runs r SET state = coalesce(p_state, r.state), updated_at = now(),
+        UPDATE fronta.runs r SET state = coalesce(p_state, r.state), updated_at = clock_timestamp(),
             failures = 0, error = NULL, not_before = NULL WHERE r.id = p_run;
     ELSE
         UPDATE fronta.runs r SET state = p_state WHERE r.id = p_run;
@@ -115,11 +115,12 @@ CREATE OR REPLACE FUNCTION fronta.open_tasks(p_run bigint) RETURNS SETOF bigint 
         ORDER BY t.run_id, t.state, t.id) t
 $fronta$;
 
--- Closes a run and cancels its open tasks. Returns the running ones: they get a cancel request.
+-- Closes a run and cancels its open tasks. Returns the running ones: they get a cancel request. now() would
+-- be the begin of the transaction of the application, and the purge could delete the run at once.
 CREATE OR REPLACE FUNCTION fronta.cancel_run(p_workflow text, p_run bigint) RETURNS SETOF bigint
 LANGUAGE plpgsql VOLATILE SET enable_seqscan = off AS $fronta$
 BEGIN
-    UPDATE fronta.runs r SET cancelled_at = now(), error = NULL, failures = 0 WHERE r.id = p_run;
+    UPDATE fronta.runs r SET cancelled_at = clock_timestamp(), error = NULL, failures = 0 WHERE r.id = p_run;
     DELETE FROM fronta.run_events e WHERE e.workflow = p_workflow AND e.run_id = p_run;
     RETURN QUERY WITH open AS (
         SELECT t.id FROM fronta.tasks t
@@ -127,19 +128,42 @@ BEGIN
             AND t.finished_at IS NULL  -- it can end during the wait for its lock
         ORDER BY t.id FOR UPDATE  -- in the order of completions and renewals
     ), applied AS (
-        UPDATE fronta.tasks t SET cancel_requested_at = coalesce(t.cancel_requested_at, now()),
+        UPDATE fronta.tasks t SET cancel_requested_at = coalesce(t.cancel_requested_at, clock_timestamp()),
             state = CASE WHEN t.state = 'queued' THEN 'cancelled' ELSE t.state END,
             reason = CASE WHEN t.state = 'queued' THEN 'cancelled' ELSE t.reason END,
-            finished_at = CASE WHEN t.state = 'queued' THEN now() END
+            finished_at = CASE WHEN t.state = 'queued' THEN clock_timestamp() END
         FROM open WHERE t.id = open.id RETURNING t.id, t.type, t.state, t.attempt, t.reason
     ), published AS ({published} WHERE a.state = 'cancelled')
     SELECT applied.id FROM applied WHERE applied.state = 'running';
 END;
 $fronta$;
 
+-- Cancels a task of a run if it is queued: no claim can start it, also before the commit. Returns `cancelled`
+-- then, and else `running` for an active one, `ended`, or NULL if the run has no such task.
+CREATE OR REPLACE FUNCTION fronta.cancel_queued(p_run bigint, p_task bigint) RETURNS text
+LANGUAGE plpgsql VOLATILE SET enable_seqscan = off AS $fronta$
+DECLARE
+    v_outcome text;
+BEGIN
+    WITH applied AS (
+        UPDATE fronta.tasks t SET state = 'cancelled', reason = 'cancelled', cancel_requested_at = clock_timestamp(),
+            finished_at = clock_timestamp()
+        WHERE t.id = p_task AND t.run_id = p_run AND t.state = 'queued'
+        RETURNING t.id, t.type, t.state, t.attempt, t.reason, t.run_id, t.workflow
+    ), published AS ({published}), told AS ({told})
+    SELECT applied.state INTO v_outcome FROM applied;
+    IF NOT FOUND THEN
+        SELECT CASE WHEN t.finished_at IS NULL THEN 'running' ELSE 'ended' END INTO v_outcome
+        FROM fronta.tasks t WHERE t.id = p_task AND t.run_id = p_run;
+    END IF;
+    RETURN v_outcome;
+END;
+$fronta$;
+
 -- Queues a failed or cancelled task of a run for one more start, and its undelivered event is no news any
--- more; without any news, the last error of the run is solved. `p_finished` is the end that the caller knows; NULL: any. Returns `queued` and the type, or what is
--- in the way: `missing`, `duplicate` (of its key), or the state of the task.
+-- more; without any other news, the last error of the run is solved. `p_finished` is the end that the caller
+-- knows; NULL: any. Returns `queued` and the type, or what is in the way: `missing`, `duplicate` (of its key),
+-- or the state of the task.
 CREATE OR REPLACE FUNCTION fronta.retry(p_workflow text, p_run bigint, p_task bigint, p_finished timestamptz,
     p_delay double precision) RETURNS TABLE (outcome text, task_type text)
 LANGUAGE plpgsql VOLATILE SET enable_seqscan = off AS $fronta$
@@ -168,8 +192,7 @@ BEGIN
             ), published AS ({published})
             SELECT applied.state INTO outcome FROM applied;
             outcome := coalesce(outcome, 'missing');  -- purged in this moment
-            DELETE FROM fronta.run_events e
-                WHERE e.workflow = p_workflow AND e.run_id = p_run AND e.task_id = p_task;
+            DELETE FROM fronta.run_events e WHERE e.task_id = p_task;
             UPDATE fronta.runs r SET failures = 0, error = NULL, not_before = NULL
                 WHERE r.id = p_run AND r.failures > 0 AND NOT EXISTS (SELECT 1 FROM fronta.run_events e
                     WHERE e.workflow = p_workflow AND e.run_id = p_run);

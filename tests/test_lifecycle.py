@@ -50,7 +50,6 @@ async def test_success_stores_every_json_value_kind(client, run_worker, value):
     assert row.result == value
     assert row.error is row.reason is None
     assert row.finished_at is not None
-    assert row.token is None
     assert row.lease_until is None
 
 
@@ -168,7 +167,6 @@ async def test_exception_retries_with_backoff_then_fails_after_the_budget(client
         final = await settled(client, task_id, State.FAILED)
     assert (final.attempt, final.reason) == (3, Reason.ERROR)
     assert final.finished_at is not None
-    assert final.token is None
 
 
 async def test_exception_messages_with_nul_bytes_are_stored_sanitized(client, run_worker):

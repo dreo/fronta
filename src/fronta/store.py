@@ -61,14 +61,17 @@ def key_in_use(owner_id: int, task: NewTask) -> KeyInUse:
     )
 
 
+def not_of_run(run: RunRow, task_id: int) -> TaskNotFound:
+    return TaskNotFound(f"run {run.key!r} has no task {task_id}, or it was purged")
+
+
 def retried(run: RunRow, task_id: int, outcome: str, task_type: str | None) -> str | None:
     """The answer of `Store.retry`. `outcome`: `missing`, `duplicate` or the state of the task."""
     if outcome == "duplicate":
         msg = f"task {task_id} has an active duplicate"
         raise NotRequeueable(msg)
     if outcome == "missing":
-        msg = f"run {run.key!r} has no task {task_id}, or it was purged"
-        raise TaskNotFound(msg)
+        raise not_of_run(run, task_id)
     if outcome == State.SUCCEEDED:
         msg = f"task {task_id} has succeeded; only failed or cancelled tasks can run again"
         raise NotRequeueable(msg)
@@ -81,6 +84,9 @@ class Store[TxT](Protocol):
 
     TEMPORARY_ERRORS: ClassVar[tuple[type[Exception], ...]]
     """The database did not answer: the same call can work later. The write may have committed."""
+
+    NOT_FOUND_ERRORS: ClassVar[tuple[type[Exception], ...]]
+    """What a statement of Fronta raises, perhaps among other things, if the schema is missing."""
 
     # ------------------------------------------------------------------ connections
 
@@ -177,8 +183,8 @@ class Store[TxT](Protocol):
         not started: `started_at` is None, and `attempt` does not count this one before
         `mark_started`. However many tasks of other gates wait, the claim does not become slower.
 
-        `token` fences all attempts of this claim and must be new for each one. A caller that makes
-        it can give the tasks back if the answer gets lost.
+        `token` fences all attempts of this claim and must be new for each one. The rows do not have
+        it. A caller that makes it can also give the tasks back if the answer gets lost.
         """
 
     async def next_wake(
@@ -354,6 +360,14 @@ class Store[TxT](Protocol):
         the task is active, or it has finished again since `finished_at`; such a task gets no lock.
         `TaskNotFound`: the run has no such task.
         `NotRequeueable`: it has succeeded, or an active task has its key.
+        """
+
+    async def cancel_queued(self, tx: TxT, run: RunRow, task_id: int) -> State | None:
+        """Cancel a task of this run if it is queued; its end is an event of the run.
+
+        `RUNNING`: the task is active. It gets no lock, because its completion would wait until the
+        commit: call `request_cancel` at the end of the transaction. None: the task has ended.
+        `TaskNotFound`: the run has no such task.
         """
 
     async def cancel_run(self, tx: TxT, run: RunRow) -> list[int]:

@@ -852,6 +852,92 @@ async def test_on_events_can_cancel_its_run(client, run_worker):
     assert workflow.events("race") == [(1, "succeeded", None, 1)]
 
 
+async def test_a_workflow_can_cancel_one_task(client, run_worker):
+    """A queued task ends with the block, and its key is free in it. The end is an event."""
+    workflow, far = Recorder(), datetime.now(UTC) + timedelta(days=3)
+    foreign = await client.enqueue(total_task, Job(), run_at=far)
+    async with client.run(workflow, "a") as run:
+        old = await run.enqueue(total_task, Job(n=1), run_at=far, key="timer")
+    with contextlib.suppress(ZeroDivisionError):
+        async with client.run(workflow, "a") as run:
+            assert await run.cancel_task(old)
+            _ = 1 / 0
+    assert (await client.get_task(old)).state == "queued"
+    async with client.run(workflow, "a") as run:
+        assert await run.cancel_task(old)
+        assert not await run.cancel_task(old)
+        new = await run.enqueue(total_task, Job(n=2), run_at=far, key="timer")
+        assert new != old
+        for unknown in (foreign, 10**9):
+            with pytest.raises(TaskNotFound):
+                await run.cancel_task(unknown)
+    row = await client.get_task(old)
+    assert (row.state, row.reason, row.attempt) == ("cancelled", "cancelled", 0)
+    async with run_worker(Worker(client, [total_task], workflows=[workflow])):
+        await until_seen(workflow, "a", 1)
+        async with client.run(workflow, "a") as run:
+            (event,) = workflow.calls[0][1]
+            assert not await run.cancel_task(event)
+            assert await run.cancel_task(new)
+            assert await run.retry(event, delay=1000)
+            assert await run.cancel_task(event)  # it waits again since this event
+        await until_seen(workflow, "a", 3)
+    ends = [(n, "cancelled", "cancelled", 0) for n in (1, 1, 2)]
+    assert sorted(workflow.events("a")) == ends
+    async with client.run(workflow, "a") as run:
+        await run.cancel()
+        with pytest.raises(RunClosed):
+            await run.cancel_task(new)
+    assert (await client.get_task(foreign)).state == "queued"
+
+
+async def test_on_events_can_cancel_a_running_task(client, run_worker):
+    """The others go on, and retries do not bring it back."""
+
+    class FirstWins(Recorder):
+        async def on_events(self, run, events) -> None:
+            await super().on_events(run, events)
+            if run.state["seen"] == 1:
+                assert await run.cancel_task(run.state["loser"])
+
+    workflow = FirstWins()
+    async with run_worker(Worker(client, [job_task], workflows=[workflow])):
+        async with client.run(workflow, "race") as run:
+            await run.enqueue(job_task, Job(n=1, sleep_s=0.3))
+            run.state["loser"] = await run.enqueue(job_task, Job(n=2, sleep_s=60), retries=5)
+            await run.enqueue(job_task, Job(n=3, sleep_s=1.5))
+        await until_seen(workflow, "race", 3)
+    assert workflow.events("race") == [
+        (1, "succeeded", None, 1),
+        (2, "cancelled", "cancelled", 1),
+        (3, "succeeded", None, 1),
+    ]
+
+
+@pytest.mark.postgres  # on SQLite, code that has written holds the lock of the whole file
+async def test_a_running_task_can_end_while_the_code_cancels_it(client, run_worker):
+    """A lock on its row would hold up its end, and those of other tasks that commit with it."""
+
+    class Slow(Recorder):
+        async def on_events(self, run, events) -> None:
+            await super().on_events(run, events)
+            if other := run.state.pop("other", None):
+                assert await run.cancel_task(other)
+
+                async def ended() -> bool:
+                    return (await client.get_task(other)).state == "succeeded"
+
+                await wait_until(ended, timeout=5)
+
+    workflow = Slow()
+    async with run_worker(Worker(client, [job_task], workflows=[workflow])):
+        async with client.run(workflow, "a") as run:
+            await run.enqueue(job_task, Job(n=1))
+            run.state["other"] = await run.enqueue(job_task, Job(n=2, sleep_s=1))
+        await until_seen(workflow, "a", 2)
+    assert workflow.events("a") == [(1, "succeeded", None, 1), (2, "succeeded", None, 1)]
+
+
 async def test_an_open_transaction_with_a_cancelled_run_costs_no_other_lease(client, run_worker):
     """It holds the running tasks of this run for longer than a lease."""
     workflow = Recorder()
@@ -877,6 +963,66 @@ async def test_an_open_transaction_with_a_cancelled_run_costs_no_other_lease(cli
 
 
 # ------------------------------------------------------------------ retention
+
+
+async def test_times_in_a_long_transaction_are_those_of_the_change(client, dsn, run_worker):
+    """PostgreSQL has also the begin of the transaction: a purge could delete the news at once."""
+    workflow = Recorder()
+    async with client.subscribe("audit"):
+        pass
+    async with client.transaction() as tx:
+        await tx.enqueue(total_task, Job())  # PostgreSQL begins with the first statement
+        await asyncio.sleep(1.2)
+        before = datetime.now(UTC)
+        async with tx.run(workflow, "a") as run:
+            task_id = await run.enqueue(job_task, Job())
+            await run.cancel()
+    row, (closed,) = await client.get_task(task_id), await client.list_runs()
+    assert min(row.finished_at, row.cancel_requested_at) >= before
+    assert min(closed.created_at, closed.updated_at, closed.cancelled_at) >= before
+    tidy = Client(settings=Settings(dsn=dsn, **FAST | {"retention_s": 1, "purge_interval_s": 0.05}))
+    async with run_worker(Worker(tidy, [job_task], workflows=[workflow])):
+        await asyncio.sleep(0.3)
+    assert (await client.get_task(task_id)).state == "cancelled"
+    assert [s.backlog for s in (await client.stats()).subscriptions] == [1]
+    with pytest.raises(RunClosed):
+        async with client.run(workflow, "a") as run:
+            await run.enqueue(job_task, Job())
+
+
+async def test_the_end_of_a_slow_delivery_is_a_sign_of_life(client, run_worker):
+    class Slow(Recorder):
+        async def on_events(self, run, events) -> None:
+            await run.conn.execute("SELECT 1")
+            await asyncio.sleep(0.5)
+            self.end = datetime.now(UTC)
+            await super().on_events(run, events)
+
+    workflow = Slow()
+    async with run_worker(Worker(client, [job_task], workflows=[workflow])):
+        async with client.run(workflow, "a") as run:
+            await run.enqueue(job_task, Job())
+        await until_seen(workflow, "a", 1)
+    (row,) = await client.list_runs()
+    assert row.updated_at >= workflow.end
+
+
+async def test_the_purge_leaves_only_the_tasks_whose_event_waits(client, conn, run_worker):
+    """A run that always has news must not keep its whole history."""
+    workflow = Recorder()
+    async with client.run(workflow, "a") as run:
+        await run.enqueue_many(job_task, [Job(n=n) for n in range(5)])
+    async with run_worker(Worker(client, [job_task], workflows=[workflow])):
+        await until_seen(workflow, "a", 5)
+    async with client.run(workflow, "a") as run:
+        waiting = await run.enqueue(job_task, Job(n=5))
+    await Worker(client, [job_task]).run(until_idle=True)
+    await conn.execute("UPDATE fronta.tasks SET finished_at = now() - interval '9000 hour'")
+    assert await client.store.purge_tasks(conn, 60, 10) == 5
+    assert [t.id for t in await client.list_tasks()] == [waiting]
+    async with run_worker(Worker(client, [], workflows=[workflow])):
+        await until_seen(workflow, "a", 6)
+    assert await client.store.purge_tasks(conn, 60, 10) == 1
 
 
 async def test_the_purge_deletes_closed_and_idle_runs(client, conn):

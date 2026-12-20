@@ -9,7 +9,7 @@ import pytest
 
 from fronta import Reason, State
 from fronta.model import Applied, Completion, NewTask
-from tests.conftest import settle
+from tests.conftest import CLAIM_TOKEN, completion, settle
 from tests.workers import sleep_task
 
 
@@ -19,7 +19,11 @@ async def setup(client, conn, n=1, retries=2):
     ids = [await client.store.enqueue(conn, NewTask("sleep", "{}", retries)) for _ in range(n)]
     rows = [
         (
-            (await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=1)).tasks
+            (
+                await client.store.claim(
+                    conn, types=["sleep"], worker="w", lease_s=30, count=1, token=CLAIM_TOKEN
+                )
+            ).tasks
             or [None]
         )[0]
         for _ in ids
@@ -52,14 +56,13 @@ async def test_reap_before_completion_rejects_the_stale_completion(client, conn)
     assert not await settle(client, conn, row, "succeed", "1")
     assert await settle(client, conn, row, Reason.ERROR, "{}") is None
     assert await settle(client, conn, row, "release") is None
-    assert await client.store.renew(conn, [(row.id, row.token)], 30) == {}
-    assert not await client.store.set_progress(conn, row.id, row.token, "1")
+    assert await client.store.renew(conn, [(row.id, CLAIM_TOKEN)], 30) == {}
+    assert not await client.store.set_progress(conn, row.id, CLAIM_TOKEN, "1")
     final = await client.get_task(row.id)
     assert final.state is State.QUEUED
     assert (final.attempt, final.reason) == (1, Reason.WORKER_LOST)
     assert final.result is None
     assert "worker w did not renew its lease" in final.error["message"]
-    assert final.token is None
 
 
 async def test_stale_writer_cannot_touch_the_replacement_attempt(client, conn):
@@ -67,27 +70,30 @@ async def test_stale_writer_cannot_touch_the_replacement_attempt(client, conn):
     await expire(conn, first.id)
     await client.store.reap(conn)
     second = (
-        (await client.store.claim(conn, types=["sleep"], worker="w2", lease_s=30, count=1)).tasks
+        (
+            await client.store.claim(
+                conn, types=["sleep"], worker="w2", lease_s=30, count=1, token=(new := uuid4())
+            )
+        ).tasks
         or [None]
     )[0]
     assert second.id == first.id
     assert second.attempt == 2
-    assert second.token != first.token
     assert not await settle(client, conn, first, "succeed", '"stale"')
     assert await settle(client, conn, first, Reason.ERROR, "{}") is None
-    assert await client.store.renew(conn, [(first.id, first.token)], 30) == {}
+    assert await client.store.renew(conn, [(first.id, CLAIM_TOKEN)], 30) == {}
     mid = await client.get_task(first.id)
     assert mid.state is State.RUNNING
     assert mid.attempt == 2
     assert mid.worker == "w2"
-    assert await settle(client, conn, second, "succeed", '"fresh"')
+    assert await client.store.complete(conn, [completion(second, "succeed", '"fresh"', token=new)])
     assert (await client.get_task(first.id)).result == "fresh"
 
 
 async def test_cancel_request_then_completion_succeeds(client, conn):
     (row,) = await setup(client, conn)
     assert await client.store.request_cancel(conn, row.id) is State.RUNNING
-    lease = (row.id, row.token)
+    lease = (row.id, CLAIM_TOKEN)
     assert await client.store.renew(conn, [lease], 30) == {lease: True}
     assert await settle(client, conn, row, "succeed", "1")
     final = await client.get_task(row.id)
@@ -119,7 +125,6 @@ async def test_pending_cancel_turns_retry_and_release_into_cancelled_but_not_fin
         fresh = await client.get_task(row.id)
         assert (fresh.state, fresh.reason, fresh.attempt) == (expected, reason, attempt)
         assert fresh.finished_at is not None
-        assert fresh.token is None
 
 
 async def test_reap_with_a_pending_cancel_cancels(client, conn):

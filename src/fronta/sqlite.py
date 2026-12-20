@@ -96,7 +96,6 @@ _PYTHON_VALUES: dict[str, Callable[[Any], Any]] = {
     **dict.fromkeys(("input_schema", "output_schema", "tags"), json.loads),
     **dict.fromkeys(("lease_until", "cancel_requested_at", "created_at", "run_at"), _time),
     **dict.fromkeys(("started_at", "finished_at", "updated_at"), _time),
-    "token": UUID,
     "state": State,
     "reason": Reason,
     "executor": Executor,
@@ -177,6 +176,7 @@ class SqliteStore(SqliteFeeds, SqliteRuns):
 
     ERRORS: ClassVar[tuple[type[Exception], ...]] = (sqlite3.Error,)
     TEMPORARY_ERRORS: ClassVar[tuple[type[Exception], ...]] = (Unavailable,)
+    NOT_FOUND_ERRORS: ClassVar[tuple[type[Exception], ...]] = (sqlite3.OperationalError,)
 
     def __init__(self, settings: Settings) -> None:
         super().__init__()
@@ -310,7 +310,7 @@ class SqliteStore(SqliteFeeds, SqliteRuns):
             msg = (
                 "SQLite has one writer: this call would wait for the open transaction of its own"
                 " code. Use the transaction object (in a feed batch: `batch.enqueue`, in a"
-                " workflow: `run.enqueue`), or call it after the block"
+                " workflow: `run.enqueue`, `run.cancel_task`), or call it after the block"
             )
             raise RuntimeError(msg)
 
@@ -551,21 +551,20 @@ class SqliteStore(SqliteFeeds, SqliteRuns):
         update = "UPDATE fronta_tasks SET progress = ? WHERE id = ? AND token = ?"
         return await tx.write(lambda db: db.execute(update, values).rowcount == 1)
 
-    async def request_cancel(self, tx: Handle, task_id: int) -> State | None:
-        row = await tx.write(
-            lambda db: db.execute(
-                """
-                UPDATE fronta_tasks SET
-                    cancel_requested_at = coalesce(cancel_requested_at, :now),
-                    state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END,
-                    reason = CASE WHEN state = 'queued' THEN 'cancelled' ELSE reason END,
-                    finished_at = CASE WHEN state = 'queued' THEN :now ELSE finished_at END
-                WHERE id = :id AND state IN ('queued', 'running') RETURNING state
-                """,
-                {"id": row_id(task_id), "now": time.time()},
-            ).fetchone()
+    async def request_cancel(self, tx: Handle | Bound, task_id: int) -> State | None:
+        rows = await tx.rows(
+            """
+            UPDATE fronta_tasks SET
+                cancel_requested_at = coalesce(cancel_requested_at, :now),
+                state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END,
+                reason = CASE WHEN state = 'queued' THEN 'cancelled' ELSE reason END,
+                finished_at = CASE WHEN state = 'queued' THEN :now ELSE finished_at END
+            WHERE id = :id AND state IN ('queued', 'running')
+            RETURNING finished_at IS NULL  -- the application can have its own type for a text
+            """,
+            {"id": row_id(task_id), "now": time.time()},
         )
-        return None if row is None else State(row[0])
+        return (State.RUNNING if rows[0][0] else State.CANCELLED) if rows else None
 
     async def requeue(self, tx: Handle, task_id: int) -> str:
         try:
@@ -749,12 +748,12 @@ class SqliteStore(SqliteFeeds, SqliteRuns):
         return await tx.read(_stats)
 
     async def purge_tasks(self, tx: Handle, retention_s: float, batch: int) -> int:
-        # The events of a run bring the results of its tasks.
+        # The event of a run brings the result of its task.
         old = """
             SELECT id FROM fronta_tasks t INDEXED BY fronta_tasks_finished_idx
             WHERE state IN ('succeeded', 'failed', 'cancelled') AND finished_at < ?
-                AND (run_id IS NULL OR NOT EXISTS (SELECT 1 FROM fronta_run_events e
-                    WHERE e.workflow = t.workflow AND e.run_id = t.run_id))
+                AND (run_id IS NULL OR NOT EXISTS (
+                    SELECT 1 FROM fronta_run_events e WHERE e.task_id = t.id))
             ORDER BY finished_at LIMIT ?
         """
         before = time.time() - retention_s
