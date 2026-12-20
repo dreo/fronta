@@ -155,7 +155,10 @@ async def add(client: fronta.Client, name: str, folder: str) -> None:
 
 async def main(command: str, *args: str) -> None:
     async with client:
-        await {"init": init, "add": add}[command](client, *args)
+        if command == "init":
+            await init(client)
+        else:
+            await add(client, *args)
 
 
 if __name__ == "__main__":

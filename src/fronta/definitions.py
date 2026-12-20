@@ -13,7 +13,7 @@ from __future__ import annotations
 import functools
 import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Generic, Protocol
 
 from pydantic import BaseModel, ValidationError
 from typing_extensions import TypeVar
@@ -30,8 +30,11 @@ if TYPE_CHECKING:
     from fronta.model import JSON
 
 
-# The default permits `fronta.Context` and a `Worker` without a lifespan in strict type checks.
+# The defaults permit `fronta.Context`, `list[fronta.TaskDefinition]` and a `Worker` without a
+# lifespan in strict type checks.
 StateT = TypeVar("StateT", default=Any)
+InputT = TypeVar("InputT", bound=BaseModel, default=Any)
+OutputT = TypeVar("OutputT", default=Any)
 
 
 class Context(Protocol[StateT]):
@@ -41,7 +44,7 @@ class Context(Protocol[StateT]):
     attempt: int
     state: StateT
     log: logging.LoggerAdapter[logging.Logger]
-    metadata: JSON
+    metadata: Any
     cancelled: asyncio.Event
     client: Client
     """The client of the worker. A task that it enqueues does not depend on this attempt."""
@@ -67,7 +70,7 @@ def load_input[M: BaseModel](model: type[M], text: str) -> M:
     return model.model_validate_json(text, by_alias=True, by_name=True)
 
 
-class TaskDefinition[InputT: BaseModel, OutputT]:
+class TaskDefinition(Generic[InputT, OutputT]):
     """An asyncio task type: name, models, limits and the handler."""
 
     executor = Executor.ASYNCIO
@@ -143,7 +146,7 @@ class TaskDefinition[InputT: BaseModel, OutputT]:
         return text
 
 
-class ProcessTaskDefinition[InputT: BaseModel](TaskDefinition[InputT, dict[str, Any]]):
+class ProcessTaskDefinition(TaskDefinition[InputT, dict[str, Any]]):
     """A sandboxed executable: input on stdin, result `{exit_code, stdout, stderr, truncated}`."""
 
     executor = Executor.PROCESS
