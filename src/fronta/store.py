@@ -95,8 +95,11 @@ class Store[TxT](Protocol):
     async def check_schema(self, tx: TxT) -> None:
         """Raise `ConfigurationError` unless the schema is exactly the one of this release."""
 
-    def short(self) -> AbstractAsyncContextManager[TxT]:
-        """One operation, one commit. Without an answer in time, it raises a temporary error."""
+    def short(self, *, fresh: bool = False) -> AbstractAsyncContextManager[TxT]:
+        """One operation, one commit. Without an answer in time, it raises a temporary error.
+
+        `fresh`: on a new connection, because the open ones do not answer.
+        """
 
     def reserved(self, limit_s: float) -> AbstractAsyncContextManager[TxT]:
         """For lease renewals: never waits for `short()` or `long()` work, ends at the limit."""

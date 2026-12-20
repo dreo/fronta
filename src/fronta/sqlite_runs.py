@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import sqlite3
 import time
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -27,7 +28,6 @@ from fronta.sqlite_file import Bound, Open
 from fronta.store import RunChanged, retried
 
 if TYPE_CHECKING:
-    import sqlite3
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
     from contextlib import AbstractAsyncContextManager
 
@@ -137,7 +137,7 @@ class CodeTransaction(Open):
     ) -> None:
         self._reader, self._limit_s, self._begin = reader, limit_s, begin
         self._beginning = asyncio.Lock()  # the code can write in several tasks at once
-        self._has_begun = self._has_ended = False
+        self._has_begun = self._has_ended = self._cancelled = False
         self.lock: asyncio.Lock | None = None  # of the run, in this client
         self.seen: _Seen | None = None
         self.seqs: list[int] = []  # the events that the code gets
@@ -174,6 +174,10 @@ class CodeTransaction(Open):
     async def end(self) -> None:
         async with self._beginning:
             self._has_ended = True
+
+    async def commit(self) -> None:
+        if self._has_begun:
+            await super().read(lambda db: db.execute("COMMIT"))
 
     async def write[T](self, run: Run[T]) -> T:
         await self.begin()
@@ -235,6 +239,7 @@ class SqliteRuns:
                 finally:
                     await finish_cleanup(tx.end())
                 hold.reschedule(None)  # nobody should have to doubt if the commit has happened
+                await finish_cleanup(tx.commit())
         except Exception as exc:
             if tx.is_void:
                 raise RunChanged from exc
@@ -275,7 +280,8 @@ class SqliteRuns:
         try:
             yield
         except BaseException:
-            await finish_cleanup(end(rollback))
+            with contextlib.suppress(sqlite3.Error):  # the first error has ended the transaction
+                await finish_cleanup(end(rollback))
             raise
         await finish_cleanup(end(commit))
 

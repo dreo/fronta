@@ -37,7 +37,7 @@ _UNSTARTED = {"release", "stop", "postpone"}
 """Kinds of a completion that say: the handler did not run."""
 
 # One statement adds the tasks and finds the owners of taken keys, so it is also complete on a
-# connection of the application. A key can come back as bytes there, so it always does.
+# connection of the application.
 _ENQUEUE = """
 INSERT INTO fronta_tasks (type, state, priority, max_attempts, metadata, created_at, run_at,
     run_id, workflow, gate, key, limit_key, input)
@@ -45,7 +45,7 @@ SELECT :type, 'queued', :priority, :max_attempts, :metadata, :now, coalesce(:run
     :run_id, :workflow, coalesce(:gate, ''), {task}
 ON CONFLICT (type, key) WHERE key IS NOT NULL AND state IN ('queued', 'running')
     DO UPDATE SET max_attempts = max_attempts  -- no index has this column: the cheapest change
-RETURNING id, CAST(key AS BLOB), run_id
+RETURNING id, key, run_id
 """
 ENQUEUE = _ENQUEUE.format(task=":key, :limit_key, :input WHERE true")
 ENQUEUE_MANY = _ENQUEUE.format(

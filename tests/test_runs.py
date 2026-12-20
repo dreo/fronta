@@ -22,6 +22,7 @@ from fronta import (
     Reason,
     RunClosed,
     RunEvent,
+    State,
     StateTooLarge,
     TaskNotFound,
     Worker,
@@ -250,8 +251,9 @@ async def test_a_run_in_a_transaction_of_the_application(client, dsn, autocommit
 @pytest.mark.postgres
 async def test_own_sql_commits_with_the_run(client, conn, run_worker, subprocess_worker):
     """`run.conn`: one row for each event, also after a kill and an error behind the write."""
-    await conn.execute("DROP TABLE IF EXISTS ledger")
-    await conn.execute("CREATE TABLE ledger (run text, task bigint)")
+    # Not in the schema `fronta`, which comes first for the role of this name.
+    await conn.execute("DROP TABLE IF EXISTS public.ledger")
+    await conn.execute("CREATE TABLE public.ledger (run text, task bigint)")
     ids = []
     async with client.run(Ledger(), "a") as run:
         for n in range(3):
@@ -632,6 +634,21 @@ async def test_a_cancelled_task_is_an_event_too(client, run_worker):
 
 
 # ------------------------------------------------------------------ run.retry
+
+
+async def test_a_task_that_a_shutdown_stops_is_an_event_of_the_same_worker(client, run_worker):
+    """It ends at the end of the grace period. Its workflow code gets a short time after that."""
+    workflow = Recorder()
+    async with run_worker(Worker(client, [sleep_task], workflows=[workflow])) as worker:
+        async with client.run(workflow, "one") as run:
+            await run.enqueue(sleep_task, In(sleep_s=60))
+
+        async def started() -> bool:
+            return bool(worker.attempts)
+
+        await wait_until(started)
+    ((_run, (event,)),) = workflow.calls
+    assert (event.state, event.reason) == (State.FAILED, Reason.SHUTDOWN)
 
 
 async def test_retry_starts_a_task_once_for_each_call(client, run_worker):

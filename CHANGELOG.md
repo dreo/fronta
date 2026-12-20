@@ -46,11 +46,13 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   `run.cancel` commit together with the events, and so does your own SQL on `run.conn`. `Worker(..., workflows=[...])`, `client.list_runs()`,
   `workflows` in `stats()`, and the settings `FRONTA_WORKFLOW_CONCURRENCY`, `FRONTA_WORKFLOW_TIMEOUT_S`,
   `FRONTA_RUN_STATE_CAP` and `FRONTA_RUN_RETENTION_S`. [Rules](REFERENCE.md#workflow-runs).
+- `batch.run(workflow, id)` opens a run in the transaction of `batch.ack()`, for tasks that others started.
+  [Example](REFERENCE.md#event-feed).
 - `decide_start` of a workflow decides about each start of its tasks: start, `RunAt(time)` or
   `Stop(reason)`. New reason `stopped` and new value `workflow` of `waiting`.
   [Rules](REFERENCE.md#decide_start).
 - SQLite: `sqlite:///app.db` for small applications on one machine, also with several worker processes, and
-  `sqlite://` for tests. All operations except event subscriptions and workflow runs work as on PostgreSQL, and `bind`
+  `sqlite://` for tests. All operations except event subscriptions work as on PostgreSQL, and `bind`
   takes connections of `sqlite3`, `aiosqlite` and SQLAlchemy. [Rules](REFERENCE.md#sqlite).
 - `Worker.run(until_idle=True)` ends when no task of this worker is open, for tests.
 - The settings `FRONTA_ATTEMPT_TIMEOUT_S` (3600) and `FRONTA_BACKOFF_S` (1) of the worker.
@@ -161,6 +163,9 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - A shutdown uses an attempt of each task that it stops after the grace period: without an attempt
   left, the task is `failed` with the reason `shutdown`. Before, it always went back to the queue. A
   task that was claimed but not started still goes back, and no longer counts as an attempt.
+- A worker that is stopped while its database is gone ends by itself soon after the grace period. One
+  error line names the tasks whose outcome it did not store, and the exit status is 72. Before, it
+  waited for the database without a limit. [Longest stop](REFERENCE.md#lifecycle).
 - A retry after `shutdown` or `worker_lost` starts at once, without the backoff.
 - `requeue` permits exactly one more start, without retries.
 - The task types of `GET /api/v1/task-types` and `list_task_types` have `tags` and `limit_name` in place

@@ -14,7 +14,7 @@ import tempfile
 import time
 import weakref
 from contextvars import ContextVar
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from functools import cached_property, partial
 from importlib import resources
@@ -145,19 +145,19 @@ def _begin_immediate(db: sqlite3.Connection) -> None:
     db.execute("BEGIN IMMEDIATE")
 
 
-def _commit(db: sqlite3.Connection) -> None:
-    if not db.in_transaction:
-        msg = "the transaction did not commit: a statement in it ended it"
-        raise sqlite3.OperationalError(msg)
-    db.execute("COMMIT")
-
-
-class _Connections(NamedTuple):
+@dataclass
+class _Connections:
     writer: Writer
     reader: Connection
-    long: asyncio.LifoQueue[Connection]
-    code: asyncio.LifoQueue[Connection]  # for workflow code: only one can have the write lock
+    long: asyncio.LifoQueue[Connection | None]  # None: the client is closed
+    code: asyncio.LifoQueue[Connection | None]  # workflow code: only one can have the write lock
     all: list[Connection]
+    users: int = 0
+    closed: bool = False
+
+    async def close(self) -> None:
+        for connection in self.all:
+            await connection.close()
 
 
 class _Block:
@@ -215,8 +215,8 @@ class SqliteStore(SqliteRuns):
         limit_s = self.settings.connect_timeout_s
         writer, reader = Writer(self._file, limit_s), Connection(self._file, limit_s)
         more = [Connection(self._file, limit_s) for _ in range(_OPEN_TRANSACTIONS + 1)]
-        long: asyncio.LifoQueue[Connection] = asyncio.LifoQueue()
-        code: asyncio.LifoQueue[Connection] = asyncio.LifoQueue()
+        long: asyncio.LifoQueue[Connection | None] = asyncio.LifoQueue()
+        code: asyncio.LifoQueue[Connection | None] = asyncio.LifoQueue()
         for connection in more:  # it connects on first use
             (code if code.empty() else long).put_nowait(connection)
         connections = _Connections(writer, reader, long, code, [*more, reader, writer])
@@ -224,19 +224,31 @@ class SqliteStore(SqliteRuns):
             for connection in (writer, reader):
                 await connection.call(lambda _: None)
         except BaseException:
-            await finish_cleanup(self._close(connections))
+            await finish_cleanup(connections.close())
             raise
         self._open = connections
 
     async def close(self, *, immediate: bool = False) -> None:
+        """If operations or transactions are in flight, the last of them closes the connections."""
         del immediate  # no hints wait here
         connections, self._open = self._open, None
-        if connections is not None:
-            await self._close(connections)
+        if connections is None:
+            return
+        connections.closed = True
+        connections.long.put_nowait(None)
+        if not connections.users:
+            await connections.close()
 
-    async def _close(self, connections: _Connections) -> None:
-        for connection in connections.all:
-            await connection.close()
+    @contextlib.asynccontextmanager
+    async def _used(self) -> AsyncIterator[_Connections]:
+        connections = self._connections
+        connections.users += 1
+        try:
+            yield connections
+        finally:
+            connections.users -= 1
+            if connections.closed and not connections.users:
+                await finish_cleanup(connections.close())
 
     async def init(self) -> None:
         await asyncio.to_thread(self._init)
@@ -301,41 +313,53 @@ class SqliteStore(SqliteRuns):
             block = block.outside
 
     @contextlib.asynccontextmanager
-    async def short(self) -> AsyncIterator[Short]:
-        yield self._short(self.settings.statement_timeout_s)
+    async def short(self, *, fresh: bool = False) -> AsyncIterator[Short]:  # noqa: ARG002 - a file does not go silent
+        async with self._used() as connections:
+            yield self._short(connections, self.settings.statement_timeout_s)
 
     @contextlib.asynccontextmanager
     async def reserved(self, limit_s: float) -> AsyncIterator[Short]:
-        yield self._short(limit_s, urgent=True)
+        async with self._used() as connections:
+            yield self._short(connections, limit_s, urgent=True)
 
-    def _short(self, limit_s: float, *, urgent: bool = False) -> Short:
-        writer, reader, *_ = self._connections
-        return Short(writer, reader, limit_s, urgent=urgent, check=self._refuse_in_transaction)
+    def _short(self, connections: _Connections, limit_s: float, *, urgent: bool = False) -> Short:
+        return Short(
+            connections.writer,
+            connections.reader,
+            limit_s,
+            urgent=urgent,
+            check=self._refuse_in_transaction,
+        )
 
     @contextlib.asynccontextmanager
     async def long(
         self, *, workflow: bool = False, limit: asyncio.Timeout | None = None
     ) -> AsyncIterator[Open]:
         self._refuse_in_transaction()
-        _, reader, long, code, _ = self._connections
         task = None if workflow else asyncio.current_task()
         block = _Block(self._file.path, task, _BLOCK.get())
         _BLOCK.set(block)
         try:
-            if workflow:
-                locked = partial(self._locked, code)
-                async with self._code_transaction(self.settings, reader, locked, limit) as tx:
-                    yield tx
-            else:
-                async with self._locked(long) as connection:
-                    yield Open(connection)
+            async with self._used() as connections:
+                if workflow:
+                    locked = partial(self._locked, connections.code)
+                    reader = connections.reader
+                    async with self._code_transaction(self.settings, reader, locked, limit) as code:
+                        yield code
+                else:
+                    async with self._locked(connections.long) as connection:
+                        tx = Open(connection)
+                        yield tx
+                        await finish_cleanup(tx.commit())
         finally:
             block.is_open = False
             _BLOCK.set(block.outside)
 
     @contextlib.asynccontextmanager
-    async def _locked(self, free: asyncio.LifoQueue[Connection]) -> AsyncIterator[Connection]:
-        """A connection with the write lock. It commits at the end of the block."""
+    async def _locked(
+        self, free: asyncio.LifoQueue[Connection | None]
+    ) -> AsyncIterator[Connection]:
+        """A connection with the write lock. What is not committed is rolled back."""
         limit_s = self.settings.statement_timeout_s
         try:
             async with asyncio.timeout(limit_s):
@@ -343,13 +367,16 @@ class SqliteStore(SqliteRuns):
         except TimeoutError:
             msg = f"the open transactions of this client have not ended within {limit_s:g} s"
             raise Unavailable(msg) from None
+        if connection is None:
+            free.put_nowait(None)  # for the next one that waits
+            msg = "the client was closed"
+            raise Unavailable(msg)
         try:
             await self._begin(connection, limit_s)
             yield connection
-            await finish_cleanup(connection.call(_commit))
         finally:
             try:
-                await finish_cleanup(connection.call(end))
+                await finish_cleanup(connection.end())
             finally:
                 free.put_nowait(connection)
 
@@ -766,11 +793,18 @@ def _json_list(tasks: list[NewTask]) -> str:
     return f"[{','.join(texts)}]"
 
 
-def _ids(tasks: list[NewTask], rows: list[tuple[int, bytes | None, int | None]]) -> list[int]:
-    """The ids in the order of `tasks`. That of RETURNING is not specified."""
-    of_key = {key: task_id for task_id, key, _ in rows if key is not None}
+def _ids(tasks: list[NewTask], rows: list[tuple[int, str | bytes | None, Any]]) -> list[int]:
+    """The ids in the order of `tasks`. That of RETURNING is not specified.
+
+    A connection of the application can give its texts as bytes: these are always UTF-8.
+    """
+    of_key = {
+        key if isinstance(key, str) else key.decode(): task_id
+        for task_id, key, _ in rows
+        if key is not None
+    }
     without_key = iter(sorted(task_id for task_id, key, _ in rows if key is None))
-    return [next(without_key) if task.key is None else of_key[task.key.encode()] for task in tasks]
+    return [next(without_key) if task.key is None else of_key[task.key] for task in tasks]
 
 
 def _is_paused(db: sqlite3.Connection, task_type: str, tags: Iterable[str]) -> bool:

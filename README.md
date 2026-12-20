@@ -341,6 +341,9 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+`batch.run(workflow, id)` opens a [run](REFERENCE.md#workflow-runs) in the same transaction, so a workflow
+can react to tasks that others started.
+
 Without an ack, the batch rolls back and is delivered again. Reuse the subscription name across
 restarts; several consumers can share it. `backfill=True` projects retained matching tasks into
 a new subscription (a duration limits terminal history); interrupted backfills resume, and

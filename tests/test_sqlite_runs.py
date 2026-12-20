@@ -396,3 +396,40 @@ async def test_two_clients_with_one_hot_run_lose_no_event(client):
         await _seen(client, 100)
     (row,) = await client.list_runs()
     assert (row.state, row.failures) == ({"seen": 100}, 0)
+
+
+SLOW = """WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 5000000)
+SELECT max(n) FROM c"""
+
+
+async def test_a_time_limit_in_client_run_stores_nothing(client):
+    """The thread of SQLite goes on with the statement, but the caller gets its `TimeoutError`."""
+    workflow = Seen()
+
+    async def change():
+        async with client.run(workflow, "a") as run:
+            run.state["approved"] = True
+            await run.enqueue(sleep_task, In())
+            await run.conn.execute(SLOW)
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(change(), 0.2)
+    assert await client.list_runs() == []
+    await _add(client, workflow, "a", In())
+    assert (await client.list_runs())[0].state == {}
+
+
+async def test_code_cannot_lose_a_call_that_it_has_cancelled(client):
+    async def work(run, call):
+        if call == 1:
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(0.2):
+                    await run.enqueue(sleep_task, In(n=7))
+                    await run.conn.execute(SLOW)
+
+    workflow = Seen(work)
+    async with running(Worker(client, [sleep_task], workflows=[workflow])):
+        await _add(client, workflow, "a", In())
+        await _seen(client, 1)
+    assert len(workflow.calls) == 2
+    assert len(await client.list_tasks()) == 1

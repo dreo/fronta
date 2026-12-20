@@ -144,6 +144,11 @@ returns its id and never mutates it (a partial unique index enforces this; if th
 row finishes between the conflict and the lookup, the insert is retried). Once that task has
 finished, the same key enqueues a new one. It is not permanent idempotency.
 
+A call that raises has added nothing, with two exceptions: the call was cancelled, also by an
+`asyncio.timeout` around it, or the database did not answer to the commit (the connection broke, the disk
+hangs). Then nobody knows if its tasks are stored, so repeat it only if each task has a `key`. This is
+true for `enqueue`, `enqueue_many` and the end of a `transaction()`.
+
 `await client.enqueue_many(task, inputs, *, ...) -> list[int]` adds one task for each input in one commit,
 all or none, with the same options. It returns the ids in the order of the inputs, and tasks of one
 priority start in this order.
@@ -159,7 +164,7 @@ priority start in this order.
 - One call takes up to 256 MiB of inputs (UTF-8 bytes of their JSON, which the client holds in memory)
   and any number of them. Fronta cuts it into statements of 1,000 tasks or 4 MiB. For more, use several
   calls in one `client.transaction()`.
-- A call that fails adds nothing. To go on in the same transaction after an error, put the call in a
+- To go on in the same transaction after an error, put the call in a
   [savepoint](#transactions) of your own: after a call of one statement, PostgreSQL refuses all
   further statements, as after a failed `enqueue`. Only a call of several statements has a savepoint
   inside.
@@ -185,7 +190,7 @@ same worker accepts wakes it directly.
 | `client.bind(conn)` | the application | of the application | some milliseconds after the commit, [from the client](#wake-up) |
 | `batch` of a [feed](#event-feed) | `batch.ack()` | of the feed | after the commit |
 
-Each gives an object with `enqueue` and `enqueue_many`, with the same options as on the client, and
+The last three give an object with `enqueue`, `enqueue_many` and `run`, as on the client, and
 with `conn`, the psycopg connection for your own SQL. Use it only until its block ends. In a
 `transaction()` or a batch, do not commit or roll back `conn` yourself.
 
@@ -334,7 +339,7 @@ heartbeat, progress, a running cancellation request, pause/resume and purge do n
 - **Completions** use one fenced batch statement of at most 256 distinct ids: written
   immediately when idle, coalesced while a write is in flight, with no collection timer.
   Attempts keep their slots and renewal ownership until the outcome has a definitive answer;
-  connection failures retry idempotently.
+  connection failures retry idempotently, in a shutdown only for a limited time.
 - **Ambiguous claim responses** (the connection dropped after the claim may have committed)
   trigger a release of exactly the rows with the token of this claim, before the next claim. The
   release waits for a claim that the database still runs. Only a claim that the database begins
@@ -345,12 +350,19 @@ heartbeat, progress, a running cancellation request, pause/resume and purge do n
   fail the token check and it stops its task.
 - **Graceful shutdown** (SIGTERM/SIGINT): stop claiming (a claim that lands after the signal is
   released, never started), wait up to the grace period, stop the remaining tasks and end their
-  attempts as `shutdown`. The worker exits only once every fenced transition has
-  a definitive answer, so an unreachable database delays the exit rather than losing a recorded
-  outcome. A second signal skips the grace period and, after the stop protocol's own timeouts,
-  abandons a still-stuck transition to the reaper. Cancelling `Worker.run()` acts the same way.
-  An essential background loop (listener, renewals, reaper, purger, watchdog tick) that ends
-  with an unexpected error shuts the worker down gracefully with exit status 71.
+  attempts as `shutdown`. A second signal skips the grace period. Cancelling `Worker.run()` acts the
+  same way.
+- **Shutdown without a database:** the worker repeats its last writes until 5 s after the grace
+  period (after a second signal: for 5 s), also on new connections, so a database that comes back in
+  this time gets them. Then the worker gives up, logs one error line that names the tasks whose
+  outcome it did not store, and exits with status 72. Their leases end, and another worker repeats
+  these tasks or ends them as `worker_lost`. The same holds for a claim whose answer got lost. It can
+  have taken no task at all, so status 72 can also come from an idle worker.
+- **Longest stop:** about 15 s after the grace period, also without a database, plus the time that
+  the stopped tasks need to end (at most `FRONTA_GRACE_S` + 6 × `FRONTA_KILL_TIMEOUT_S`). A name
+  server that does not answer can add the timeout of the system's resolver.
+- **Background loops:** an essential one (listener, renewals, reaper, purger, watchdog tick) that
+  ends with an unexpected error shuts the worker down gracefully with exit status 71.
 - **Retention:** every worker purges terminal tasks with `finished_at` older than `retention_s`
   in batches, and unacknowledged feed rows of the same age with a warning per subscription.
   Concurrent purges skip locked rows.
@@ -572,7 +584,8 @@ together when the block or the method ends, or not at all.
   `client.cancel`. `run.cancelled` says if it was done.
 - In a transaction of yours (`tx.run`), `run.cancel` locks the running tasks of the run until the
   transaction ends, and a locked task cannot renew its lease: commit soon. After about `lease_s`, the
-  worker stops the handler, and the attempt ends as `worker_lost`, also if you roll back.
+  worker stops the handler, and the attempt ends as `worker_lost`, also if you roll back. Cancel several
+  runs each in its own transaction, or always in the same order: else two callers can wait for each other.
 
 ### `decide_start`
 
@@ -645,9 +658,9 @@ So a rule for each kind of failure starts with
 - One delivery brings up to 256 events or 1 MiB of one run, in the order in which they came up. A run
   has one delivery at a time; a worker works on up to `workflow_concurrency` runs at once and takes
   them in turns, so a large run does not hold up the others.
-- The events are deleted in the transaction of the delivery. So the changes of `on_events` in the
-  database happen once for each event. After an error or a crash the same events come again, and
-  everything else that the method did happens again: do not call other services in it, enqueue a task.
+- **`on_events` can be called again for the same events, for example after an error or a crash; only its
+  changes in the database count once**, because the events are deleted in the same transaction. Everything
+  else that it did happens again: do not call other services in it, enqueue a task.
 - The completion of a task does not wait for a run that is in use.
 - The worker stops the method after `workflow_timeout_s`. If it ignores that for `kill_timeout_s` and
   10 s more, the worker exits with status 70.
@@ -681,13 +694,32 @@ statements; existing backlog keeps its original filters. Reusing a name updates 
 competing consumers should specify the same filters. Connection failures surface to the caller;
 re-enter `subscribe` with the same name to resume.
 
-Each batch exposes `events` (`TaskEvent(seq, id, type, state, attempt, reason)`), `enqueue()` and
-`conn`, and holds row locks. `reason` says why the last attempt ended; events of a start and of a
+Each batch exposes `events` (`TaskEvent(seq, id, type, state, attempt, reason)`), `enqueue()`,
+`enqueue_many()`, `run()` and `conn`, and holds row locks. `reason` says why the last attempt ended; events of a start and of a
 success have none. `await batch.ack()` deletes its rows and commits, together with the tasks of
 `batch.enqueue()` and any reaction written on `batch.conn`. Advancing the iterator or leaving the context without ack rolls back for
 redelivery; a stale batch cannot be acknowledged. Keep batch handling short and never commit or
 roll back `batch.conn` yourself. Consumer crashes or ambiguous commit responses may cause
 redelivery, while database reactions sharing the acknowledgement transaction stay atomic.
+
+A workflow gets only the events of its own tasks. For tasks that others started, open its
+[run](#workflow-runs) in a batch:
+
+```python
+async with client.subscribe("count-uppercase", types=["uppercase"], states=["succeeded"]) as feed:
+    async for batch in feed:
+        tasks = [await client.get_task(event.id) for event in batch.events]
+        for task in sorted(tasks, key=lambda task: task.metadata["document"]):
+            async with batch.run(Document(), task.metadata["document"]) as run:
+                run.state["texts"] = run.state.get("texts", 0) + 1
+                await run.enqueue(word_count, Text(text=task.result["stdout"]))
+        await batch.ack()
+```
+
+The state and the tasks of the runs commit with `ack()`, so each delivered event counts once. An error in the
+block undoes only this block: let it leave the loop, or the `ack()` deletes the event. A run stays locked
+until the batch ends, and its `on_events` waits. If several consumers share a name, open the runs in one
+order, as `sorted` does here: else two batches can wait for each other, and PostgreSQL ends one with an error.
 
 Events cover enqueue, claim, every end of an attempt, release, queued cancel and manual requeue. Heartbeats, progress, dedupe hits, rejected writes,
 running cancellation requests and rolled-back transitions produce none. A transition inserts one
@@ -1095,9 +1127,9 @@ has the tables of your application. Workers, the server and the CLI take the sam
 not imported. SQLite 3.37 or later is necessary.
 
 **What is different.** Tasks, limits, pauses, retries, leases and the server work as on PostgreSQL.
-`client.subscribe()`, `client.run()` and a worker with `workflows` raise `ConfigurationError`. All processes must run on one machine, on a local
-disk. The file is in WAL mode: a backup needs `VACUUM INTO` or the backup call of SQLite, not a copy of
-the file while a process uses it.
+[Workflow runs](#workflow-runs) keep the same promises, with the rules below. `client.subscribe()` raises
+`ConfigurationError`. All processes must run on one machine, on a local disk. The file is in WAL mode: a
+backup needs `VACUUM INTO` or the backup call of SQLite, not a copy of the file while a process uses it.
 
 **Wake-up.** There is no NOTIFY. Each worker looks every 50 ms if the file has a new commit, so it also
 hears of your own commit after `bind`. It starts scheduled tasks, retries and the tasks of a rate exactly on
@@ -1109,8 +1141,13 @@ time, [as on PostgreSQL](#wake-up).
   ends or renews its lease. A `client.transaction()` takes the write lock at its begin.
 - Inside `async with client.transaction() as tx`, use `tx.enqueue`. A `client.enqueue` in the same asyncio
   task would wait for itself, so it raises `RuntimeError`.
-- A write that gets no lock within `FRONTA_STATEMENT_TIMEOUT_S` raises `sqlite3.OperationalError` with the
-  path and the reason. The same is true for a full disk. Workers go on when the cause has gone.
+- A write that has no lock or no end within `FRONTA_STATEMENT_TIMEOUT_S` raises `sqlite3.OperationalError`
+  with the path and the reason, and nothing of it is stored. The same is true for a full disk. Workers go on
+  when the cause has gone. Only a commit that has begun cannot be stopped: the call waits for it, as long
+  again, and then the error says that nobody knows if the write is stored.
+- A failed statement changes nothing, and the transaction can go on. But after an `INSERT OR ROLLBACK` that
+  ends the transaction, or a cancelled call in it, each further call in the `transaction()` block and its
+  end raise `sqlite3.OperationalError`, and nothing is stored.
 - Fronta calls SQLite only from its own threads, never on the event loop. Calls that wait at the same
   moment share one commit. Busy workers leave the lock free for a fifth of the time, so that your own
   connections get it within their usual 5 s.
@@ -1119,6 +1156,19 @@ time, [as on PostgreSQL](#wake-up).
   are stored: for 10,000 tasks 0.1 to 0.4 s, for 100,000 tasks 1 to 4 s (the most if each has a `key` and
   a `limit_key`; on a machine with much other work). If this is too long for the others, use several
   calls.
+
+**Workflow runs** use the same one write lock; a run has none of its own:
+
+- `client.run()` takes the lock when it opens the run, so all writers wait until the block ends.
+- `on_events` and `decide_start` take it with their first write: `run.enqueue`, `run.retry`, `run.cancel` or
+  any SQL on `run.conn`. `run.state` is stored at the end. So compute first and write last. Code that
+  keeps the lock for more than a third of `FRONTA_LEASE_S` fails, like after `workflow_timeout_s`.
+- If somebody else changes the run before this first write, the method is called again with the new state
+  and the new events. This is no error: `failures` does not count it. After three such calls in a row, the
+  next one takes the lock at its begin, so a run that changes all the time goes on too.
+- In these methods, use `run`. A write with a `client` on the same file would wait for itself, so it raises
+  `RuntimeError`.
+- An error in your SQL on `run.conn` undoes only this statement. If you catch it, the rest is stored.
 
 **Commits.** A file uses `synchronous=FULL`: an answer means that the commit survives a power loss.
 `sqlite://` does not wait for the disk.
@@ -1217,7 +1267,9 @@ on the same device, and a host that swaps heavily cannot certify performance.
 - Deterministic bad results (cycles, nesting beyond 200 levels, unstorable text) fail without
   retry; unencodable exception text is sanitized, so the outcome is always recorded.
 - Run workers under a supervisor: exit status 70 means a handler ignored cancellation or blocked
-  the event loop for a lease, 71 that an essential background loop died.
+  the event loop for a lease, 71 that an essential background loop died, 72 that the database did
+  not confirm every outcome before the end of a shutdown. Let the supervisor wait longer than the
+  [longest stop](#lifecycle) before it kills the worker.
 - The limits for memory and CPU time count for a whole sandbox only if the worker has its own
   cgroup ([table](#limits-of-a-sandbox)).
 
