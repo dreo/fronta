@@ -230,14 +230,16 @@ def max_overlap(intervals: list[Any], key: str | None = None) -> int:
     return peak
 
 
-def spawn_worker(target: str, env: dict[str, str]) -> subprocess.Popen[bytes]:
+def spawn_worker(
+    target: str, env: dict[str, str], stderr: int = subprocess.PIPE
+) -> subprocess.Popen[bytes]:
     """Start `fronta worker <target>` from the repository root (so `tests.workers` imports)."""
     return subprocess.Popen(  # noqa: S603  # our own CLI, fixed argv
         [fronta_cli(), "worker", target],
         cwd=REPO,
         env=env,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+        stderr=stderr,
     )
 
 
