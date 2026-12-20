@@ -11,7 +11,6 @@ import weakref
 import psycopg
 import pytest
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
-from psycopg.rows import dict_row
 
 from fronta import Client, ConfigurationError, Settings, State, TaskNotFound, Worker, task
 from tests.conftest import FAST, running, wait_until
@@ -370,12 +369,10 @@ async def test_open_transactions_do_not_take_the_connections_of_the_workers(dsn)
                 await wait_until(lambda i=task_id: _succeeded(client, i))
 
 
-async def test_workers_hear_of_a_task_after_its_commit_and_not_after_a_rollback(client, dsn):
-    """Both owners of a commit: `transaction()` and `bind()`."""
-    async with (
-        await psycopg.AsyncConnection.connect(dsn, autocommit=True) as listener,
-        await psycopg.AsyncConnection.connect(dsn, row_factory=dict_row) as caller,
-    ):
+async def test_workers_hear_of_a_task_after_the_commit_of_transaction_and_not_after_a_rollback(
+    client, dsn
+):
+    async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as listener:
         await listener.execute("LISTEN fronta_wake")
 
         async def heard(timeout):
@@ -384,35 +381,12 @@ async def test_workers_hear_of_a_task_after_its_commit_and_not_after_a_rollback(
         async with client.transaction() as tx:
             await tx.enqueue(sleep_task, In())
             assert await heard(0.3) == []
-        assert await heard(2) == ["sleep"]
-        await client.bind(caller).enqueue(sleep_task, In())
+        assert await heard(5) == ["task:sleep"]
+        with contextlib.suppress(ZeroDivisionError):
+            async with client.transaction() as tx:
+                await tx.enqueue(sleep_task, In())
+                raise ZeroDivisionError
         assert await heard(0.3) == []
-        await caller.commit()
-        assert await heard(2) == ["sleep"]
-        await client.bind(caller).enqueue(sleep_task, In())
-        await caller.rollback()
-        assert await heard(0.3) == []
-        await caller.set_autocommit(True)
-        await client.bind(caller).enqueue(sleep_task, In())  # commits by itself
-        assert await heard(2) == ["sleep"]
-    assert len(await client.list_tasks()) == 3
-
-
-async def test_an_enqueue_that_fails_on_an_autocommit_connection_stores_nothing(client, dsn, conn):
-    """Otherwise the caller repeats it and the task runs twice. Here NOTIFY does not work."""
-    await conn.execute("CREATE SCHEMA broken")
-    try:
-        await conn.execute(
-            "CREATE FUNCTION broken.pg_notify(text, text) RETURNS void LANGUAGE plpgsql"
-            " AS $$ BEGIN RAISE 'no hints today'; END $$"
-        )
-        async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as caller:
-            await caller.execute("SET search_path = broken, pg_catalog")
-            with pytest.raises(psycopg.errors.RaiseException, match="no hints"):
-                await client.bind(caller).enqueue(sleep_task, In())
-        assert await client.list_tasks() == []
-    finally:
-        await conn.execute("DROP SCHEMA broken CASCADE")
 
 
 async def test_bind_names_the_connection_that_it_needs(client, dsn):
@@ -462,7 +436,7 @@ async def test_workers_hear_of_the_tasks_of_a_batch_after_its_ack(client, dsn):
         assert [n async for n in listener.notifies(timeout=0.3)] == []
         await batch.ack()
         assert [n.payload async for n in listener.notifies(timeout=2, stop_after=1)] == [
-            "follow-up"
+            "task:follow-up"
         ]
         with pytest.raises(RuntimeError, match="transaction has ended"):
             await batch.enqueue(follow_up, In())

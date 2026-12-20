@@ -31,6 +31,7 @@ from fronta.errors import (
 )
 from fronta.model import (
     Executor,
+    FailedTask,
     LimitRow,
     PauseRow,
     Reason,
@@ -59,6 +60,7 @@ __all__ = [
     "ConfigurationError",
     "Context",
     "Executor",
+    "FailedTask",
     "Feed",
     "FrontaError",
     "InputValidationError",

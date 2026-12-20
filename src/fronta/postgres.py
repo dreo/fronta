@@ -36,7 +36,7 @@ from fronta.errors import (
     ResultSerializationError,
     TaskNotFound,
 )
-from fronta.hints import CHANNELS, Hints
+from fronta.hints import CHANNEL, FEED_CHANNEL, Hints, parse
 from fronta.model import (
     MIB,
     Applied,
@@ -55,6 +55,7 @@ from fronta.model import (
     TaskTypeRow,
     Waiting,
 )
+from fronta.pace import Pace
 from fronta.postgres_runs import PostgresRuns
 from fronta.silence import GIVE_UP_LIMIT_S, Connection
 
@@ -80,11 +81,14 @@ _OTHER_SCHEMA = (
 )
 """There is no migration."""
 
+_CLAIM_DEADLINE_S = 1.0
+"""Then a claim returns what it has and asks for another look."""
 _INSERT_ROWS = 1_000
 _INSERT_BYTES = 4 * MIB
 """Of the inputs in one statement, as JSON in UTF-8; a larger input has its own."""
 
-_LISTEN_RETRY_S = 1.0
+_LISTEN_CHECK_S = 10.0
+"""A connection that fell silent hears nothing more, so the listener asks for an answer."""
 _BACKFILL_CHUNK = 5_000
 _BACKFILL_POLL_S = 0.25
 _BACKFILL_WARN_S = 5.0
@@ -164,9 +168,6 @@ ON CONFLICT (type, key) WHERE key IS NOT NULL AND state IN ('queued', 'running')
 RETURNING id, type, state, attempt, reason
 """)
 _ENQUEUE = _with_events(_INSERT, "id")
-_ENQUEUE_AND_NOTIFY = _with_events(  # one statement: both or nothing, also in autocommit mode
-    _INSERT, "id, pg_notify('fronta_wake', type), pg_notify('fronta_feed', 'queued')"
-)
 
 _FIND_ACTIVE_BY_KEY = sql.SQL("""
 SELECT id, run_id FROM fronta.tasks
@@ -177,7 +178,7 @@ WHERE type = %(type)s AND key = %(key)s AND state IN ('queued', 'running')
 # start in its order; the inserts follow the keys, as in every other call. A task that is missing in
 # `applied` has a taken key. `fronta.key_owner` runs after the insert and also sees what others have
 # committed since the statement began. Insert and search stay one statement: both or nothing.
-_INSERT_MANY = """
+_ENQUEUE_MANY = sql.SQL("""
 WITH new AS MATERIALIZED (
     SELECT n, coalesce(id, nextval('fronta.tasks_id_seq')) AS id, key, limit_key, input
     FROM ROWS FROM (
@@ -195,17 +196,9 @@ WITH new AS MATERIALIZED (
     ON CONFLICT (type, key) WHERE key IS NOT NULL AND state IN ('queued', 'running') DO NOTHING
     RETURNING id, type, state, attempt, reason
 ), published AS ({published})
-SELECT a.id, CASE WHEN a.id IS NULL THEN fronta.key_owner(%(type)s, new.key) END{notify}
+SELECT a.id, CASE WHEN a.id IS NULL THEN fronta.key_owner(%(type)s, new.key) END
 FROM new LEFT JOIN applied a ON a.id = new.id ORDER BY new.n
-"""
-_ENQUEUE_MANY = sql.SQL(_INSERT_MANY).format(published=sql.SQL(_PUBLISHED), notify=sql.SQL(""))
-_ENQUEUE_MANY_AND_NOTIFY = sql.SQL(_INSERT_MANY).format(
-    published=sql.SQL(_PUBLISHED),
-    notify=sql.SQL(
-        ", CASE WHEN a.id IS NOT NULL THEN pg_notify('fronta_wake', a.type) END,"
-        " CASE WHEN a.id IS NOT NULL THEN pg_notify('fronta_feed', 'queued') END"
-    ),
-)
+""").format(published=sql.SQL(_PUBLISHED))
 _NEW_IDS = "SELECT nextval('fronta.tasks_id_seq') FROM generate_series(1, %s)"
 
 _CLAIM = sql.SQL("""
@@ -314,22 +307,64 @@ RETURNING id, type, state, attempt, reason
     "type",
 )
 
+# `stuck`: nothing holds the type, but a task is due for more than a minute and none has started in
+# the last minute. A free place of a limit is no proof of a missing worker: with short tasks, nearly
+# every look finds one. Each workflow with `decide_start` counts for itself: it needs its class.
+# `recent` is a short range of an index, and only read if a task is late.
 _STATS = sql.SQL("""
+WITH queues AS (
+    SELECT type, gate, count(*) FILTER (WHERE state = 'queued' AND run_at <= now()) AS queued_due,
+        count(*) FILTER (WHERE state = 'queued' AND run_at > now()) AS queued_scheduled,
+        count(*) FILTER (WHERE state = 'queued' AND parked) AS queued_parked,
+        count(*) FILTER (WHERE state = 'running') AS running,
+        min(run_at) FILTER (WHERE state = 'queued' AND run_at <= now()) AS oldest_due,
+        min(lease_until) FILTER (WHERE state = 'running' AND lease_until < now()) AS lease_ended,
+        bool_or(state = 'queued' AND NOT parked AND run_at < now() - interval '1 minute')
+            AND bool_or(greatest(started_at, claimed_at) > now() - interval '1 minute')
+                IS NOT TRUE AS late
+    FROM fronta.tasks WHERE state IN ('queued', 'running') GROUP BY type, gate
+), recent AS MATERIALIZED (
+    SELECT DISTINCT type, gate FROM fronta.tasks
+    WHERE state IN ('succeeded', 'failed', 'cancelled')
+        AND finished_at > now() - interval '1 minute'
+        AND greatest(started_at, claimed_at) > now() - interval '1 minute'
+), active AS (
+    SELECT type, sum(queued_due)::bigint AS queued_due,
+        sum(queued_scheduled)::bigint AS queued_scheduled,
+        sum(queued_parked)::bigint AS queued_parked, sum(running)::bigint AS running,
+        min(oldest_due) AS oldest_due, min(lease_ended) AS lease_ended,
+        min(gate) FILTER (WHERE late AND (type, gate) NOT IN (SELECT type, gate FROM recent))
+            AS stuck
+    FROM queues GROUP BY type
+)
 SELECT jsonb_build_object(
     'types', coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY x.type) FROM (
-        SELECT ty.name AS type, ty.tags, ty.limit_name AS limit,
-            fronta.blocked(ty) AS waiting,  -- why its due tasks cannot start now
-            count(t.id) FILTER (WHERE t.state='queued' AND t.run_at <= now()) AS queued_due,
-            count(t.id) FILTER (WHERE t.state='queued' AND t.run_at > now()) AS queued_scheduled,
-            count(t.id) FILTER (WHERE t.parked AND t.state='queued') AS queued_parked,
-            count(t.id) FILTER (WHERE t.state='running') AS running,
-            extract(epoch FROM now() - min(t.run_at) FILTER (
-                WHERE t.state='queued' AND t.run_at <= now())) AS oldest_due_age_s,
-            extract(epoch FROM now() - min(t.lease_until) FILTER (
-                WHERE t.state='running' AND t.lease_until < now())) AS lease_ended_s
-        FROM fronta.task_types ty LEFT JOIN fronta.tasks t
-            ON t.type=ty.name AND t.state IN ('queued','running') GROUP BY ty.name
+        SELECT coalesce(ty.name, a.type) AS type, coalesce(ty.tags, '{}') AS tags,
+            ty.limit_name AS limit,
+            w.waiting, CASE w.waiting WHEN 'workflow' THEN a.stuck END AS workflow,
+            coalesce(a.queued_due, 0) AS queued_due,
+            coalesce(a.queued_scheduled, 0) AS queued_scheduled,
+            coalesce(a.queued_parked, 0) AS queued_parked, coalesce(a.running, 0) AS running,
+            extract(epoch FROM now() - a.oldest_due) AS oldest_due_age_s,
+            extract(epoch FROM now() - a.lease_ended) AS lease_ended_s
+        FROM fronta.task_types ty FULL JOIN active a ON a.type = ty.name
+            CROSS JOIN LATERAL (SELECT CASE WHEN ty.name IS NULL THEN 'not_published'
+                ELSE coalesce(fronta.blocked(ty), CASE
+                    WHEN a.queued_due > 0 AND a.queued_due = a.queued_parked THEN 'key_limit'
+                    WHEN a.stuck = '' THEN 'no_starts'
+                    WHEN a.stuck <> '' THEN 'workflow' END) END) w(waiting)
     ) x), '[]'::jsonb),
+    'pauses', coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY x.tag, x.task) FROM (
+        SELECT CASE kind WHEN 'task' THEN name END AS task,
+            CASE kind WHEN 'tag' THEN name END AS tag, created_at
+        FROM fronta.pauses
+    ) x), '[]'::jsonb),
+    'recent_failures', (SELECT count(*) FROM (
+        SELECT FROM fronta.tasks
+        WHERE state = 'failed' AND finished_at > now() - interval '15 minutes' LIMIT 1000) x),
+    'last_failures', (SELECT coalesce(jsonb_agg(to_jsonb(x)), '[]'::jsonb) FROM (
+        SELECT id, type, reason, attempt, finished_at FROM fronta.tasks WHERE state = 'failed'
+        ORDER BY finished_at DESC, id DESC LIMIT 5) x),
     'subscriptions', coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY x.name) FROM (
         SELECT s.name, count(e.seq) AS backlog,
             s.backfill IS NOT NULL AS backfill_pending,
@@ -690,6 +725,11 @@ class PostgresStore(PostgresRuns):
             "application_name": name,
         }
 
+    def _hint_kwargs(self) -> dict[str, Any]:
+        kwargs = self._connection_kwargs("fronta-hints", 5)
+        kwargs["options"] += " -c synchronous_commit=off"
+        return {**kwargs, "client_encoding": "utf8"}
+
     def _pool(
         self, name: str, max_size: int, timeout_s: float | None = None
     ) -> AsyncConnectionPool[Connection]:
@@ -725,17 +765,18 @@ class PostgresStore(PostgresRuns):
             max_size=max_size,
             open=False,
             timeout=self.settings.connect_timeout_s,
-            # The pause between two tries doubles until this time is over, then the next user starts
-            # a new series. With the default (5 min), an outage of 20 s ends a lease of 30 s.
-            reconnect_timeout=self.settings.connect_timeout_s,
-            kwargs=kwargs,
+            # No pauses of the pool itself: they grow to minutes. `Pace` gives them, and the check
+            # begins the next try.
+            reconnect_timeout=0,
+            reconnect_failed=AsyncConnectionPool.check,
+            kwargs={**kwargs, "pace": Pace()},
             configure=limit_answers,
             check=check,
         )
         return pool
 
-    async def _connect(self, name: str) -> Connection:
-        conn = await Connection.connect(self._dsn, **self._connection_kwargs(name))
+    async def _connect(self, name: str, pace: Pace | None = None) -> Connection:
+        conn = await Connection.connect(self._dsn, pace=pace, **self._connection_kwargs(name))
         conn.answer_limit_s = self._answer_limit_s
         return conn
 
@@ -762,7 +803,7 @@ class PostgresStore(PostgresRuns):
             self._pool("fronta-transaction", settings.pool_size),
             self._pool("fronta-workflow", 2 * settings.workflow_concurrency),
             self._pool("fronta-renewal", 1, settings.renew_timeout_s),
-            Hints(self._dsn, self._connection_kwargs("fronta-hints", 5)),
+            Hints(self._dsn, self._hint_kwargs()),
         )
 
     async def close(self, *, immediate: bool = False) -> None:
@@ -851,35 +892,40 @@ class PostgresStore(PostgresRuns):
             raise TypeError(msg)
         return conn
 
+    def in_transaction(self, conn: Conn) -> bool:
+        info = conn.info
+        return (
+            info.pipeline_status is not PipelineStatus.OFF  # its commit waits for the end
+            or info.transaction_status not in (TransactionStatus.IDLE, TransactionStatus.UNKNOWN)
+        )
+
     # ------------------------------------------------------------------ hints
 
     def wake(self, hints: Iterable[Hint]) -> None:
-        if self._open is not None:  # closed after a commit: polling finds the rows
-            self._open.hints.add(hints)
+        if self._open is not None:  # closed after a commit: the workers look themselves
+            self._open.hints.send(hints)
 
     async def listen(self, on_hint: Callable[[Hint], None]) -> None:
-        kinds: dict[str, Literal["task", "limit", "run", "cancel"]] = {
-            CHANNELS["task"]: "task",
-            CHANNELS["limit"]: "limit",
-            CHANNELS["run"]: "run",
-            CHANNELS["cancel"]: "cancel",
-        }
+        listen = sql.SQL("LISTEN {}").format(sql.Identifier(CHANNEL))
+        pace = Pace()
         while True:
             try:
-                async with await self._connect("fronta-listener") as conn:
-                    for channel in kinds:
-                        await conn.execute(sql.SQL("LISTEN {}").format(sql.Identifier(channel)))
+                async with await self._connect("fronta-listener", pace) as conn:
+                    conn.answer_limit_s = self.settings.connect_timeout_s
+                    await conn.execute(listen)
                     log.info("listening for notifications")
+                    on_hint(Hint("missed", ""))
                     while True:
-                        async for notice in conn.notifies(timeout=self.settings.poll_interval_s):
-                            on_hint(Hint(kinds[notice.channel], notice.payload))
+                        async for notice in conn.notifies(timeout=_LISTEN_CHECK_S):
+                            on_hint(parse(notice.payload))
+                        await conn.execute("SELECT 1")
             except (psycopg.Error, OSError) as exc:
                 log.warning("listener lost the connection (%s); reconnecting", exc)
-                await asyncio.sleep(_LISTEN_RETRY_S)
+                pace.failed()
 
     # ------------------------------------------------------------------ tasks
 
-    async def enqueue(self, conn: Conn, task: NewTask, *, notify: bool) -> int:
+    async def enqueue(self, conn: Conn, task: NewTask) -> int:
         params = {
             **_shared_params(task),
             "key": task.key,
@@ -890,7 +936,7 @@ class PostgresStore(PostgresRuns):
         cur = conn.cursor(row_factory=tuple_row)  # not the caller's: it may fail on our columns
         while True:
             try:
-                await cur.execute(_ENQUEUE_AND_NOTIFY if notify else _ENQUEUE, params)
+                await cur.execute(_ENQUEUE, params)
             except psycopg.DataError as exc:  # backstop: the codec lets only known values pass
                 msg = f"the database refused a value of {task.type!r}: {exc}"
                 raise InvalidInput(msg) from exc
@@ -909,7 +955,7 @@ class PostgresStore(PostgresRuns):
                 msg = f"enqueue of {task.type!r} with key {task.key!r} kept losing the dedupe race"
                 raise TimeoutError(msg)
 
-    async def enqueue_many(self, conn: Conn, tasks: list[NewTask], *, notify: bool) -> list[int]:
+    async def enqueue_many(self, conn: Conn, tasks: list[NewTask]) -> list[int]:
         names = [f"{task.type}\0{task.key or ''}" for task in tasks]  # no type contains NUL
         # Only the first task of each key. If the owner of the key ended between two statements, the
         # next task could get in, and one key would give two ids.
@@ -932,12 +978,12 @@ class PostgresStore(PostgresRuns):
         async with conn.transaction() if block else contextlib.nullcontext():
             for chunk in chunks:
                 some, some_ids = [tasks[n] for n in chunk], [new_ids[n] for n in chunk]
-                found = await self._insert_many(conn, some, some_ids, notify=notify)
+                found = await self._insert_many(conn, some, some_ids)
                 ids.update(zip(chunk, found, strict=True))
         return [ids[n] for n in places]
 
     async def _insert_many(
-        self, conn: Conn, tasks: list[NewTask], new_ids: list[int | None], *, notify: bool
+        self, conn: Conn, tasks: list[NewTask], new_ids: list[int | None]
     ) -> list[int]:
         params = {
             **_shared_params(tasks[0]),
@@ -946,15 +992,14 @@ class PostgresStore(PostgresRuns):
             "limit_keys": [task.limit_key for task in tasks],
             "ids": new_ids,
         }
-        statement = _ENQUEUE_MANY_AND_NOTIFY if notify else _ENQUEUE_MANY
         cur = conn.cursor(row_factory=tuple_row)  # not the caller's: it may fail on our columns
         try:
-            await cur.execute(statement, params)
+            await cur.execute(_ENQUEUE_MANY, params)
         except psycopg.DataError as exc:  # backstop: the codec lets only known values pass
             msg = f"the database refused a value of {tasks[0].type!r}: {exc}"
             raise InvalidInput(msg) from exc
         ids = []
-        for task, (id, owner, *_) in zip(tasks, await cur.fetchall(), strict=True):
+        for task, (id, owner) in zip(tasks, await cur.fetchall(), strict=True):
             if id is None and task.run_id is not None and owner[1] != task.run_id:
                 raise _key_in_use(owner[0], task.type, task.key)
             ids.append(owner[0] if id is None else id)
@@ -976,7 +1021,7 @@ class PostgresStore(PostgresRuns):
             "workflows": list(workflows),
             "worker": worker,
             "lease_s": lease_s,
-            "deadline_s": self.settings.poll_interval_s,
+            "deadline_s": _CLAIM_DEADLINE_S,
             "count": count,
             "token": token or uuid4(),
         }
@@ -985,6 +1030,16 @@ class PostgresStore(PostgresRuns):
             rows = await cur.fetchall()
         again = bool(rows) and rows[-1]["id"] is None
         return Claim([_task(rec) for rec in (rows[:-1] if again else rows)], again)
+
+    async def next_wake(
+        self, conn: Conn, types: list[str], since_s: float, *, workflows: Sequence[str] = ()
+    ) -> float | None:
+        cur = await conn.execute(
+            "SELECT fronta.next_wake(%s, %s, %s)", (types, list(workflows), since_s)
+        )
+        row = await cur.fetchone()
+        assert row is not None  # noqa: S101  # it always returns a row
+        return row[0]  # type: ignore[no-any-return]
 
     async def complete(self, conn: Conn, completions: list[Completion]) -> list[Applied]:
         if len(completions) > 256 or len({c.id for c in completions}) != len(completions):  # noqa: PLR2004
@@ -1213,7 +1268,7 @@ class PostgresStore(PostgresRuns):
         _ = self._connections  # like every other operation, only on an open client
         async with await self._connect("fronta-feed") as conn:
             await self.check_schema(conn)
-            await conn.execute("LISTEN fronta_feed")
+            await conn.execute(sql.SQL("LISTEN {}").format(sql.Identifier(FEED_CHANNEL)))
             yield conn
 
     async def register(

@@ -204,7 +204,7 @@ class Run:
         )
         if task_type is None:
             return False
-        self._tx._hints |= {Hint("task", task_type), Hint("feed", State.QUEUED)}
+        self._tx._wake_at_the_end({Hint("task", task_type), Hint("feed", State.QUEUED)})
         return True
 
     async def cancel(self) -> None:
@@ -246,8 +246,8 @@ class Run:
         if self.cancelled and self._row.cancelled_at is None:
             # Last, because it locks running tasks until the commit.
             running = await store.cancel_run(conn, self._row)
-            self._tx._hints |= {Hint("cancel", str(id)) for id in running}
-            self._tx._hints.add(Hint("feed", State.CANCELLED))
+            self._tx._wake_at_the_end({Hint("cancel", str(id)) for id in running})
+            self._tx._wake_at_the_end({Hint("feed", State.CANCELLED)})
 
     def _encode_state(self) -> str:
         what = f"the state of run {self.id!r}"

@@ -1,4 +1,4 @@
-"""Kill a real worker after its completion commits but before any of its hints can flush."""
+"""Kill a real worker after its completion commits but before any of its hints can leave."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import signal
 import sys
 
 from fronta import Client, State, Worker, task
+from fronta.client import LOOK_S
 from fronta.hints import Hints
 from tests.conftest import running
 from tests.stress.__main__ import rows
@@ -34,10 +35,7 @@ async def victim():
             os.kill(os.getpid(), signal.SIGKILL)
         return applied
 
-    async def hold_hints(*_args):
-        await asyncio.Event().wait()
-
-    client.store.complete, Hints._send = complete, hold_hints
+    client.store.complete, Hints.send = complete, lambda *_: None
     worker = Worker(client, [parent])
 
     async def announce():
@@ -101,10 +99,10 @@ async def measure(conn, dsn, _unused):
             assert all(e.state is State.SUCCEEDED and e.attempt == 1 for e in events)
             delay = float(tasks[1]["delay_s"])
             return {
-                "passed": delay < client.settings.poll_interval_s,
+                "passed": delay < 1.2 * LOOK_S,
                 "worker_exit_code": process.returncode,
                 "child_enqueue_to_start_s": delay,
-                "poll_ceiling_s": client.settings.poll_interval_s,
+                "poll_ceiling_s": 1.2 * LOOK_S,
                 "tasks": tasks,
                 "events": [
                     {"seq": e.seq, "id": e.id, "state": e.state, "attempt": e.attempt}

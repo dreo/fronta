@@ -13,6 +13,8 @@ from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal, Self
 from weakref import WeakValueDictionary
 
+from pydantic import TypeAdapter
+
 from fronta import codec
 from fronta.cleanup import finish_cleanup
 from fronta.config import Settings
@@ -30,14 +32,11 @@ from fronta.model import (
     NewTask,
     State,
     Stats,
-    SubscriptionStats,
     TaskFilter,
-    TypeStats,
-    Waiting,
-    WorkflowStats,
     check_name,
 )
 from fronta.postgres import PostgresStore
+from fronta.transactions import OpenTransactions
 from fronta.workflow import Run, check_run_id, workflow_name
 
 if TYPE_CHECKING:
@@ -53,6 +52,11 @@ if TYPE_CHECKING:
     from fronta.workflow import Workflow
 
 log = logging.getLogger(__name__)
+
+_STATS = TypeAdapter(Stats)  # from the JSON of the store
+
+LOOK_S = 1.0
+"""The safety net: a consumer looks for new events this often, also without a hint."""
 
 _UNPARK_KEYS = 500
 """In one transaction, so that a check with many keys does not hold many locks for long."""
@@ -74,7 +78,7 @@ class Transaction:
     def __init__(self, client: Client, conn: Any, *, owned: bool) -> None:  # noqa: ANN401
         self.conn = conn
         self._client = client
-        self._owned = owned  # Fronta sees the commit: the hints wait for it
+        self._owned = owned  # Fronta commits, so it knows when the hints can go out
         self._hints: set[Hint] = set()
         self._ended = False
 
@@ -130,6 +134,14 @@ class Transaction:
         if self._ended:
             msg = "the transaction has ended"
             raise RuntimeError(msg)
+        if not self._owned:
+            self._open_transactions = self._client._check_open()
+
+    def _wake_at_the_end(self, hints: Iterable[Hint]) -> None:
+        if self._owned:
+            self._hints.update(hints)
+        else:
+            self._open_transactions.add(self.conn, hints)
 
     async def _enqueue[I: BaseModel](
         self,
@@ -142,8 +154,8 @@ class Transaction:
         new = _new_task(self._client.settings, task, input, **options)
         if run is not None:
             new = _of_run(new, run)
-        task_id = await self._client.store.enqueue(self.conn, new, notify=not self._owned)
-        self._hints |= _queued(task.name)
+        task_id = await self._client.store.enqueue(self.conn, new)
+        self._wake_at_the_end(_queued(task.name))
         return task_id
 
     async def enqueue_many[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
@@ -183,8 +195,8 @@ class Transaction:
         if run is not None:
             run._check_open()
             new = [_of_run(one, run) for one in new]
-        ids = await self._client.store.enqueue_many(self.conn, new, notify=not self._owned)
-        self._hints |= _queued(task.name)
+        ids = await self._client.store.enqueue_many(self.conn, new)
+        self._wake_at_the_end(_queued(task.name))
         return ids
 
 
@@ -249,7 +261,7 @@ class Feed:
                     self._batch = Batch(self._client, self.conn, self.name, events)
                     return self._batch
                 else:
-                    await store.wait_for_events(self.conn, self._client.settings.poll_interval_s)
+                    await store.wait_for_events(self.conn, LOOK_S)
         except BaseException:
             await self._abandon()
             raise
@@ -272,6 +284,8 @@ class Client:
             WeakValueDictionary()
         )
         self._listeners: set[Callable[[Hint], None]] = set()  # the workers of this process
+        self._loop: asyncio.AbstractEventLoop | None = None  # while it is open
+        self._bound: OpenTransactions | None = None  # a new one for each time that it is open
 
     @cached_property
     def settings(self) -> Settings:
@@ -299,6 +313,8 @@ class Client:
         async with self._lock:
             if self._users == 0:
                 await self.store.open()
+                self._loop = asyncio.get_running_loop()
+                self._bound = OpenTransactions(self.store.in_transaction, self._wake)
             self._users += 1
         return self
 
@@ -313,8 +329,19 @@ class Client:
         async with self._lock:
             if self._users > 0:
                 self._users -= 1
-                if self._users == 0:
+                if self._users == 0 and self._bound is not None:
+                    self._bound.close()
+                    self._loop = self._bound = None
                     await self.store.close(immediate=immediate)
+
+    def _check_open(self) -> OpenTransactions:
+        if self._bound is None:
+            msg = "the client is not open: use `async with client:` or `await client.open()`"
+            raise RuntimeError(msg)
+        if asyncio.get_running_loop() is not self._loop:
+            msg = "bind() works only on the event loop that opened the client"
+            raise RuntimeError(msg)
+        return self._bound
 
     async def __aenter__(self) -> Self:
         return await self.open()
@@ -361,7 +388,7 @@ class Client:
 
     async def _enqueue(self, new: NewTask) -> int:
         async with self.store.short() as conn:
-            task_id = await self.store.enqueue(conn, new, notify=False)
+            task_id = await self.store.enqueue(conn, new)
         self._wake(_queued(new.type))
         return task_id
 
@@ -397,7 +424,7 @@ class Client:
             metadata=metadata,
         )
         async with self.store.short() as conn:
-            ids = await self.store.enqueue_many(conn, new, notify=False)
+            ids = await self.store.enqueue_many(conn, new)
         self._wake(_queued(task.name))
         return ids
 
@@ -433,8 +460,11 @@ class Client:
     def bind(self, conn: Any) -> Transaction:  # noqa: ANN401  # the driver connection
         """Join a transaction of the application, which commits it.
 
-        `conn` is the psycopg `AsyncConnection` to the database of this client.
+        `conn` is the psycopg `AsyncConnection` to the database of this client. Fronta changes
+        nothing on it. The client must be open: it wakes the workers from its own connection, some
+        milliseconds after the end of the transaction.
         """
+        self._check_open()
         return Transaction(self, self.store.join(conn), owned=False)
 
     def _wake(self, hints: Iterable[Hint]) -> None:
@@ -605,19 +635,9 @@ class Client:
             return await self.store.list_runs(conn, workflow, id, before, limit)
 
     async def stats(self) -> Stats:
-        """The active tasks and the waiting reason of each task type, and what else may wait."""
+        """The active tasks of each type, why they wait, and what else may need an operator."""
         async with self.store.short() as conn:
-            counts = await self.store.stats(conn)
-            pauses = await self.store.pauses(conn)
-        return Stats(
-            types=[
-                TypeStats(**{**t, "waiting": t["waiting"] and Waiting(t["waiting"])})
-                for t in counts["types"]
-            ],
-            pauses=pauses,
-            subscriptions=[SubscriptionStats(**s) for s in counts["subscriptions"]],
-            workflows=[WorkflowStats(**w) for w in counts["workflows"]],
-        )
+            return _STATS.validate_python(await self.store.stats(conn))
 
     # ------------------------------------------------------------------ feeds
 

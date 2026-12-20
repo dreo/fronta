@@ -135,7 +135,8 @@ $fronta$;
 -- Why a queued task cannot start now; NULL: it waits only for a worker that has its type. Nobody here
 -- knows the classes of the workers, so `workflow` says that the worker must also have this one.
 CREATE OR REPLACE FUNCTION fronta.waiting(t fronta.tasks) RETURNS text LANGUAGE sql VOLATILE AS $fronta$
-    SELECT CASE WHEN t.state <> 'queued' THEN NULL WHEN t.run_at > now() THEN 'scheduled' ELSE coalesce((
+    SELECT CASE WHEN t.state <> 'queued' THEN NULL WHEN t.run_at > now() THEN 'scheduled'
+        WHEN NOT EXISTS (SELECT FROM fronta.task_types WHERE name = t.type) THEN 'not_published' ELSE coalesce((
         SELECT CASE WHEN b.reason IN ('paused', 'limit_not_set') THEN b.reason
             WHEN l.running_per_key <= (SELECT count(*) FROM fronta.tasks r
                 WHERE r.state = 'running' AND r.limit_key = t.limit_key

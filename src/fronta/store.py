@@ -90,25 +90,29 @@ class Store[TxT](Protocol):
         If the connection commits each statement by itself, the block is one transaction.
         """
 
+    def in_transaction(self, tx: TxT) -> bool:
+        """Whether a transaction is open on a handle of `join()`. Asks only local values."""
+
     # ------------------------------------------------------------------ hints
 
     def wake(self, hints: Iterable[Hint]) -> None:
         """Tell the other processes after a commit. Never blocks and never fails."""
 
     async def listen(self, on_hint: Callable[[Hint], None]) -> None:
-        """Pass on the hints of all processes, except `feed`, until cancelled; survive outages."""
+        """Pass on the hints of all processes, except `feed`, until cancelled; survive outages.
+
+        A hint of the kind `missed` comes whenever it starts to hear them.
+        """
 
     # ------------------------------------------------------------------ tasks
 
-    async def enqueue(self, tx: TxT, task: NewTask, *, notify: bool) -> int:
+    async def enqueue(self, tx: TxT, task: NewTask) -> int:
         """Insert a queued task, or return the active task with the same type and key.
 
         For a task of a run, an active task that is not of this run raises `KeyInUse`.
-
-        `notify`: the application owns the commit, so the hints must be part of its transaction.
         """
 
-    async def enqueue_many(self, tx: TxT, tasks: list[NewTask], *, notify: bool) -> list[int]:
+    async def enqueue_many(self, tx: TxT, tasks: list[NewTask]) -> list[int]:
         """`enqueue` for many tasks, all or none. Returns the ids in the order of `tasks`.
 
         A task whose type and key belong to a task before it in the list gets the id of that one.
@@ -139,6 +143,15 @@ class Store[TxT](Protocol):
 
         `token` fences all attempts of this claim and must be new for each one. A caller that makes
         it can give the tasks back if the answer gets lost.
+        """
+
+    async def next_wake(
+        self, tx: TxT, types: list[str], since_s: float, *, workflows: Sequence[str] = ()
+    ) -> float | None:
+        """Seconds until the next task of these types can start; None: no time is known.
+
+        Counts scheduled tasks, retries and the next token of a rate, also a time up to `since_s`
+        ago: a claim that began before it cannot have seen it. All else gives a hint.
         """
 
     async def complete(self, tx: TxT, completions: list[Completion]) -> list[Applied]:
@@ -234,7 +247,8 @@ class Store[TxT](Protocol):
     async def unpark(self, tx: TxT, keys: list[tuple[str, str]]) -> dict[str, int]:
         """Return the next tasks of these (type, limit_key) to the queue: limit -> number."""
 
-    async def stats(self, tx: TxT) -> dict[str, Any]: ...
+    async def stats(self, tx: TxT) -> dict[str, Any]:
+        """The fields of `Stats` as JSON, all from one snapshot."""
 
     async def purge_tasks(self, tx: TxT, retention_s: float, batch: int) -> int:
         """Delete up to `batch` old terminal tasks; returns their number.

@@ -8,6 +8,7 @@ Needs Playwright with a Chromium build (`uv run playwright install chromium`); s
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -31,6 +32,8 @@ TOKEN = "dash-token"  # noqa: S105  # test fixture value
 TASKS = "[data-testid=tasks] tbody tr"
 TYPES = "[data-testid=task-types] tbody tr"
 DETAIL = "[data-testid=task-detail]"
+VERDICT = "[data-testid=verdict] h2"
+FINDINGS = "[data-testid=findings] li"
 ENQUEUE = "button:text-is('Enqueue')"
 
 
@@ -91,7 +94,7 @@ async def test_dashboard_workflow_in_a_browser(dash):
     page = await dash.page()
     await _sign_in(page, dash.base)
     await page.wait_for_function(f"document.querySelectorAll('{TYPES}').length === 2")
-    assert await page.inner_text("[data-testid=verdict] h2") == "Healthy"
+    assert await page.inner_text(VERDICT) == "Healthy"
     await _inspect(page, done)
     await _cancel(page, running)
     await page.go_back()  # the address holds the view, so Back works
@@ -117,7 +120,7 @@ async def test_the_first_view_says_what_blocks_and_an_operator_ends_it(dash, cli
     page = await dash.page()
     await _sign_in(page, dash.base)
     findings = page.locator("[data-testid=findings] li:visible")
-    await _text(page, "[data-testid=verdict] h2", "1 problem blocks tasks")
+    await _text(page, VERDICT, "1 problem blocks tasks")
     texts = await findings.all_inner_texts()
     assert "Limit website is not set. Until somebody sets it, the tasks of call wait" in texts[0]
     assert "The tag external is paused. It holds call: 1 task is due." in texts[1]
@@ -131,7 +134,7 @@ async def test_the_first_view_says_what_blocks_and_an_operator_ends_it(dash, cli
 
     await page.click("nav >> text=Overview")
     await page.click("text=Set the limit")
-    assert await page.input_value("#limit-name") == "website"
+    await page.wait_for_function("document.querySelector('#limit-name').value === 'website'")
     await page.fill("#limit-rate", "60")
     await page.fill("#limit-per", "60")
     await page.fill("#limit-running", "2")
@@ -157,44 +160,126 @@ async def test_the_first_view_says_what_blocks_and_an_operator_ends_it(dash, cli
     assert (await client.limits())[0].rate == 60
 
 
-async def test_the_first_view_says_that_no_worker_takes_the_tasks(dash, client, conn):
-    def published(name: str, limit: str | None = None) -> Any:
-        async def handler(ctx, inp):
-            del ctx, inp
+def _type(name: str, limit: str | None = None) -> Any:
+    async def handler(ctx, inp):
+        del ctx, inp
 
-        return task(name, input=In, limit=limit)(handler)
+    return task(name, input=In, limit=limit)(handler)
 
-    types = [published("lonely"), published("shared", "site"), published("busy", "site")]
-    await client.store.publish_types(conn, [t.spec for t in types])
+
+class Gate:
+    async def on_events(self, run, events) -> None: ...
+
+    async def decide_start(self, run, task) -> None: ...
+
+
+async def test_the_first_view_names_each_type_that_does_not_start(dash, client, conn):
+    """`busy` and `shared` have one limit with a free place, and `slow` starts, but late."""
+    late = {name: _type(name) for name in ("lonely", "slow", "gated")}
+    late |= {name: _type(name, "site") for name in ("shared", "busy")}
+    await client.store.publish_types(conn, [t.spec for t in late.values()])
     await client.set_limit("site", running=2)
-    for name in ("lonely", "shared", "busy"):
-        await dash.enqueue(name, {})
-    assert len((await client.store.claim(conn, ["busy"], "w", 600, 1)).tasks) == 1
+    for name in ("lonely", "slow", "slow", "shared", "busy"):
+        await client.enqueue(late[name], In())
+    await client.enqueue(_type("absent"), In())
+    async with client.run(Gate(), "a") as run:
+        await run.enqueue(late["gated"], In())
+    for name in ("slow", "busy"):
+        assert len((await client.store.claim(conn, [name], "w", 600, 1)).tasks) == 1
     await conn.execute("UPDATE fronta.tasks SET run_at = now() - interval '5 minutes'")
     page = await dash.page()
     await _sign_in(page, dash.base)
-    findings = page.locator("[data-testid=findings]")
-    await _text(page, "[data-testid=findings]", "No worker takes lonely.")
-    assert "1 task is due, the oldest for 5 min" in await findings.inner_text()
-    assert "shared" not in await findings.inner_text()  # `busy` can use its limit at this moment
+    none = "has started in the last minute. 1 task is due, the oldest for 5 min, and 0 run."
+    for text in (
+        "No worker has published absent. 1 task is due, the oldest for 5 min. Start a worker",
+        f"No task of lonely {none} No limit and no pause holds them.",
+        f"No task of shared {none} No limit and no pause holds them.",
+        "Tasks of slow start late. 1 task is due, the oldest for 5 min, and 1 run. Start more",
+        "No worker decides for the workflow Gate. 1 task is due, the oldest for 5 min, and none",
+    ):
+        await _text(page, FINDINGS, text)
+    assert await page.locator(FINDINGS).count() == 5  # `busy` runs
+    await _text(page, VERDICT, "4 problems block tasks")
 
     async def lost(route: Any) -> None:  # the worker of this test would end a really lost task
         answer = await (await route.fetch()).json()
-        answer["types"][0]["lease_ended_s"] = 300.0
+        busy = next(t for t in answer["types"] if t["type"] == "busy")
+        busy["lease_ended_s"] = 300.0
         await route.fulfill(json=answer)
 
     await page.route("**/api/v1/stats", lost)
-    await _text(
-        page, "[data-testid=findings]", "No worker runs. The worker of busy is gone for 5 min"
+    gone = "No worker runs. The worker of busy is gone for 5 min"
+    await _text(page, FINDINGS, gone)
+
+
+async def test_the_headline_follows_the_worst_state(dash, client, conn):
+    """Each step adds a state that is worse than those before."""
+    page = await dash.page()
+    await _sign_in(page, dash.base)
+    await _text(page, VERDICT, "Healthy")
+    await conn.execute("INSERT INTO fronta.subscriptions VALUES ('mail', '{queued}')")
+    done = await client.enqueue(sleep_task, In())
+    await wait_until(lambda: _state(dash, done, "succeeded"))
+    await conn.execute("UPDATE fronta.events SET created_at = now() - interval '2 hours'")
+    await _text(page, VERDICT, "Nothing blocks, but events wait")
+    text = "Events of the subscription mail wait. 1 event, the oldest for 2 h. Its consumer is slow"
+    await _text(page, FINDINGS, text)
+
+    await conn.execute("UPDATE fronta.tasks SET state = 'failed', reason = 'error'")
+    await _text(page, VERDICT, "Nothing blocks, but tasks fail")
+    await _text(page, "[data-testid=failures] tbody tr", str(done))
+
+    waiting = await client.enqueue(_type("absent"), In())
+    await _text(page, VERDICT, "1 problem blocks tasks")
+    await conn.execute("DELETE FROM fronta.task_types")  # as on the first day
+    await _text(page, FINDINGS, "No worker has published absent.")
+    await _text(page, VERDICT, "1 problem blocks tasks")
+    await client.cancel(waiting)
+    await _text(page, VERDICT, "No worker has published a task type so far")
+
+
+async def test_a_missing_workflow_class_is_named_with_its_events(dash, client, conn):
+    async with client.run(Gate(), "a") as run:
+        child = await run.enqueue(sleep_task, In())
+    (row,) = (await client.store.claim(conn, ["sleep"], "w", 60, 1, workflows=["Gate"])).tasks
+    await client.store.complete(conn, [Completion(row.id, row.token, "stop", Reason.STOPPED)])
+    await conn.execute(
+        "UPDATE fronta.tasks SET finished_at = now() - interval '5 minutes' WHERE id = %s", (child,)
     )
+    page = await dash.page()
+    await _sign_in(page, dash.base)
+    text = "Events of the workflow Gate wait. 1 event, the oldest for 5 min. Its code is slow"
+    await _text(page, FINDINGS, text)
+    await conn.execute(
+        "UPDATE fronta.runs SET failures = 3, error = %s",
+        (json.dumps({"type": "KeyError", "message": "'total'"}),),
+    )
+    await _text(page, FINDINGS, "1 run fails, the last one with KeyError: 'total'")
+
+
+async def test_a_refresh_of_the_list_shows_why_its_tasks_wait_now(dash, client, conn):
+    await client.store.publish_types(conn, [_type("lonely").spec])
+    await client.enqueue(_type("lonely"), In())
+    page = await dash.page()
+    await _sign_in(page, dash.base, "#/tasks")
+    await page.wait_for_selector(TASKS)
+    assert "paused" not in await page.inner_text(TASKS)
+    await client.pause(task="lonely")
+    await page.click("button:text-is('Refresh')")
+    await _text(page, TASKS, "paused")
+    await client.resume(task="lonely")
+    await page.click("button:text-is('Refresh')")
+    await page.locator(TASKS).filter(has_not_text="paused").wait_for(timeout=10000)
+
+
+async def test_a_name_cannot_turn_the_order_of_a_sentence(dash, client):
+    await client.enqueue(_type("a\u202egnp.exe"), In())
+    page = await dash.page()
+    await _sign_in(page, dash.base)
+    await _text(page, FINDINGS, "No worker has published a\\u202egnp.exe.")
 
 
 async def test_a_task_of_a_run_says_what_its_workflow_does(dash, client, conn):
-    class Gate:
-        async def on_events(self, run, events) -> None: ...
-
-        async def decide_start(self, run, task) -> None: ...
-
     await client.store.publish_types(conn, [sleep_task.spec])
     async with client.run(Gate(), "a") as run:
         ids = await run.enqueue_many(sleep_task, [In(), In()])
@@ -245,9 +330,9 @@ async def test_the_page_says_that_its_data_is_old(dash):
     page = await dash.page()
     await _sign_in(page, dash.base)
     await page.route("**/api/v1/**", lambda route: route.abort())
-    await _text(page, "[data-testid=verdict] h2", "No answer since ", timeout=20000)
+    await _text(page, VERDICT, "No answer since ", timeout=20000)
     await page.unroute("**/api/v1/**")
-    await _text(page, "[data-testid=verdict] h2", "Healthy", timeout=20000)
+    await _text(page, VERDICT, "Healthy", timeout=20000)
 
 
 async def test_no_request_without_a_token_and_no_stale_list_responses(dash):

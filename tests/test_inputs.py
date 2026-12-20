@@ -148,9 +148,7 @@ async def test_strict_aliased_and_wrapped_inputs_reach_the_handler_intact(client
 async def test_a_legacy_row_stored_by_field_name_still_validates(client, conn, run_worker):
     RECEIVED.clear()
     async with run_worker(Worker(client, [aliased_in])):
-        legacy = await client.store.enqueue(
-            conn, NewTask("aliased_in", '{"user_id": 5}'), notify=False
-        )
+        legacy = await client.store.enqueue(conn, NewTask("aliased_in", '{"user_id": 5}'))
         row = await _settled(client, legacy)
     assert row.state is State.SUCCEEDED, row.error
     assert [Aliased(userId=5)] == RECEIVED
@@ -181,7 +179,7 @@ async def test_invalid_values_are_still_rejected(client, conn, run_worker):
         )
     async with run_worker(Worker(client, [strict_in])):
         # A row that bypassed enqueue validation fails at claim, without retry, as before.
-        bad = await client.store.enqueue(conn, NewTask("strict_in", '{"when": 1}'), notify=False)
+        bad = await client.store.enqueue(conn, NewTask("strict_in", '{"when": 1}'))
         row = await _settled(client, bad)
     assert row.state is State.FAILED
     assert row.error["type"] == "InputValidationError"

@@ -15,10 +15,7 @@ from tests.workers import sleep_task
 async def setup(client, conn, n=1, retries=2):
     """Publish, enqueue `n` tasks and claim them all."""
     await client.store.publish_types(conn, [sleep_task.spec])
-    ids = [
-        await client.store.enqueue(conn, NewTask("sleep", "{}", retries), notify=False)
-        for _ in range(n)
-    ]
+    ids = [await client.store.enqueue(conn, NewTask("sleep", "{}", retries)) for _ in range(n)]
     rows = [
         (
             (await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=1)).tasks
@@ -167,17 +164,19 @@ async def test_two_concurrent_reapers_end_each_attempt_once(client, conn, dsn):
 async def test_retry_delay_doubles_up_to_an_hour(client, conn, attempt, nominal):
     rows = await setup(client, conn, 20, retries=1000)
     await conn.execute("UPDATE fronta.tasks SET attempt = %s", (attempt,))
-    # PostgreSQL's now() is fixed at the outer transaction start, so sequential test work cannot
-    # erode the earliest delay before it is measured on a busy runner.
-    async with conn.transaction():
-        for row in rows:
-            assert await settle(client, conn, row, Reason.ERROR, "{}") is State.QUEUED
+    delays = []
+    for row in rows:
+        [before] = await (await conn.execute("SELECT clock_timestamp()")).fetchone()
+        assert await settle(client, conn, row, Reason.ERROR, "{}") is State.QUEUED
         cur = await conn.execute(
-            "SELECT extract(epoch FROM run_at - now()) FROM fronta.tasks WHERE state = 'queued'"
+            "SELECT extract(epoch FROM run_at - %(before)s)::float8,"
+            " extract(epoch FROM clock_timestamp() - %(before)s)::float8"
+            " FROM fronta.tasks WHERE id = %(id)s",
+            {"before": before, "id": row.id},
         )
-        delays = [float(r[0]) for r in await cur.fetchall()]
-    assert len(delays) == 20
-    assert all(nominal / 2 <= d <= nominal for d in delays)
+        delay, took = await cur.fetchone()
+        assert nominal / 2 <= delay <= nominal + took
+        delays.append(delay)
     assert len({round(d, 3) for d in delays}) > 1  # jitter is real
 
 

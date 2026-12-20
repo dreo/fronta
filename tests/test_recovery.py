@@ -16,7 +16,7 @@ import psycopg
 import pytest
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-from fronta import Client, Reason, Settings, State, Worker, hints, task
+from fronta import Client, Reason, Settings, State, Worker, hints, postgres, task
 from fronta.model import Applied, NewTask
 from fronta.worker import EXIT_NOT_STORED
 from tests.conftest import FAST, REPO, wait_until, worker_env
@@ -251,7 +251,7 @@ async def test_lost_claim_response_releases_orphans_without_using_an_attempt(
 ):
 
     await client.store.publish_types(conn, [sleep_task.spec])
-    ids = [await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False) for _ in range(5)]
+    ids = [await client.store.enqueue(conn, NewTask("sleep", "{}")) for _ in range(5)]
     original_claim, original_release = client.store.claim, client.store.release_claim
     lost, released = [], []
 
@@ -285,7 +285,7 @@ async def test_the_release_of_a_claim_takes_only_its_own_tasks(client, conn):
 
     await client.store.publish_types(conn, [sleep_task.spec])
     for _ in range(3):
-        await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
+        await client.store.enqueue(conn, NewTask("sleep", "{}"))
 
     async def claim(count, token):
         return (await client.store.claim(conn, ["sleep"], "one", 30, count, token=token)).tasks
@@ -526,6 +526,24 @@ async def test_a_handler_that_loses_its_lease_in_a_shutdown_is_reported(client, 
     assert f"the outcome of task(s) {task_id}, whose lease is lost" in line
 
 
+async def test_an_idle_worker_ends_while_its_question_for_the_next_task_gets_no_answer(dsn):
+    """Nothing is lost then, so this is a clean end."""
+    asked = asyncio.Event()
+
+    async def hold(request, _answer):
+        if b"fronta.next_wake(" in request:
+            asked.set()
+            await asyncio.sleep(60)
+
+    async with _relay(dsn, hold) as (relayed, _):
+        limits = {"statement_timeout_s": 60.0}
+        worker = Worker(Client(settings=Settings(dsn=relayed, **{**FAST, **limits})), [sleep_task])
+        run = asyncio.create_task(worker.run())
+        await asyncio.wait_for(asked.wait(), 15)
+        worker.request_shutdown()
+        assert await asyncio.wait_for(run, 12) == 0
+
+
 async def test_workflow_code_does_not_hold_up_a_shutdown_without_a_database(client, dsn):
     """The rollback of its transaction gets no answer."""
     entered = asyncio.Event()
@@ -613,7 +631,7 @@ async def test_a_cancelled_application_leaves_a_silent_connection(client, conn, 
 
 
 async def test_a_feed_reports_a_silent_connection(client):
-    limits = {"statement_timeout_s": 0.5, "connect_timeout_s": 1.0, "poll_interval_s": 0.1}
+    limits = {"statement_timeout_s": 0.5, "connect_timeout_s": 1.0}
 
     async def consume(remote, links):
         async with remote.subscribe("feed") as feed:
@@ -715,14 +733,37 @@ async def test_all_types_are_published_in_one_round_trip(client):
 
 
 async def test_hints_come_again_after_their_connection_fell_silent(client, conn, monkeypatch):
-    monkeypatch.setattr(hints, "_SEND_LIMIT_S", 0.5)
+    """The hint on the silent connection is lost, the next one finds that out."""
+    monkeypatch.setattr(hints, "_ANSWER_LIMIT_S", 0.5)
     await conn.execute("LISTEN fronta_wake")
     async with _relay(client.settings.dsn) as (relayed, links), Client(relayed) as remote:
         await remote.enqueue(sleep_task, In())
-        assert [n.payload async for n in conn.notifies(timeout=10, stop_after=1)] == ["sleep"]
+        assert [n.payload async for n in conn.notifies(timeout=10, stop_after=1)] == ["task:sleep"]
         list(links.values())[-1].clear()  # it connected last
-        await remote.enqueue(sleep_task, In())
-        assert [n.payload async for n in conn.notifies(timeout=10, stop_after=1)] == ["sleep"]
+        for _ in range(2):
+            await remote.enqueue(sleep_task, In())
+            await asyncio.sleep(0.02)
+        assert [n.payload async for n in conn.notifies(timeout=10, stop_after=1)] == ["task:sleep"]
+
+
+async def test_a_listener_finds_out_that_its_connection_fell_silent(client, monkeypatch):
+    monkeypatch.setattr(postgres, "_LISTEN_CHECK_S", 0.2)
+    heard = []
+
+    async def times(count):
+        return len(heard) == count
+
+    async with _relay(client.settings.dsn) as (relayed, links):
+        settings = client.settings.model_copy(update={"dsn": relayed, "connect_timeout_s": 1.0})
+        async with Client(settings=settings) as remote:
+            listening = asyncio.create_task(remote.store.listen(heard.append))
+            await wait_until(lambda: times(1))
+            for passes in links.values():
+                passes.clear()
+            await client.enqueue(sleep_task, In())  # this hint gets lost
+            await wait_until(lambda: times(2))
+            assert [hint.kind for hint in heard] == ["missed", "missed"]
+            listening.cancel()
 
 
 async def test_workers_forked_from_one_application_have_their_own_identity(client, conn, settings):
