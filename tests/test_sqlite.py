@@ -1,0 +1,371 @@
+"""What only the SQLite store has: addresses, a file, one write lock and connections of users."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import aiosqlite
+import pytest
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+from fronta import Client, ConfigurationError, Settings, State, Worker
+from fronta.sqlite_file import File, Unavailable
+from tests.conftest import FAST, REPO, running, wait_until
+from tests.workers import In, limited_task, sleep_task
+
+PROGRAM = """
+import asyncio, sys, time
+from fronta import Client, Worker
+from tests.workers import In, sleep_task
+
+async def main():
+    started = time.perf_counter()
+    async with Client("sqlite://") as client:
+        await client.init()
+        ids = [await client.enqueue(sleep_task, In(n=n)) for n in range(5)]
+        await Worker(client, [sleep_task]).run(until_idle=True)
+        print([(await client.get_task(i)).result["n"] for i in ids])
+    print(time.perf_counter() - started, file=sys.stderr)
+
+asyncio.run(main())
+print("psycopg" in sys.modules)
+"""
+
+
+@pytest.fixture
+def path(tmp_path) -> Path:
+    path = tmp_path / "app.db"
+    asyncio.run(Client(f"sqlite:///{path}").init())
+    with contextlib.closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TABLE orders (n)")
+    return path
+
+
+@pytest.fixture
+def address(path) -> str:
+    """The database of an application."""
+    return f"sqlite:///{path}"
+
+
+async def _succeeded(client, task_id):
+    return (await client.get_task(task_id)).state is State.SUCCEEDED
+
+
+# ---------------------------------------------------------------------- addresses and the file
+
+
+def test_a_small_program_needs_no_server_and_no_driver_of_one():
+    run = subprocess.run(  # noqa: S603  # this interpreter, fixed program
+        [sys.executable, "-c", PROGRAM], cwd=REPO, capture_output=True, text=True, check=False
+    )
+    assert run.stdout.splitlines() == ["[0, 1, 2, 3, 4]", "False"], run.stderr
+
+
+async def test_each_client_without_a_path_has_its_own_database_until_it_is_gone():
+    one, other = Client("sqlite://"), Client("sqlite://")
+    for client in (one, other):
+        await client.init()
+        async with client:
+            await client.enqueue(sleep_task, In())
+    async with one:  # open again: its tasks are still there
+        assert len(await one.list_tasks()) == 1
+    folder = one.store._file.path.parent
+    del client, one
+    assert not folder.exists()
+
+
+async def test_the_address_is_relative_with_three_slashes_and_absolute_with_four(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    await Client("sqlite:///app.db").init()
+    async with Client(f"sqlite:///{tmp_path}/app.db") as client:
+        await client.enqueue(sleep_task, In())
+
+
+@pytest.mark.parametrize(
+    ("address", "message"),
+    [
+        ("sqlite:app.db", "not a SQLite address"),
+        ("sqlite:///", "not a SQLite address"),
+        ("sqlite:///:memory:", "not a SQLite address"),
+        ("sqlite:///app.db?mode=ro", "not a SQLite address"),
+        ("sqlite:////no/such/directory/app.db", "there is no directory"),
+        ("sqlite:////proc/app.db", "must be writable|unable to open"),
+    ],
+)
+async def test_an_address_that_cannot_work_is_refused(address, message):
+    with pytest.raises((ConfigurationError, Unavailable), match=message):
+        await Client(address).init()
+
+
+async def test_a_database_without_the_tables_says_how_to_create_them(tmp_path):
+    async with Client(f"sqlite:///{tmp_path}/new.db") as client:
+        with pytest.raises(ConfigurationError, match="run `fronta db init`"):
+            await Worker(client, [sleep_task]).run()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write everywhere")
+async def test_a_read_only_file_or_directory_is_refused(path, address):
+    for target, mode in ((path, 0o400), (path.parent, 0o500)):
+        before = target.stat().st_mode
+        target.chmod(mode)
+        try:
+            with pytest.raises(ConfigurationError, match="must be writable"):
+                await Client(address).open()
+        finally:
+            target.chmod(before)
+    async with Client(address) as client:
+        await client.stats()
+
+
+async def test_subscriptions_name_the_database_that_has_them(address):
+    async with Client(address) as client:
+        with pytest.raises(ConfigurationError, match="PostgreSQL"):
+            async with client.subscribe("orders"):
+                pass
+
+
+async def test_many_processes_can_create_the_tables_at_the_same_time(tmp_path):
+    clients = [Client(f"sqlite:///{tmp_path}/app.db") for _ in range(8)]
+    await asyncio.gather(*(client.init() for client in clients))
+    async with clients[0] as client:
+        await client.enqueue(sleep_task, In())
+
+
+async def test_a_closed_client_leaves_no_thread_and_no_open_file(address, path):
+    def left() -> list[str]:
+        found = [t.name for t in threading.enumerate() if t.name.startswith("fronta-sqlite")]
+        for fd in Path("/proc/self/fd").iterdir():
+            with contextlib.suppress(FileNotFoundError):  # the one that has listed the others
+                found.append(str(fd.readlink()))
+        return [name for name in found if name.startswith(("fronta", str(path)))]
+
+    async def nothing_left() -> bool:
+        return not left()
+
+    client = Client(address)
+    async with client:
+        async with client.transaction() as tx:
+            await tx.enqueue(sleep_task, In())
+        assert left()
+    await wait_until(nothing_left)
+    for operation in (client.open, client.open, client.open):
+        opening = asyncio.create_task(operation())
+        for _ in range(3):
+            await asyncio.sleep(0)
+            opening.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await opening
+        await wait_until(nothing_left)
+
+
+# ---------------------------------------------------------------------- the write lock
+
+
+async def test_no_call_of_sqlite_runs_on_the_event_loop(address, monkeypatch):
+    threads = set()
+
+    class Watched(sqlite3.Connection):
+        def execute(self, *args):
+            threads.add(threading.get_ident())
+            return super().execute(*args)
+
+    connect = sqlite3.connect
+    monkeypatch.setattr(
+        sqlite3, "connect", lambda *args, **kwargs: connect(*args, factory=Watched, **kwargs)
+    )
+    async with Client(address) as client:
+        await client.init()
+        await client.set_limit("service", running=2, running_per_key=1, rate=1000)
+        async with client.transaction() as tx:
+            await tx.conn.execute("INSERT INTO orders VALUES (1)")
+            await tx.enqueue(limited_task, In(), limit_key="a")
+        for n in range(5):
+            await client.enqueue(limited_task, In(n=n), limit_key="a")
+        assert await client.cancel(await client.enqueue(sleep_task, In())) is State.CANCELLED
+        await Worker(client, [limited_task, sleep_task]).run(until_idle=True)
+        await client.stats()
+        await client.pause(task="sleep")
+    assert len(threads) >= 3
+    assert threading.get_ident() not in threads
+
+
+async def test_leases_stay_while_the_application_writes_most_of_the_time(address, path):
+    """Its transactions are shorter than a third of a lease, with short breaks between them."""
+    stop = threading.Event()
+
+    def write() -> None:
+        with contextlib.closing(sqlite3.connect(path, autocommit=True, timeout=30)) as db:
+            while not stop.is_set():
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("INSERT INTO orders VALUES (1)")
+                time.sleep(0.25)
+                db.execute("COMMIT")
+                time.sleep(0.02)
+
+    settings = Settings(dsn=address, **{**FAST, "lease_s": 2.0, "heartbeat_s": 0.5})
+    async with Client(settings=settings) as client:
+        async with running(Worker(client, [sleep_task])):
+            task_id = await client.enqueue(sleep_task, In(sleep_s=5))
+            writing = asyncio.create_task(asyncio.to_thread(write))
+            try:
+                await wait_until(lambda: _succeeded(client, task_id), timeout=15)
+            finally:
+                stop.set()
+                await writing
+        assert (await client.get_task(task_id)).attempt == 1
+
+
+async def test_a_lock_that_stays_is_an_error_with_a_reason_and_later_all_works(address, path):
+    settings = Settings(dsn=address, **{**FAST, "statement_timeout_s": 0.3})
+    async with Client(settings=settings) as client:
+        with contextlib.closing(sqlite3.connect(path, autocommit=True)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            with pytest.raises(Unavailable, match=r"app.db: no commit within 0.3 s; another"):
+                await client.enqueue(sleep_task, In(n=1))
+            with pytest.raises(Unavailable, match="another connection holds the write lock"):
+                async with client.transaction():
+                    pass
+            assert await client.list_tasks() == []  # reads do not wait
+            db.execute("COMMIT")
+        task_id = await client.enqueue(sleep_task, In(n=2))
+        assert [t.id for t in await client.list_tasks()] == [task_id]  # the first was given up
+
+
+async def test_a_call_that_would_wait_for_its_own_transaction_is_refused(address):
+    async with Client(address) as client:
+        async with client.transaction() as tx:
+            with pytest.raises(RuntimeError, match="Use the transaction object"):
+                await client.enqueue(sleep_task, In())
+            with pytest.raises(RuntimeError, match="Use the transaction object"):
+                async with client.transaction():
+                    pass
+            assert await client.list_tasks() == []  # a read sees the state before
+            elsewhere = asyncio.create_task(client.enqueue(sleep_task, In()))
+            await tx.enqueue(sleep_task, In())
+        await elsewhere
+        assert len(await client.list_tasks()) == 2
+
+
+async def test_a_full_disk_fails_only_what_does_not_fit(address, monkeypatch):
+    connect = File.connect
+
+    def small(self, limit_s):
+        db = connect(self, limit_s)
+        db.execute("PRAGMA max_page_count = 100")
+        return db
+
+    monkeypatch.setattr(File, "connect", small)
+    async with Client(address) as client:
+        small_ones = [client.enqueue(sleep_task, In(n=n)) for n in range(10)]
+        large = client.enqueue(sleep_task, In(key="x" * 500_000))
+        *ids, error = await asyncio.gather(*small_ones, large, return_exceptions=True)
+        assert isinstance(error, Unavailable)
+        assert "full" in str(error)
+        await Worker(client, [sleep_task]).run(until_idle=True)
+        for task_id in ids:
+            assert await _succeeded(client, task_id)
+
+
+# ---------------------------------------------------------------------- bind
+
+
+@contextlib.asynccontextmanager
+async def _sqlite3(path, **options):
+    with contextlib.closing(sqlite3.connect(path, **options)) as db:
+
+        async def commit():
+            db.commit()
+
+        yield db, db.execute, commit
+
+
+@contextlib.asynccontextmanager
+async def _aiosqlite(path, **options):
+    async with aiosqlite.connect(path, **options) as db:
+        yield db, db.execute, db.commit
+
+
+@contextlib.asynccontextmanager
+async def _sqlalchemy(path, **options):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{path}", **options)
+    async with AsyncSession(engine) as session:
+        raw = await (await session.connection()).get_raw_connection()
+        yield raw.driver_connection, lambda sql: session.execute(text(sql)), session.commit
+    await engine.dispose()
+
+
+async def _orders(client):
+    async with client.transaction() as tx:
+        return (await (await tx.conn.execute("SELECT count(*) FROM orders")).fetchone())[0]
+
+
+@pytest.mark.parametrize("committed", [True, False])
+@pytest.mark.parametrize(
+    ("connect", "options"),
+    [
+        (_sqlite3, {}),
+        (_sqlite3, {"isolation_level": "IMMEDIATE"}),
+        (_sqlite3, {"autocommit": False}),
+        (_aiosqlite, {}),
+        (_aiosqlite, {"autocommit": False}),
+        (_sqlalchemy, {}),
+    ],
+)
+async def test_a_bound_task_has_the_fate_of_the_transaction_of_the_application(
+    address, path, connect, options, committed
+):
+    settings = Settings(dsn=address, **{**FAST, "poll_interval_s": 5.0})
+    async with Client(settings=settings) as client, running(Worker(client, [sleep_task])):
+        async with connect(path, **options) as (conn, execute, commit):
+            task_id = await client.bind(conn).enqueue(sleep_task, In(), key="order-1")
+            result = execute("INSERT INTO orders VALUES (1)")
+            if not isinstance(result, sqlite3.Cursor):
+                await result
+            assert await client.bind(conn).enqueue(sleep_task, In(), key="order-1") == task_id
+            assert await client.list_tasks() == []
+            if committed:
+                await commit()
+                await wait_until(lambda: _succeeded(client, task_id), timeout=3)  # it heard of it
+        assert len(await client.list_tasks()) == await _orders(client) == int(committed)
+
+
+@pytest.mark.parametrize(
+    ("connect", "options"),
+    [
+        (_sqlite3, {"isolation_level": None}),
+        (_sqlite3, {"autocommit": True}),
+        (_aiosqlite, {"isolation_level": None}),
+        (_aiosqlite, {"autocommit": True}),
+        (_sqlalchemy, {"isolation_level": "AUTOCOMMIT"}),
+    ],
+)
+async def test_a_connection_that_commits_by_itself_needs_a_begin(address, path, connect, options):
+    async with Client(address) as client, connect(path, **options) as (conn, execute, _commit):
+        with pytest.raises(ConfigurationError, match="execute BEGIN IMMEDIATE first"):
+            await client.bind(conn).enqueue(sleep_task, In())
+        assert await client.list_tasks() == []
+        await client.enqueue(sleep_task, In())  # the refused connection holds no lock
+        for sql in ("BEGIN IMMEDIATE", "COMMIT"):
+            result = execute(sql)
+            if not isinstance(result, sqlite3.Cursor):
+                await result
+            if sql != "COMMIT":
+                await client.bind(conn).enqueue(sleep_task, In())
+        assert len(await client.list_tasks()) == 2
+
+
+async def test_bind_names_the_connections_that_it_takes(address):
+    async with Client(address) as client:
+        with pytest.raises(TypeError, match=r"sqlite3.Connection or aiosqlite.Connection.*got"):
+            client.bind(object())

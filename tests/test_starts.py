@@ -18,12 +18,11 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-import psycopg
-import pytest
 from pydantic import BaseModel
 
 from fronta import Client, Context, NonRetryableError, Reason, State, Worker, task
 from tests.conftest import spawn_worker, wait_until, worker_env
+from tests.sqlite_conn import SqliteConn
 
 ENV = {  # short times: every way to stop must fit into one test
     "FRONTA_CONCURRENCY": "20",
@@ -121,6 +120,9 @@ async def stop(how: str, proc: subprocess.Popen[bytes], conn, rng: random.Random
         proc.send_signal(signal.SIGSTOP)
         await asyncio.sleep(3)
         proc.send_signal(signal.SIGCONT)
+    elif isinstance(conn, SqliteConn):  # the application writes for longer than the lease
+        async with conn.transaction():
+            await asyncio.sleep(2.5)
     elif how == "cut":  # connections in the middle of a statement first: claims and completions
         for _ in range(10):
             await conn.execute(
@@ -129,6 +131,24 @@ async def stop(how: str, proc: subprocess.Popen[bytes], conn, rng: random.Random
                 " ORDER BY state = 'active' DESC, random() LIMIT 3"
             )
             await asyncio.sleep(0.05)
+
+
+async def record_events(client, conn) -> None:
+    if not isinstance(conn, SqliteConn):
+        async with client.subscribe("all", states=list(State)):
+            return
+    await conn.execute(
+        "CREATE TABLE fronta.events (seq INTEGER PRIMARY KEY, task_id, state, attempt, reason)"
+    )
+    log = (
+        " BEGIN INSERT INTO fronta.events VALUES"
+        " (NULL, new.id, new.state, new.attempt, new.reason); END"
+    )
+    await conn.execute("CREATE TRIGGER new_task AFTER INSERT ON fronta.tasks" + log)
+    await conn.execute(
+        "CREATE TRIGGER move AFTER UPDATE OF state ON fronta.tasks"
+        " WHEN new.state <> old.state" + log
+    )
 
 
 async def check(conn, jobs, starts: Path, requeued: set[int]) -> None:
@@ -155,7 +175,8 @@ async def check(conn, jobs, starts: Path, requeued: set[int]) -> None:
         assert max(started[task_id], default=0) <= attempt, history
         assert events[task_id][-1] == (state, attempt, reason), history
         if state == State.SUCCEEDED:
-            assert (reason, result) == (None, attempt), history  # not the result of a lost attempt
+            assert reason is None, history
+            assert str(result) == str(attempt), history  # not the result of a lost attempt
             assert kind == "return" or (kind == "fail_twice" and attempt > 2), history
         else:
             assert state == State.FAILED, history
@@ -168,7 +189,6 @@ async def check(conn, jobs, starts: Path, requeued: set[int]) -> None:
                 assert after[2] == Reason.WORKER_LOST, history
 
 
-@pytest.mark.postgres
 async def test_no_stop_starts_a_task_more_often_than_allowed(client, conn, settings, tmp_path):
     rng = random.Random(4)  # noqa: S311  # repeatable choices; the timing is not
     starts = tmp_path / "starts"
@@ -180,7 +200,7 @@ async def test_no_stop_starts_a_task_more_often_than_allowed(client, conn, setti
         while True:
             try:
                 jobs[await client.enqueue(recorded, job, retries=retries)] = (kind, retries)
-            except psycopg.OperationalError:  # a cut connection of this client
+            except client.store.TEMPORARY_ERRORS:  # a cut connection of this client
                 continue
             return
 
@@ -191,8 +211,7 @@ async def test_no_stop_starts_a_task_more_often_than_allowed(client, conn, setti
         )
         return (await cur.fetchone())[0] == 0
 
-    async with client.subscribe("all", states=list(State)):
-        pass
+    await record_events(client, conn)
     common = [k for k in OWN_REASON if k not in FATAL] + ["return"] * 5
     stops = [*STOPS, *STOPS, *STOPS]
     rng.shuffle(stops)
