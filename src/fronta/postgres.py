@@ -16,6 +16,7 @@ import time
 from dataclasses import asdict
 from datetime import timedelta
 from importlib import resources
+from operator import attrgetter
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, TypedDict
 from uuid import uuid4
 
@@ -36,6 +37,7 @@ from fronta.errors import (
 )
 from fronta.hints import CHANNELS, Hints
 from fronta.model import (
+    MIB,
     Applied,
     Claim,
     Completion,
@@ -54,7 +56,7 @@ from fronta.model import (
 from fronta.silence import AnswerLimit
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterable
+    from collections.abc import AsyncIterator, Callable, Iterable, Iterator
     from uuid import UUID
 
     from fronta.config import Settings
@@ -74,6 +76,10 @@ _OTHER_SCHEMA = (
     " `fronta` with all its tasks and run `fronta db init`"
 )
 """There is no migration."""
+
+_INSERT_ROWS = 1_000
+_INSERT_CHARS = 4 * MIB
+"""Of the inputs in one statement; a larger input has its own."""
 
 _LISTEN_RETRY_S = 1.0
 _BACKFILL_CHUNK = 5_000
@@ -153,6 +159,48 @@ _ENQUEUE_AND_NOTIFY = _with_events(  # one statement: both or nothing, also in a
 _FIND_ACTIVE_BY_KEY = sql.SQL("""
 SELECT id FROM fronta.tasks
 WHERE type = %(type)s AND key = %(key)s AND state IN ('queued', 'running')
+""")
+
+# Tasks that differ only in input, key and limit key. The ids follow the list, so the tasks also
+# start in its order; the inserts follow the keys, as in every other call. A task that is missing in
+# `applied` has a taken key: the subquery finds the owner at the begin of the statement, or NULL if
+# the owner is newer.
+_INSERT_MANY = """
+WITH new AS MATERIALIZED (
+    SELECT n, coalesce(id, nextval('fronta.tasks_id_seq')) AS id, key, limit_key, input
+    FROM ROWS FROM (
+        jsonb_array_elements(%(inputs)s::jsonb),
+        unnest(%(keys)s::text[], %(limit_keys)s::text[], %(ids)s::bigint[])
+    ) WITH ORDINALITY AS i(input, key, limit_key, id, n)
+), applied AS (
+    INSERT INTO fronta.tasks (id, type, state, priority, key, limit_key, input, max_attempts,
+        run_at, metadata)
+    OVERRIDING SYSTEM VALUE
+    SELECT id, %(type)s, 'queued', %(priority)s, key, limit_key, input, %(max_attempts)s,
+        coalesce(%(run_at)s, now()), %(metadata)s::jsonb
+    FROM new ORDER BY key COLLATE "C"
+    ON CONFLICT (type, key) WHERE key IS NOT NULL AND state IN ('queued', 'running') DO NOTHING
+    RETURNING id, type, state, attempt, reason
+), published AS ({published})
+SELECT coalesce(a.id, (SELECT t.id FROM fronta.tasks t
+    WHERE t.type = %(type)s AND t.key = new.key AND t.state IN ('queued', 'running'))){notify}
+FROM new LEFT JOIN applied a ON a.id = new.id ORDER BY new.n
+"""
+_ENQUEUE_MANY = sql.SQL(_INSERT_MANY).format(published=sql.SQL(_PUBLISHED), notify=sql.SQL(""))
+_ENQUEUE_MANY_AND_NOTIFY = sql.SQL(_INSERT_MANY).format(
+    published=sql.SQL(_PUBLISHED),
+    notify=sql.SQL(
+        ", CASE WHEN a.id IS NOT NULL THEN pg_notify('fronta_wake', a.type) END,"
+        " CASE WHEN a.id IS NOT NULL THEN pg_notify('fronta_feed', 'queued') END"
+    ),
+)
+_NEW_IDS = "SELECT nextval('fronta.tasks_id_seq') FROM generate_series(1, %s)"
+
+# The active task, or else the last one that finished: it was active when the insert met its key.
+_FIND_BY_KEYS = sql.SQL("""
+SELECT DISTINCT ON (key) key, id FROM fronta.tasks
+WHERE type = %(type)s AND key = ANY(%(keys)s)
+ORDER BY key, state IN ('queued', 'running') DESC, finished_at DESC
 """)
 
 _CLAIM = sql.SQL("""
@@ -425,6 +473,36 @@ def _task_type(rec: dict[str, Any]) -> TaskTypeRow:
     return TaskTypeRow(**{**rec, "executor": Executor(rec["executor"])})
 
 
+_shared = attrgetter("type", "retries", "priority", "run_at", "metadata_json")
+"""What the tasks of one insert have in common."""
+
+
+def _shared_params(task: NewTask) -> dict[str, Any]:
+    return {
+        "type": task.type,
+        "priority": task.priority,
+        "max_attempts": 1 + task.retries,
+        "run_at": task.run_at,
+        "metadata": task.metadata_json,
+    }
+
+
+def _chunks(tasks: list[NewTask], places: list[int]) -> Iterator[list[int]]:
+    """Cut the places into inserts of a limited size, each one in the order of the list."""
+    chunk: list[int] = []
+    size, shared = 0, None
+    for n in places:
+        task = tasks[n]
+        size += len(task.input_json)
+        if len(chunk) == _INSERT_ROWS or size > _INSERT_CHARS or _shared(task) != shared:
+            if chunk:
+                yield sorted(chunk)
+            chunk, size, shared = [], len(task.input_json), _shared(task)
+        chunk.append(n)
+    if chunk:
+        yield sorted(chunk)
+
+
 def _applied(records: list[tuple[int, str, str, str | None]]) -> list[Applied]:
     return [Applied(id, type, State(state), limit) for id, type, state, limit in records]
 
@@ -693,14 +771,10 @@ class PostgresStore:
 
     async def enqueue(self, conn: Conn, task: NewTask, *, notify: bool) -> int:
         params = {
-            "type": task.type,
-            "priority": task.priority,
+            **_shared_params(task),
             "key": task.key,
             "limit_key": task.limit_key,
             "input": task.input_json,
-            "max_attempts": 1 + task.retries,
-            "run_at": task.run_at,
-            "metadata": task.metadata_json,
         }
         deadline = time.monotonic() + self.settings.statement_timeout_s
         cur = conn.cursor(row_factory=tuple_row)  # not the caller's: it may fail on our columns
@@ -722,6 +796,59 @@ class PostgresStore:
             if time.monotonic() > deadline:
                 msg = f"enqueue of {task.type!r} with key {task.key!r} kept losing the dedupe race"
                 raise TimeoutError(msg)
+
+    async def enqueue_many(self, conn: Conn, tasks: list[NewTask], *, notify: bool) -> list[int]:
+        # A task without a key has only its place as a name. NUL occurs in no type and no key.
+        names = [task.key and f"{task.type}\0{task.key}" for task in tasks]
+        first: dict[str | int, int] = {}
+        for n, name in enumerate(names):
+            first.setdefault(name or n, n)
+        places = sorted(first.values(), key=lambda n: names[n] or "")
+        chunks = list(_chunks(tasks, places))
+        new_ids: list[int | None] = [None] * len(tasks)
+        ids: dict[int, int] = {}
+        if len(chunks) > 1:  # with keys, each insert has tasks from everywhere in the list
+            # Not in the block below: on a connection of the application without autocommit, this
+            # begins its transaction. A block that begins one also commits it.
+            cur = conn.cursor(row_factory=tuple_row)
+            await cur.execute(_NEW_IDS, (len(tasks),))
+            new_ids = [id for (id,) in await cur.fetchall()]
+        async with conn.transaction() if len(chunks) > 1 else contextlib.nullcontext():
+            for chunk in chunks:
+                some, some_ids = [tasks[n] for n in chunk], [new_ids[n] for n in chunk]
+                found = await self._insert_many(conn, some, some_ids, notify=notify)
+                ids.update(zip(chunk, found, strict=True))
+        return [ids[first[name or n]] for n, name in enumerate(names)]
+
+    async def _insert_many(
+        self, conn: Conn, tasks: list[NewTask], ids: list[int | None], *, notify: bool
+    ) -> list[int]:
+        params = {
+            **_shared_params(tasks[0]),
+            "inputs": f"[{','.join(task.input_json for task in tasks)}]",
+            "keys": [task.key for task in tasks],
+            "limit_keys": [task.limit_key for task in tasks],
+            "ids": ids,
+        }
+        statement = _ENQUEUE_MANY_AND_NOTIFY if notify else _ENQUEUE_MANY
+        cur = conn.cursor(row_factory=tuple_row)  # not the caller's: it may fail on our columns
+        try:  # planned each time: a plan for an empty table would read all of a large one
+            await cur.execute(statement, params, prepare=False)
+        except psycopg.DataError as exc:  # backstop: the codec lets only known values pass
+            msg = f"the database refused a value of {tasks[0].type!r}: {exc}"
+            raise InvalidInput(msg) from exc
+        found = [rec[0] for rec in await cur.fetchall()]
+        newer = [n for n, id in enumerate(found) if id is None]
+        if newer:  # a second insert would break the order of the keys
+            keys = [tasks[n].key for n in newer]
+            await cur.execute(_FIND_BY_KEYS, {"type": tasks[0].type, "keys": keys})
+            owners: dict[str | None, int] = dict(await cur.fetchall())
+            for n, key in zip(newer, keys, strict=True):
+                if key not in owners:
+                    msg = f"the task of {tasks[n].type!r} with key {key!r} was deleted meanwhile"
+                    raise TaskNotFound(msg)
+                found[n] = owners[key]
+        return found
 
     async def claim(  # noqa: PLR0913  # every argument is a distinct input of the claim
         self,

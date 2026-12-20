@@ -6,6 +6,8 @@ import asyncio
 import contextlib
 import logging
 import sys
+import time
+from dataclasses import replace
 from datetime import timedelta
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal, Self
@@ -14,8 +16,14 @@ from weakref import WeakValueDictionary
 from fronta import codec
 from fronta.cleanup import finish_cleanup
 from fronta.config import Settings
-from fronta.errors import InvalidInput, NotCancellable, PayloadTooLarge, TaskNotFound
-from fronta.model import Hint, NewLimit, NewTask, State, TaskFilter, check_name
+from fronta.errors import (
+    FrontaError,
+    InvalidInput,
+    NotCancellable,
+    PayloadTooLarge,
+    TaskNotFound,
+)
+from fronta.model import MIB, Hint, NewLimit, NewTask, State, TaskFilter, check_name
 from fronta.postgres import PostgresStore
 
 if TYPE_CHECKING:
@@ -33,6 +41,12 @@ log = logging.getLogger(__name__)
 
 _UNPARK_KEYS = 500
 """In one transaction, so that a check with many keys does not hold many locks for long."""
+
+_ENCODE_SLICE_S = 0.005
+"""`enqueue_many` gives the event loop back this often while it checks its inputs."""
+
+_MAX_CALL_CHARS = 256 * MIB
+"""JSON of all inputs of one `enqueue_many`, which the client holds in memory."""
 
 
 class Transaction:
@@ -79,6 +93,37 @@ class Transaction:
         task_id = await self._client.store.enqueue(self.conn, new, notify=not self._owned)
         self._hints |= _queued(task.name)
         return task_id
+
+    async def enqueue_many[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
+        self,
+        task: TaskDefinition[I, Any],
+        inputs: Sequence[I | Mapping[str, Any]],
+        *,
+        retries: int = 0,
+        priority: int = 0,
+        run_at: datetime | None = None,
+        key: str | Sequence[str | None] | None = None,
+        limit_key: str | Sequence[str | None] | None = None,
+        metadata: JSON = None,
+    ) -> list[int]:
+        """`Client.enqueue_many` as a part of this transaction."""
+        new = await _new_tasks(
+            self._client.settings,
+            task,
+            inputs,
+            retries=retries,
+            priority=priority,
+            run_at=run_at,
+            key=key,
+            limit_key=limit_key,
+            metadata=metadata,
+        )
+        if self._ended:
+            msg = "the transaction has ended"
+            raise RuntimeError(msg)
+        ids = await self._client.store.enqueue_many(self.conn, new, notify=not self._owned)
+        self._hints |= _queued(task.name)
+        return ids
 
 
 class Batch(Transaction):
@@ -257,6 +302,42 @@ class Client:
             task_id = await self.store.enqueue(conn, new, notify=False)
         self._wake(_queued(new.type))
         return task_id
+
+    async def enqueue_many[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
+        self,
+        task: TaskDefinition[I, Any],
+        inputs: Sequence[I | Mapping[str, Any]],
+        *,
+        retries: int = 0,
+        priority: int = 0,
+        run_at: datetime | None = None,
+        key: str | Sequence[str | None] | None = None,
+        limit_key: str | Sequence[str | None] | None = None,
+        metadata: JSON = None,
+    ) -> list[int]:
+        """Add a task for each input in one commit, or none. Returns the ids in the same order.
+
+        `key` and `limit_key` are one value for all tasks, or a sequence with one for each input.
+        An input whose key belongs to an active task, or to an input before it, gets the id of that
+        task. The other options are those of `enqueue` and the same for all. A wrong input raises
+        `InvalidInput` or `PayloadTooLarge` with its position. The tasks of one `priority` start in
+        the order of the inputs.
+        """
+        new = await _new_tasks(
+            self.settings,
+            task,
+            inputs,
+            retries=retries,
+            priority=priority,
+            run_at=run_at,
+            key=key,
+            limit_key=limit_key,
+            metadata=metadata,
+        )
+        async with self.store.short() as conn:
+            ids = await self.store.enqueue_many(conn, new, notify=False)
+        self._wake(_queued(task.name))
+        return ids
 
     @contextlib.asynccontextmanager
     async def transaction(self) -> AsyncIterator[Transaction]:
@@ -486,6 +567,63 @@ def _new_task[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
         limit_key=limit_key,
         metadata_json=encode_metadata(metadata, settings.progress_cap),
     )
+
+
+async def _new_tasks[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
+    settings: Settings,
+    task: TaskDefinition[I, Any],
+    inputs: Sequence[I | Mapping[str, Any]],
+    *,
+    retries: int,
+    priority: int,
+    run_at: datetime | None,
+    key: str | Sequence[str | None] | None,
+    limit_key: str | Sequence[str | None] | None,
+    metadata: JSON,
+) -> list[NewTask]:
+    common = NewTask(
+        type=task.name,
+        input_json="",
+        retries=retries,
+        priority=priority,
+        run_at=run_at,
+        metadata_json=encode_metadata(metadata, settings.progress_cap),
+    )
+    keys = _for_each_input(key, "key", len(inputs))
+    limit_keys = _for_each_input(limit_key, "limit_key", len(inputs))
+    new = []
+    size = 0
+    pause_at = time.monotonic() + _ENCODE_SLICE_S
+    for n, input in enumerate(inputs):
+        try:
+            text = task.encode_input(input, settings.payload_cap)
+            size += len(text)
+            if size > _MAX_CALL_CHARS:
+                msg = (
+                    f"one call takes at most {_MAX_CALL_CHARS // MIB} MiB of inputs; use several"
+                    " calls, in one `client.transaction()` if they belong together"
+                )
+                raise PayloadTooLarge(msg)
+            new.append(replace(common, input_json=text, key=keys[n], limit_key=limit_keys[n]))
+        except (FrontaError, ValueError, TypeError) as exc:
+            error = PayloadTooLarge if isinstance(exc, PayloadTooLarge) else InvalidInput
+            msg = f"inputs[{n}]: {exc}"
+            raise error(msg) from exc
+        if time.monotonic() > pause_at:
+            await asyncio.sleep(0)
+            pause_at = time.monotonic() + _ENCODE_SLICE_S
+    return new
+
+
+def _for_each_input(
+    value: str | Sequence[str | None] | None, what: str, count: int
+) -> Sequence[str | None]:
+    if value is None or isinstance(value, str):
+        return [value] * count
+    if len(value) != count:
+        msg = f"{what} has {len(value)} values for {count} inputs; give one for each, or one text"
+        raise InvalidInput(msg)
+    return value
 
 
 def encode_metadata(value: JSON, cap: int) -> str | None:
