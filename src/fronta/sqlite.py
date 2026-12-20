@@ -43,6 +43,7 @@ from fronta.sqlite_file import (
     Connection,
     File,
     Handle,
+    Locked,
     Open,
     Params,
     Short,
@@ -345,7 +346,7 @@ class SqliteStore:
         while True:
             try:
                 await connection.call(_begin_immediate)
-            except Unavailable:
+            except Locked:
                 if time.monotonic() >= ends:
                     raise
                 await asyncio.sleep(pause_s())

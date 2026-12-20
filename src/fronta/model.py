@@ -308,8 +308,7 @@ class LimitRow:
     full_keys: int
     """Keys that have `running_per_key` running tasks now."""
     next_start_s: float | None
-    """Seconds until the rate permits a start. Zero or less: it permits one now, but nobody knows
-    since when, because each start moves the value. None: the limit has no rate."""
+    """Seconds until the rate permits a start. Zero: it permits one now. None: there is no rate."""
 
 
 @dataclass(frozen=True, slots=True)

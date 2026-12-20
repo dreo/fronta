@@ -56,7 +56,7 @@ SELECT priority FROM fronta_tasks INDEXED BY fronta_tasks_type_queue_idx
 WHERE type = ? AND state = 'queued' AND NOT parked AND priority < ? ORDER BY priority DESC LIMIT 1
 """
 _DUE = """
-SELECT -priority, run_at, id, type, limit_key, length(input)
+SELECT -priority, run_at, id, type, limit_key, length(CAST(input AS BLOB))
 FROM fronta_tasks INDEXED BY fronta_tasks_type_queue_idx
 WHERE type = ? AND state = 'queued' AND NOT parked AND priority = ?
     AND (run_at, id) > (?, ?) AND run_at <= ?
@@ -148,10 +148,8 @@ class Limit:
         return max(0, math.floor(min(self.burst, (now - self.empty_at) / self.interval_s)))
 
     def next_start_s(self, now: float) -> float | None:
-        """Seconds until the rate permits a start, or below zero the time since then."""
-        if self.rate is None:
-            return None  # the bucket of a new limit was never empty
-        return max(self.updated_at, self.empty_at + self.interval_s) - now
+        """Seconds until the rate permits a start."""
+        return None if self.rate is None else max(0, self.empty_at + self.interval_s - now)
 
     def free_slots(self, db: sqlite3.Connection) -> float:
         """Tasks that may run in addition. It is below zero after the limit was lowered."""
@@ -270,7 +268,7 @@ def _startable(db: sqlite3.Connection, types: list[str], now: float) -> dict[str
 
 
 type _Due = tuple[int, float, int, str, str | None, int]
-"""Negative priority, run_at, id: the queue order. Then type, limit_key, length of the input."""
+"""Negative priority, run_at, id: the queue order. Then type, limit_key, bytes of the input."""
 
 
 def _due(

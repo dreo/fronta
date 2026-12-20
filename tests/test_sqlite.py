@@ -278,6 +278,35 @@ async def test_the_application_can_have_chosen_another_encoding(tmp_path, encodi
         assert [(await client.get_task(i)).result["n"] for i in ids[:2]] == [0, 1]
 
 
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_nothing_is_stored_in_a_file_that_nobody_can_open_any_more(address, path, replaced):
+    gone = pytest.raises(Unavailable, match="deleted or replaced while it was open")
+    async with Client(address) as client:
+        async with client.transaction() as tx:
+            await tx.enqueue(sleep_task, In())
+        away = path.rename(path.with_name("away.db"))
+        if replaced:
+            path.write_bytes(away.read_bytes())
+        with gone:
+            await client.enqueue(sleep_task, In())
+        with gone:
+            await client.list_tasks()
+        with gone:
+            async with client.transaction():
+                pass
+        away.rename(path)
+        await client.enqueue(sleep_task, In())
+        assert len(await client.list_tasks()) == 2
+
+
+async def test_a_claim_takes_not_more_bytes_than_its_limit(address):
+    inputs = [In(key="é" * 150_000) for _ in range(4)]  # 300,000 bytes each
+    async with Client(address) as client, client.store.short() as tx:
+        await client.store.publish_types(tx, [sleep_task.spec])
+        await client.enqueue_many(sleep_task, inputs)
+        assert len((await client.store.claim(tx, ["sleep"], "w", 30, 10)).tasks) == 1
+
+
 # ---------------------------------------------------------------------- one answer for each write
 
 
