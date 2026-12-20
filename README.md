@@ -314,8 +314,16 @@ commands for the terminal.
 
 All functions exist on both. [The rules for SQLite](REFERENCE.md#sqlite).
 
-<!-- BENCHMARK: put the numbers of the final run on a quiet machine here (tasks per second, time from
-     enqueue to start, for both stores), with a link to benchmarks/RESULTS.md. -->
+Measured on one machine (i5-13500T, PostgreSQL 18 on the same machine, `fsync = on`), with tasks that do no work:
+
+| | PostgreSQL | SQLite |
+|---|---|---|
+| From `client.enqueue` to the start, median (95%) | 11 to 13 ms (18 ms) | 21 to 33 ms (60 ms) |
+| Tasks per second, 16 workers with concurrency 64 | 46,500 | 2,100 |
+| Tasks per second, 1 worker with concurrency 64 | 4,600 | 2,200 |
+| `enqueue_many` with 1,000 inputs | 50,800 per second | 47,500 per second |
+
+All numbers, and how to measure your own: [benchmarks/RESULTS.md](benchmarks/RESULTS.md).
 
 ## Before production
 

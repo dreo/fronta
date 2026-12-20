@@ -1031,11 +1031,10 @@ writes; execute `BEGIN IMMEDIATE` first. Three traps:
 - A plain `sqlite3` connection blocks your event loop while it waits for the lock. If a
   `client.transaction()` of the same process holds the lock, both wait until "database is locked".
 
-**Speed**, on a machine with much other work (fsync 9 ms): 1,100 tasks without work per second with
-`FRONTA_CONCURRENCY=64` and 650 with 20, with four processes not more; 65 enqueues per second one after
-another, 6,000 at the same time; from the enqueue to the start 30 ms. One consumer gets 70 batches per second,
-that is 14,000 events with `batch_size=256`. An idle worker writes nothing and
-looks at the file every 50 ms (2% of a core).
+**Speed** (commit 5 ms): about 2,100 tasks without work per second with `FRONTA_CONCURRENCY=64`, also with more
+processes; 143 enqueues per second one after another, 4,800 at the same time; from the enqueue to the start 21 to
+37 ms. One consumer gets 14,400 events per second with `batch_size=256`. An idle worker writes nothing and looks at
+the file every 50 ms (1% of a core). All numbers: [benchmarks/RESULTS.md](benchmarks/RESULTS.md).
 
 ### PostgreSQL configuration
 
@@ -1086,7 +1085,9 @@ the server logs for its clients could fill the socket of a claim while it holds 
   transactions, and the waits for the disk.
 - You can read the tables with SQL. A query for a state uses the index only if it contains `state <> 'succeeded'`.
 
-<!-- BENCHMARK: the numbers of the final run on a quiet machine belong in benchmarks/RESULTS.md; link them here. -->
+- What Fronta itself costs, measured on one machine: [benchmarks/RESULTS.md](benchmarks/RESULTS.md). A limit on a type
+  costs a claim more than half of its speed there (4 workers: 19,000 tasks per second without a limit, 8,700 with
+  `running`); an idle PostgreSQL worker makes 3 to 6 statements per second.
 
 ## Security
 
