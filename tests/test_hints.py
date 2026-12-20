@@ -147,7 +147,8 @@ async def test_a_new_limit_and_the_end_of_a_limited_task_wake_the_workers(client
 # ---------------------------------------------------------------------- transactions
 
 
-async def test_bind_wakes_after_each_kind_of_commit_and_not_before(client, dsn):
+async def test_bind_wakes_after_each_kind_of_commit_and_not_before(client, dsn, monkeypatch):
+    monkeypatch.setattr(transactions, "_WAKE_ANYWAY_S", 60)
     async with (
         _listening(dsn) as heard,
         await psycopg.AsyncConnection.connect(dsn) as conn,

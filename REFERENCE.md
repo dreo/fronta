@@ -197,14 +197,14 @@ A sleeping worker starts a task some milliseconds after the commit, or after its
   `task:<type>`, `limit:<name>` or `cancel:<id>`, and on `fronta_feed` for subscriptions. They leave from
   a connection of their own (`fronta-hints`), at most one statement in 10 ms, and nobody waits for the
   answer. A NOTIFY in the transaction of the task would hold one lock of the whole server until the
-  commit is on disk: with 128 clients, the commits fell to some percent. Workers that share the
-  client wake directly.
+  commit is on disk. Measured with 128 and 256 client processes: that leaves 9% and 6% of the commits
+  per second; the hints of the client leave at least 87%. Workers that share the client wake directly.
 - **With `bind(conn)` nobody tells the client about your commit.** It looks at the transaction status
   of the connection, a local value, after 1 ms and then again after each tenth of the time since the
   enqueue. So a task of a transaction that took one second starts at most 0.1 s later. If a pool gives
   the connection to its next user at once, no look may see the end; then the hint goes out 0.25 s after
   the enqueue. If your code blocks the event loop directly after the commit, the hint waits for the end
-  of the block.
+  of the block. After a rollback the hint finds nothing to do.
 - **Before it sleeps, a worker asks when the next task can start**: the next `run_at` or retry of its
   types, or the next token of a rate. It sleeps until then, with the clock of the database. All workers
   of a type wake up for this time and one gets the task. If such times follow each other closely, the
