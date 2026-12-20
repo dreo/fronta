@@ -418,7 +418,7 @@ def task_get(dsn: str, id: int) -> None:
     """Show the task ID: its data, why its last attempt ended and why it waits."""
 
     async def operation(client: Client) -> None:
-        _print_fields({**asdict(await client.get_task(id)), "token": None})  # it is a secret
+        _print_fields(asdict(await client.get_task(id)))
 
     _operate(dsn, operation)
 

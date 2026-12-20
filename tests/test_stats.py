@@ -11,6 +11,7 @@ import pytest
 
 from fronta import Reason, Waiting, task
 from fronta.model import Completion
+from tests.conftest import CLAIM_TOKEN
 from tests.test_operators import run_cli
 from tests.workers import In, sleep_task
 
@@ -84,9 +85,9 @@ async def test_stats_says_why_no_task_of_a_type_starts(client, conn, look):
         await client.set_limit("l", **look.limit)
     if look.started_s is not None:
         await client.enqueue(a, In())
-        [row] = (await store.claim(conn, ["a"], "w", 600, 1)).tasks
+        [row] = (await store.claim(conn, ["a"], "w", 600, 1, token=CLAIM_TOKEN)).tasks
         if look.ended:
-            await store.complete(conn, [Completion(row.id, row.token, "succeed", data="null")])
+            await store.complete(conn, [Completion(row.id, CLAIM_TOKEN, "succeed", data="null")])
         await _back(conn, "started_at", look.started_s)
     for key in look.others:
         await client.enqueue(b, In(), limit_key=key)
@@ -125,15 +126,15 @@ async def test_tasks_of_a_type_that_nobody_has_published_are_visible(client, dsn
 async def test_stats_has_the_last_failures_also_of_old_tasks(client, conn, dsn):
     await client.store.publish_types(conn, [sleep_task.spec])
     ids = [await client.enqueue(sleep_task, In()) for _ in range(7)]
-    rows = (await client.store.claim(conn, ["sleep"], "w", 600, 7)).tasks
+    rows = (await client.store.claim(conn, ["sleep"], "w", 600, 7, token=CLAIM_TOKEN)).tasks
     for row in rows:
-        await client.store.complete(conn, [Completion(row.id, row.token, "fail", Reason.TIMEOUT)])
+        await client.store.complete(conn, [Completion(row.id, CLAIM_TOKEN, "fail", Reason.TIMEOUT)])
     await conn.execute("UPDATE fronta.tasks SET finished_at = now() - interval '1 hour'")
     now = await client.stats()
     assert (now.recent_failures, [f.id for f in now.last_failures]) == (0, ids[:1:-1])
     await client.requeue(ids[0])
-    [row] = (await client.store.claim(conn, ["sleep"], "w", 600, 1)).tasks
-    await client.store.complete(conn, [Completion(row.id, row.token, "fail", Reason.TIMEOUT)])
+    [row] = (await client.store.claim(conn, ["sleep"], "w", 600, 1, token=CLAIM_TOKEN)).tasks
+    await client.store.complete(conn, [Completion(row.id, CLAIM_TOKEN, "fail", Reason.TIMEOUT)])
     now = await client.stats()
     assert now.recent_failures == 1
     last = now.last_failures[0]

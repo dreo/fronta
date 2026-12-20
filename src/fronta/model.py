@@ -191,7 +191,6 @@ class TaskRow:
     progress: JSON
     attempt: int
     max_attempts: int
-    token: UUID | None
     lease_until: datetime | None
     worker: str | None
     cancel_requested_at: datetime | None

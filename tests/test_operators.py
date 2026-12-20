@@ -21,7 +21,7 @@ from fronta import (
     task,
 )
 from fronta.cli import main
-from tests.conftest import running_all, settle, wait_until
+from tests.conftest import CLAIM_TOKEN, running_all, settle, wait_until
 from tests.workers import In, fail_task, sleep_task
 
 
@@ -257,10 +257,10 @@ async def test_an_operator_finds_out_with_the_cli_what_happens(client, conn, dsn
 async def test_task_get_does_not_print_the_token_of_the_attempt(client, conn, dsn):
     await client.store.publish_types(conn, [sleep_task.spec])
     task_id = await client.enqueue(sleep_task, In())
-    [row] = (await client.store.claim(conn, ["sleep"], "w", 30, 1)).tasks
+    await client.store.claim(conn, ["sleep"], "w", 30, 1, token=CLAIM_TOKEN)
     _, text = await run_cli(dsn, "task", "get", str(task_id))
     assert "state: running" in text
-    assert str(row.token) not in text
+    assert str(CLAIM_TOKEN) not in text
     assert "token" not in text
 
 
@@ -275,7 +275,9 @@ async def test_requeue_starts_once_more_and_emits_a_new_transition(
     await client.store.publish_types(conn, [sleep_task.spec])
     task_id = await client.enqueue(sleep_task, In(), metadata={"trace": "abc"})
     rows = (
-        await client.store.claim(conn, types=["sleep"], worker="operator", lease_s=30, count=1)
+        await client.store.claim(
+            conn, types=["sleep"], worker="operator", lease_s=30, count=1, token=CLAIM_TOKEN
+        )
     ).tasks
     if terminal is State.CANCELLED:
         await client.store.request_cancel(conn, task_id)
@@ -317,12 +319,14 @@ async def test_requeue_refuses_active_tasks_and_dedupe_conflicts(client, conn):
 async def test_requeue_refuses_a_running_task(client, conn):
     await client.store.publish_types(conn, [sleep_task.spec])
     task_id = await client.enqueue(sleep_task, In())
-    rows = (await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=1)).tasks
+    await client.store.claim(
+        conn, types=["sleep"], worker="w", lease_s=30, count=1, token=CLAIM_TOKEN
+    )
     with pytest.raises(NotRequeueable, match="running"):
         await client.requeue(task_id)
     row = await client.get_task(task_id)
     assert row.state is State.RUNNING
-    assert row.token == rows[0].token
+    assert await settle(client, conn, row, "succeed", "null") is State.SUCCEEDED
 
 
 async def test_stats_match_seeded_tasks_and_subscription_backlog(client, conn):

@@ -50,7 +50,6 @@ async def test_running_task_is_stopped_within_the_grace_period_and_cancelled(
     row = await client.get_task(task_id)
     assert (row.reason, row.error, row.attempt) == (Reason.CANCELLED, None, 1)
     assert row.finished_at is not None
-    assert row.token is None
     assert observed == {"cancelled_event": True}
 
 

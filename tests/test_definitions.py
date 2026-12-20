@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import functools
+import inspect
 import logging
 import os
 import subprocess
+import traceback
 from dataclasses import replace
 from typing import Any
 
@@ -15,6 +18,7 @@ from pydantic import BaseModel, Field, ValidationError
 from fronta import (
     Client,
     ConfigurationError,
+    InvalidInput,
     Sandbox,
     Settings,
     Worker,
@@ -50,6 +54,120 @@ def test_process_task_carries_argv_and_sandbox():
     assert definition.argv == ("/bin/true",)
     assert definition.sandbox.max_pids == 4
     assert definition.handler is None
+
+
+@pytest.mark.parametrize("argv", ["/usr/bin/jq .", b"/usr/bin/jq"])
+def test_a_command_line_is_no_argv(argv):
+    with pytest.raises(InvalidInput, match=r"list with one text for each argument.*jq"):
+        process_task("p", argv, input=In)
+
+
+async def handle(_ctx, job):
+    return job
+
+
+def plain(_ctx, job):
+    return job
+
+
+async def generator(_ctx, job):
+    yield job
+
+
+class Handlers:
+    async def method(self, _ctx, job):
+        return job
+
+    async def __call__(self, _ctx, job):
+        return job
+
+    def plain(self, _ctx, job):
+        return job
+
+
+class Logged:
+    """A decorator that is a class. Its call is a plain `def`, but returns the coroutine."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def __call__(self, *args):
+        return self.inner(*args)
+
+
+def logged(inner):
+    def call(*args):
+        return inner(*args)
+
+    return call
+
+
+@functools.wraps(handle)
+def renamed(*args):
+    return handle(*args)
+
+
+def in_a_thread(inner):
+    @functools.wraps(inner)
+    async def run(*args):
+        return inner(*args)
+
+    return run
+
+
+@pytest.mark.parametrize(
+    "handler",
+    [
+        handle,
+        Handlers().method,
+        Handlers(),
+        functools.partial(handle),
+        functools.partial(Handlers().method),
+        functools.partial(Handlers()),
+        functools.partial(logged(handle)),
+        logged(handle),
+        logged(logged(handle)),
+        renamed,
+        in_a_thread(plain),
+        Logged(handle),
+        inspect.markcoroutinefunction(logged(handle)),
+    ],
+)
+async def test_a_handler_is_whatever_returns_an_awaitable(handler):
+    definition = task("t", input=In)(handler)
+    assert await definition.handler(None, In(n=1)) == In(n=1)
+
+
+@pytest.mark.parametrize(
+    "handler",
+    [
+        plain,
+        Handlers().plain,
+        functools.partial(plain),
+        functools.partial(Handlers().plain),
+        lambda _ctx, job: job,
+        generator,
+        sleep_task,
+        "sleep",
+    ],
+)
+def test_a_plain_function_is_refused_when_its_module_is_imported(handler):
+    with pytest.raises(TypeError, match="handler of 't' must be an `async def`"):
+        task("t", input=In)(handler)
+
+
+@pytest.mark.parametrize("wrong", ["sleep", handle, None, In])
+async def test_what_is_no_task_definition_is_named_at_once(wrong, sqlite_dsn):
+    message = r"a task is the object that `@fronta\.task` or `fronta\.process_task` returns, got"
+    with pytest.raises(TypeError, match=message):
+        Worker(Client(), [wrong])
+    async with Client(sqlite_dsn) as client:
+        async with client.transaction() as tx:
+            with pytest.raises(TypeError, match=message):
+                await tx.enqueue(wrong, In())
+        for enqueue, inputs in ((client.enqueue, In()), (client.enqueue_many, [])):
+            with pytest.raises(TypeError, match=message):
+                await enqueue(wrong, inputs)
 
 
 @pytest.mark.parametrize("kwargs", [{"limit": ""}, {"tags": [""]}, {"tags": "web"}])
@@ -190,6 +308,30 @@ def test_a_settings_error_does_not_show_the_password():
         Settings(dsn="postgresql://u:secret@h/db", lease_s=1, heartbeat_s=9)
     assert "heartbeat_s" in str(error.value)
     assert "postgresql" not in str(error.value)
+
+
+def test_the_text_of_settings_does_not_show_a_secret():
+    settings = Settings(dsn="postgresql://u:secret@h/db", server_token="secret")  # noqa: S106
+    assert "secret" not in f"{settings} {settings!r} {Client(settings=settings)!r}"
+    assert settings.dsn == "postgresql://u:secret@h/db"
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "postgrsql://u:secret@h/db",
+        "postgresql://u:secret%zz@h/db",
+        "postgresql://u:secret@[::1/db",
+        "host=h password='secret",
+        "postgresql://u:secret@h/db?sslmod=require",
+    ],
+)
+async def test_an_invalid_address_fails_at_once_and_is_not_shown(address, caplog):
+    client = Client(address)
+    for connect in (client.open, client.init):
+        with pytest.raises(ConfigurationError, match="FRONTA_DSN is no valid address") as error:
+            await connect()
+        assert "secret" not in "".join(traceback.format_exception(error.value)) + caplog.text
 
 
 def test_server_cli_validates_its_overrides():

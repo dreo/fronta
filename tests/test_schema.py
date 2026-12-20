@@ -13,7 +13,7 @@ from fronta import Client, ConfigurationError, Worker, postgres
 from fronta.cli import main
 from fronta.model import NewTask
 from fronta.server.service import Service
-from tests.conftest import wait_until
+from tests.conftest import CLAIM_TOKEN, wait_until
 from tests.workers import sleep_task
 
 
@@ -127,9 +127,13 @@ async def test_init_applies_the_measured_index_design(conn):
 async def test_heartbeats_are_heap_only_updates(client, conn):
     await client.store.publish_types(conn, [sleep_task.spec])
     await client.store.enqueue(conn, NewTask("sleep", "{}"))
-    [row] = (await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=1)).tasks
+    [row] = (
+        await client.store.claim(
+            conn, types=["sleep"], worker="w", lease_s=30, count=1, token=CLAIM_TOKEN
+        )
+    ).tasks
     await conn.execute("SELECT pg_stat_reset()")
-    lease = (row.id, row.token)
+    lease = (row.id, CLAIM_TOKEN)
     for _ in range(50):
         assert await client.store.renew(conn, [lease], 30) == {lease: False}
     await conn.execute("SELECT pg_stat_force_next_flush()")

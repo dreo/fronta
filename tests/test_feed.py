@@ -24,7 +24,7 @@ from fronta import (
     sqlite_feed,
 )
 from fronta.model import NewTask
-from tests.conftest import REPO, settle, wait_until, worker_env
+from tests.conftest import CLAIM_TOKEN, REPO, settle, wait_until, worker_env
 from tests.stress.backfill import feed_backfill_soak
 from tests.workers import In, sleep_task
 
@@ -57,7 +57,9 @@ async def test_buffered_hints_coalesce_before_querying_empty_backlog(client, con
 async def claim(client, conn):
     return (
         (
-            await client.store.claim(conn, types=["sleep"], worker="feed-test", lease_s=30, count=1)
+            await client.store.claim(
+                conn, types=["sleep"], worker="feed-test", lease_s=30, count=1, token=CLAIM_TOKEN
+            )
         ).tasks
         or [None]
     )[0]

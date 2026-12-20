@@ -14,7 +14,7 @@ import pytest
 from fronta import Client, Context, Reason, Settings, State, Worker, task
 from fronta.model import NewTask
 from fronta.worker import Attempt
-from tests.conftest import FAST, wait_until
+from tests.conftest import CLAIM_TOKEN, FAST, wait_until
 from tests.workers import In, sleep_task
 
 CANCELLED_AT: list[float] = []
@@ -107,15 +107,17 @@ async def test_renewal_batches_fence_each_row_and_report_cancellation(client, co
     for _ in range(3):
         await client.store.enqueue(conn, NewTask("sleep", "{}"))
     rows = (
-        await client.store.claim(conn, types=["sleep"], worker="batch", lease_s=30, count=3)
+        await client.store.claim(
+            conn, types=["sleep"], worker="batch", lease_s=30, count=3, token=CLAIM_TOKEN
+        )
     ).tasks
     await client.store.request_cancel(conn, rows[1].id)
     result = await client.store.renew(
-        conn, [(rows[0].id, rows[0].token), (rows[1].id, rows[1].token), (rows[2].id, uuid4())], 30
+        conn, [(rows[0].id, CLAIM_TOKEN), (rows[1].id, CLAIM_TOKEN), (rows[2].id, uuid4())], 30
     )
     assert result == {
-        (rows[0].id, rows[0].token): False,
-        (rows[1].id, rows[1].token): True,
+        (rows[0].id, CLAIM_TOKEN): False,
+        (rows[1].id, CLAIM_TOKEN): True,
     }  # the third row belongs to another token
 
 
@@ -125,9 +127,13 @@ async def test_expired_attempt_does_not_consume_healthy_renewal_budget(
     await client.store.publish_types(conn, [sleep_task.spec])
     for _ in range(2):
         await client.store.enqueue(conn, NewTask("sleep", "{}"))
-    rows = (await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=2)).tasks
+    rows = (
+        await client.store.claim(
+            conn, types=["sleep"], worker="w", lease_s=30, count=2, token=CLAIM_TOKEN
+        )
+    ).tasks
     worker = Worker(client, [sleep_task])
-    expired, healthy = [Attempt(worker, row) for row in rows]
+    expired, healthy = [Attempt(worker, row, CLAIM_TOKEN) for row in rows]
     expired.started = healthy.started = True
     expired._renewed_at -= settings.lease_s * 2
     original = client.store.renew
@@ -156,16 +162,19 @@ async def test_renewal_loop_splits_more_than_one_thousand_attempts_oldest_first(
     while len(rows) < 1001:
         rows.extend(
             (
-                await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=256)
+                await client.store.claim(
+                    conn, types=["sleep"], worker="w", lease_s=30, count=256, token=CLAIM_TOKEN
+                )
             ).tasks
         )
     await client.store.request_cancel(conn, rows[-1].id)
     slow = Client(settings=settings.model_copy(update={"heartbeat_s": 10, "lease_s": 30}))
     worker = Worker(slow, [sleep_task])
     worker.attempts = {
-        (row.id, row.token): Attempt(worker, row, claimed_at=time.monotonic() - 10) for row in rows
+        (row.id, CLAIM_TOKEN): Attempt(worker, row, CLAIM_TOKEN, claimed_at=time.monotonic() - 10)
+        for row in rows
     }
-    worker.attempts[rows[-1].id, rows[-1].token]._renewed_at -= 1
+    worker.attempts[rows[-1].id, CLAIM_TOKEN]._renewed_at -= 1
     original = slow.store.renew
     batches = []
 
@@ -181,7 +190,7 @@ async def test_renewal_loop_splits_more_than_one_thousand_attempts_oldest_first(
         await asyncio.wait_for(worker._renewals(), 10)
     assert [len(batch) for batch in batches] == [1000, 1]
     assert batches[0][0] == rows[-1].id  # the oldest lease goes first
-    assert worker.attempts[rows[-1].id, rows[-1].token].cause is Reason.CANCELLED
+    assert worker.attempts[rows[-1].id, CLAIM_TOKEN].cause is Reason.CANCELLED
     assert all(a.cause is not Reason.WORKER_LOST for a in worker.attempts.values())
 
 

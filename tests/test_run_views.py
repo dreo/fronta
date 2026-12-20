@@ -12,7 +12,7 @@ import pytest_asyncio
 from fronta import Client, RunClosed, RunNotFound, State
 from fronta.model import Completion, Reason
 from fronta.server import create_app
-from tests.conftest import free_port, serve
+from tests.conftest import CLAIM_TOKEN, free_port, serve
 from tests.test_operators import run_cli
 from tests.test_server import TOKEN, api, mcp_session, server  # noqa: F401  # fixtures
 from tests.workers import In, progress_task, sleep_task
@@ -36,9 +36,9 @@ async def order(client, conn) -> int:
     async with client.run(Orders(), HOSTILE) as run:
         run.state[HOSTILE] = HOSTILE
     await client.enqueue(sleep_task, In())
-    first, second = (await store.claim(conn, ["sleep"], "w", 600, 2)).tasks
-    await store.complete(conn, [Completion(first.id, first.token, "succeed", data="1")])
-    await store.complete(conn, [Completion(second.id, second.token, "fail", Reason.ERROR)])
+    first, second = (await store.claim(conn, ["sleep"], "w", 600, 2, token=CLAIM_TOKEN)).tasks
+    await store.complete(conn, [Completion(first.id, CLAIM_TOKEN, "succeed", data="1")])
+    await store.complete(conn, [Completion(second.id, CLAIM_TOKEN, "fail", Reason.ERROR)])
     (row,) = await client.list_runs(id="order-999")
     error = '{"type": "KeyError", "message": "total", "traceback": "line 7"}'
     assert await store.fail_run(conn, row, [], error) == 0.5
