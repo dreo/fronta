@@ -87,6 +87,7 @@ async def test_a_released_task_gets_its_attempt_and_its_place_back(client, conn)
     assert [(await claim(client, conn, "sleep")).id for _ in range(2)] == [first, second]
 
 
+@pytest.mark.postgres
 async def test_a_rolled_back_claim_leaves_no_trace(client, conn, dsn):
     await publish(client, conn, sleep_task)
     task_id = await client.enqueue(sleep_task, In())
@@ -100,6 +101,7 @@ async def test_a_rolled_back_claim_leaves_no_trace(client, conn, dsn):
     assert fresh.token is None
 
 
+@pytest.mark.postgres
 async def test_a_task_locked_by_another_claim_is_skipped_not_waited_for(client, conn, dsn):
     await publish(client, conn, sleep_task)
     first = await client.enqueue(sleep_task, In(n=1))
@@ -172,6 +174,7 @@ async def batch_all_done(conn, ids):
     return rows[0] == len(ids)
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("priorities", [[3, 2, 1, 0], [0, 0, 0, 0]])
 async def test_multiple_types_merge_global_order_and_skip_locked_heads(
     client, conn, dsn, priorities
@@ -191,6 +194,7 @@ async def test_multiple_types_merge_global_order_and_skip_locked_heads(
     assert [r.id for r in await batch_claims(client, conn, types=["limited", "sleep"])] == [ids[0]]
 
 
+@pytest.mark.postgres
 async def test_claim_byte_budget_admits_at_least_one_and_bounds_large_batches(client, conn):
 
     await client.store.publish_types(conn, [sleep_task.spec])
@@ -226,6 +230,7 @@ async def test_claim_byte_budget_admits_at_least_one_and_bounds_large_batches(cl
         await conn.execute("ALTER TABLE fronta.tasks ALTER COLUMN input SET STORAGE EXTENDED")
 
 
+@pytest.mark.postgres
 async def test_batch_claim_refills_past_a_fully_locked_head_in_priority_order(client, conn, dsn):
     await batch_seed(client, conn, count=600)
     await conn.execute("UPDATE fronta.tasks SET priority = id % 7")
@@ -249,6 +254,7 @@ async def test_batch_claim_refills_past_a_fully_locked_head_in_priority_order(cl
     assert [row.id for row in await batch_claims(client, conn, count=256)] == ordered[:256]
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("accepted", [["sleep"], ["sleep", "fail"]])
 async def test_a_claim_never_locks_rows_of_a_type_it_does_not_accept(client, conn, dsn, accepted):
     """Locked rows are invisible to other claims: they would look like an empty queue there."""
@@ -267,6 +273,7 @@ async def test_a_claim_never_locks_rows_of_a_type_it_does_not_accept(client, con
         assert len(other) == 2
 
 
+@pytest.mark.postgres
 async def test_workers_that_share_types_do_not_hide_rows_from_each_other(client, conn, dsn):
     """An idle foreign type must not make a claim lock more rows than it takes."""
     await publish(client, conn, sleep_task, fail_task, limited_task)  # `limited` has no task
@@ -279,6 +286,7 @@ async def test_workers_that_share_types_do_not_hide_rows_from_each_other(client,
             assert [row.id for row in rows] == [ids.pop(0), ids.pop(0)]
 
 
+@pytest.mark.postgres
 async def test_a_claim_keeps_the_order_while_another_one_holds_the_best_task(client, conn, dsn):
     await publish(client, conn, sleep_task, fail_task)
     best = await client.enqueue(sleep_task, In(), priority=9)
@@ -290,6 +298,7 @@ async def test_a_claim_keeps_the_order_while_another_one_holds_the_best_task(cli
         assert [r.id for r in (await client.store.claim(conn, **args)).tasks] == [second]
 
 
+@pytest.mark.postgres
 async def test_a_claim_finds_tasks_behind_many_that_others_hold(client, conn, dsn):
     await publish(client, conn, sleep_task)
     ids = [await client.enqueue(sleep_task, In()) for _ in range(60)]

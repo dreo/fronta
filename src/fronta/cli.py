@@ -20,7 +20,6 @@ from fronta.client import Client
 from fronta.config import Settings
 from fronta.errors import ConfigurationError, FrontaError, InvalidInput
 from fronta.model import State, Waiting, period
-from fronta.postgres import schema_sql
 from fronta.worker import Worker
 
 if TYPE_CHECKING:
@@ -94,7 +93,9 @@ def db() -> None:
 
 
 @db.command("init")
-@click.option("--dsn", envvar="FRONTA_DSN", required=True, help="PostgreSQL DSN (or FRONTA_DSN).")
+@click.option(
+    "--dsn", envvar="FRONTA_DSN", required=True, help="Address of the database (or FRONTA_DSN)."
+)
 @click.option(
     "--timeout",
     default=300.0,
@@ -121,7 +122,9 @@ def db_init(dsn: str, timeout: float) -> None:
 
 @db.command("sql")
 def db_sql() -> None:
-    """Print the complete, transactional schema DDL for a database administrator."""
+    """Print the complete, transactional PostgreSQL schema DDL for a database administrator."""
+    from fronta.postgres import schema_sql  # noqa: PLC0415  # SQLite needs no PostgreSQL driver
+
     click.echo("BEGIN;\n" + schema_sql() + "COMMIT;")
 
 
@@ -206,7 +209,7 @@ def _operate[T](dsn: str, operation: Callable[[Client], Awaitable[T]]) -> T:
 
 
 _dsn = click.option(
-    "--dsn", envvar="FRONTA_DSN", required=True, help="PostgreSQL DSN (or FRONTA_DSN)."
+    "--dsn", envvar="FRONTA_DSN", required=True, help="Address of the database (or FRONTA_DSN)."
 )
 
 

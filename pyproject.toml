@@ -80,6 +80,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "aiosqlite>=0.22.1",
     "deptry>=0.25.1",
     "httpx>=0.28.1",
     "import-linter>=2.14",
@@ -90,6 +91,7 @@ dev = [
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",
     "ruff>=0.16.5",
+    "sqlalchemy[asyncio]>=2.1.10",
     "types-jsonschema>=4.26.0.20260518",
 ]
 
@@ -122,7 +124,7 @@ root_package = "fronta"
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Layers: cli > server | worker > delivery | executors > client : definitions : workflow > sandbox > proxy | cgroup > postgres > postgres_runs | hints > silence > store | codec > model | config > errors | cleanup"
+name = "Layers: cli > server | worker > delivery | executors > client : definitions : workflow > sandbox > proxy | cgroup > postgres | sqlite > postgres_runs | hints | sqlite_queue > silence | sqlite_file > store | codec > model | config > errors | cleanup"
 type = "layers"
 layers = [
     "fronta.cli",
@@ -131,9 +133,9 @@ layers = [
     "fronta.client : fronta.definitions : fronta.workflow",  # each names the others in its types
     "fronta.sandbox",
     "fronta.proxy | fronta.cgroup",
-    "fronta.postgres",
-    "fronta.postgres_runs | fronta.hints",
-    "fronta.silence",
+    "fronta.postgres | fronta.sqlite",
+    "fronta.postgres_runs | fronta.hints | fronta.sqlite_queue",
+    "fronta.silence | fronta.sqlite_file",
     "fronta.store | fronta.codec | fronta.transactions | fronta.pace",
     "fronta.model | fronta.config",
     "fronta.errors | fronta.cleanup",
@@ -158,6 +160,9 @@ source_modules = [
     "fronta.delivery",
     "fronta.workflow",
     "fronta.sandbox",
+    "fronta.sqlite",
+    "fronta.sqlite_queue",
+    "fronta.sqlite_file",
     "fronta.proxy",
     "fronta.cgroup",
     "fronta.store",
@@ -214,4 +219,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 asyncio_default_test_loop_scope = "function"
 testpaths = ["tests"]
-markers = ["slow: randomized sustained-load checks (50 seeds on Linux, 10 elsewhere)"]
+markers = [
+    "slow: randomized sustained-load checks (50 seeds on Linux, 10 elsewhere)",
+    "postgres: about PostgreSQL itself (SQL plans, NOTIFY, sockets, locks); does not run on SQLite",
+]

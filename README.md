@@ -23,7 +23,8 @@ workers and clients. The alternatives below have longer production histories.
 
 ## What it does
 
-- **PostgreSQL only.** The SDK and workers connect directly to PostgreSQL. No broker required.
+- **PostgreSQL or one SQLite file.** The SDK and workers connect directly to the database. No broker
+  required. SQLite is for tests and for small applications on one machine.
 - **Asyncio tasks or processes.** Run Python libraries in `async def` tasks, or arbitrary
   executables wrapped with `bubblewrap` on Linux.
 - **Transactional enqueue.** Commit tasks and application writes in the same transaction.
@@ -191,6 +192,27 @@ the others. Until somebody sets the limit, its tasks wait, so a wrong name canno
 In an incident, `await client.pause(tag="external")` or `fronta pause --tag external` stops all task
 types with this tag: after the call, no worker starts such a task. `resume` ends the pause.
 [All rules](REFERENCE.md#limits-and-pauses).
+
+## SQLite for tests and small applications
+
+The same program runs on both databases; only the address changes. With `sqlite://`, a test needs no
+server: the client has its own temporary database, and `until_idle=True` ends the worker when its
+tasks are done.
+
+```python
+async def test_fetch():
+    async with fronta.Client("sqlite://") as client:
+        await client.init()
+        await client.set_limit("website", rate=50)
+        task_id = await client.enqueue(fetch, Page(url="https://example.com"))
+        await fronta.Worker(client, [fetch]).run(until_idle=True)
+        assert (await client.get_task(task_id)).state == "succeeded"
+```
+
+In production, `FRONTA_DSN=sqlite:///app.db` is a file that several worker processes on one machine can
+share, also together with the tables of your application. It has no [event feed](#event-feed-and-workflows).
+Use PostgreSQL for more than some hundred tasks per second or for a second machine.
+[All rules](REFERENCE.md#sqlite).
 
 ## Sandboxed processes
 

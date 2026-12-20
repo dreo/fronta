@@ -119,6 +119,7 @@ async def _locked_tasks(_maint_dsn, dsn):
         yield
 
 
+@pytest.mark.postgres
 @pytest.mark.usefixtures("published")
 @pytest.mark.parametrize("outage", [_no_database, _locked_tasks])
 async def test_without_an_answer_of_the_database_a_client_learns_to_try_again(
@@ -151,6 +152,7 @@ async def test_without_an_answer_of_the_database_a_client_learns_to_try_again(
         assert not (await session.call_tool("stats", {})).is_error
 
 
+@pytest.mark.postgres
 async def test_an_error_of_our_own_is_still_a_500_with_a_traceback(api, conn, caplog):
     logging.getLogger("uvicorn.error").addHandler(caplog.handler)
     await conn.execute("ALTER TABLE fronta.limits RENAME TO limits_away")

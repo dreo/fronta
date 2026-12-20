@@ -32,8 +32,9 @@ LINUX = sys.platform == "linux"
 def stack(dsn, settings) -> Iterator[str]:
     """`fronta db init`, a worker and a server as real subprocesses; yields the server URL."""
     env = worker_env(settings, FRONTA_SERVER_TOKEN=TOKEN, FRONTA_DSN=dsn)
-    with psycopg.connect(dsn, autocommit=True) as conn:
-        conn.execute("DROP SCHEMA fronta CASCADE")
+    if not dsn.startswith("sqlite:"):  # there it would be the file of the open client
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("DROP SCHEMA fronta CASCADE")
     init = subprocess.run(  # noqa: S603  # our own CLI, fixed argv
         [fronta_cli(), "db", "init"], env=env, capture_output=True, text=True, check=False
     )
@@ -314,6 +315,7 @@ async def assert_finalized_once(conn, children):
     ] == children
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("backfill", [None, True])
 async def test_fan_in_completes_when_consumer_starts_late(
     client, conn, settings, run_worker, backfill
@@ -334,6 +336,7 @@ async def test_fan_in_completes_when_consumer_starts_late(
             await assert_finalized_once(conn, 8)
 
 
+@pytest.mark.postgres
 async def test_fan_in_survives_consumer_restart_mid_backfill(
     client, conn, settings, run_worker, monkeypatch
 ):

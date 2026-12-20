@@ -47,6 +47,7 @@ async def _succeeded(client, task_id):
 # ---------------------------------------------------------------- lifecycle
 
 
+@pytest.mark.postgres
 async def test_two_databases_in_one_process_do_not_affect_each_other(client, other_dsn):
     async with Client(settings=Settings(dsn=other_dsn, **FAST)) as other:
         await other.init()
@@ -63,6 +64,7 @@ async def test_two_databases_in_one_process_do_not_affect_each_other(client, oth
         await wait_until(lambda: _succeeded(client, here))
 
 
+@pytest.mark.postgres
 async def test_a_client_stays_open_until_its_last_user_has_closed_it(dsn, conn):
     client = Client(settings=Settings(dsn=dsn, **FAST))
     await asyncio.gather(*(client.open() for _ in range(3)))
@@ -97,6 +99,7 @@ def test_a_client_of_a_module_serves_one_event_loop_after_the_other(dsn):
     assert [loop() for loop in loops] == [None, None]  # the client keeps no closed loop
 
 
+@pytest.mark.postgres
 async def test_a_cancelled_open_or_close_still_disconnects(dsn, conn):
     """Also when it is cancelled again and again; afterwards the client opens as before."""
     client = Client(settings=Settings(dsn=dsn, **FAST))
@@ -149,6 +152,7 @@ async def test_settings_come_from_the_environment_on_first_use(monkeypatch, dsn)
         await Client().open()
 
 
+@pytest.mark.postgres
 async def test_closing_lets_work_in_flight_end(dsn, conn):
     """An open transaction commits, a statement that runs returns, later calls are refused."""
     client = await Client(settings=Settings(dsn=dsn, **FAST)).open()
@@ -185,7 +189,7 @@ async def test_a_transaction_commits_tasks_and_own_writes_together(client, conn)
     await conn.execute("CREATE TABLE orders (id int)")
     try:
         async with client.transaction() as tx:
-            await tx.conn.execute("INSERT INTO orders VALUES (%s)", (1,))
+            await tx.conn.execute("INSERT INTO orders VALUES (1)")
             task_id = await tx.enqueue(sleep_task, In(n=1), key="order-1")
             with pytest.raises(TaskNotFound):
                 await client.get_task(task_id)  # not committed yet
@@ -197,7 +201,7 @@ async def test_a_transaction_commits_tasks_and_own_writes_together(client, conn)
 
         async def decline():
             async with client.transaction() as tx:
-                await tx.conn.execute("INSERT INTO orders VALUES (%s)", (2,))
+                await tx.conn.execute("INSERT INTO orders VALUES (2)")
                 await tx.enqueue(sleep_task, In(n=2))
                 raise Declined
 
@@ -209,6 +213,7 @@ async def test_a_transaction_commits_tasks_and_own_writes_together(client, conn)
         await conn.execute("DROP TABLE orders")
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize(
     ("statement", "error"),
     [
@@ -234,6 +239,7 @@ async def test_a_transaction_that_cannot_commit_raises_at_its_end(client, dsn, s
         assert [n async for n in listener.notifies(timeout=0.3)] == []
 
 
+@pytest.mark.postgres
 async def test_a_savepoint_keeps_a_transaction_after_a_failed_statement(client):
     async with client.transaction() as tx:
         task_id = await tx.enqueue(sleep_task, In())
@@ -243,6 +249,7 @@ async def test_a_savepoint_keeps_a_transaction_after_a_failed_statement(client):
     assert [t.id for t in await client.list_tasks()] == [task_id]
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("statement", ["SELECT 1 / 0", "ROLLBACK"])
 async def test_a_batch_that_lost_its_transaction_cannot_be_acknowledged(client, statement):
     """The events would go and the reaction to them would be missing."""
@@ -258,6 +265,7 @@ async def test_a_batch_that_lost_its_transaction_cannot_be_acknowledged(client, 
     assert [t.id for t in await client.list_tasks()] == [task_id]
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("fails", [False, True])
 async def test_a_commit_waits_for_the_results_of_a_pipeline(client, fails):
     """Both commits after application code; a failed statement may still be on its way."""
@@ -294,6 +302,7 @@ async def _cut(conn, name):
     )
 
 
+@pytest.mark.postgres
 async def test_no_call_gets_a_connection_that_the_server_has_closed(client, conn):
     """A pool with ten of them would also wait longer after each one that it meets."""
     size = client.settings.pool_size
@@ -311,6 +320,7 @@ async def test_no_call_gets_a_connection_that_the_server_has_closed(client, conn
         await tx.conn.execute("SELECT 1")
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("noticed", [False, True])
 async def test_a_lost_connection_does_not_replace_the_error_of_a_consumer(client, conn, noticed):
     """Nor a cancellation. Without another error, it is reported."""
@@ -346,6 +356,7 @@ async def test_a_lost_connection_does_not_replace_the_error_of_a_consumer(client
         await consume(leave)
 
 
+@pytest.mark.postgres
 async def test_open_transactions_do_not_take_the_connections_of_the_workers(dsn):
     """With as many open transactions as `pool_size`, claims and completions still go on."""
     async with Client(settings=Settings(dsn=dsn, **{**FAST, "pool_size": 2})) as client:
@@ -369,6 +380,7 @@ async def test_open_transactions_do_not_take_the_connections_of_the_workers(dsn)
                 await wait_until(lambda i=task_id: _succeeded(client, i))
 
 
+@pytest.mark.postgres
 async def test_workers_hear_of_a_task_after_the_commit_of_transaction_and_not_after_a_rollback(
     client, dsn
 ):
@@ -389,6 +401,7 @@ async def test_workers_hear_of_a_task_after_the_commit_of_transaction_and_not_af
         assert await heard(0.3) == []
 
 
+@pytest.mark.postgres
 async def test_bind_names_the_connection_that_it_needs(client, dsn):
     with (
         psycopg.connect(dsn) as sync,
@@ -397,6 +410,7 @@ async def test_bind_names_the_connection_that_it_needs(client, dsn):
         client.bind(sync)
 
 
+@pytest.mark.postgres
 async def test_a_lost_connection_fails_its_transaction_and_the_client_goes_on(client, conn):
     async def lose():
         async with client.transaction() as tx:
@@ -420,6 +434,7 @@ async def test_a_lost_connection_fails_its_transaction_and_the_client_goes_on(cl
     assert [t.id for t in await client.list_tasks()] == committed
 
 
+@pytest.mark.postgres
 async def test_workers_hear_of_the_tasks_of_a_batch_after_its_ack(client, dsn):
     @task("follow-up", input=In)
     async def follow_up(_ctx, _inp): ...

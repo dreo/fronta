@@ -9,7 +9,6 @@ import contextlib
 import sys
 import threading
 
-import psycopg
 import pytest
 
 from fronta import Client, Reason, State, Worker, sandbox, task
@@ -85,7 +84,7 @@ async def test_cancelling_run_during_a_blocked_claim_leaves_nothing_behind(clien
 async def test_cancelling_run_abandons_a_transition_stuck_on_an_outage(client, monkeypatch, caplog):
     async def down(*_args, **_kwargs):
         msg = "simulated outage"
-        raise psycopg.OperationalError(msg)
+        raise client.store.TEMPORARY_ERRORS[0](msg)
 
     monkeypatch.setattr(client.store, "complete", down)
     monkeypatch.setattr(worker_module, "_TRANSITION_RETRY_S", 0.1)
@@ -105,7 +104,7 @@ async def test_cancelling_run_abandons_a_transition_stuck_on_an_outage(client, m
 async def test_a_repeated_cancellation_still_ends_every_task(client, monkeypatch):
     async def down(*_args, **_kwargs):
         msg = "simulated outage"
-        raise psycopg.OperationalError(msg)
+        raise client.store.TEMPORARY_ERRORS[0](msg)
 
     monkeypatch.setattr(client.store, "complete", down)
     monkeypatch.setattr(worker_module, "_TRANSITION_RETRY_S", 0.1)

@@ -143,6 +143,7 @@ async def test_a_renewal_during_the_outcome_write_hides_no_loss_and_reports_no_f
     assert warnings == ([rejected] if lost else [])
 
 
+@pytest.mark.postgres
 async def test_listener_reconnects_after_its_backend_is_terminated(client, conn, dsn, run_worker):
     slow_beats = Settings(dsn=dsn, **{**FAST, "heartbeat_s": 30.0, "lease_s": 60.0})
     async with run_worker(Worker(Client(settings=slow_beats), [sleep_task])):
@@ -258,8 +259,9 @@ async def test_lost_claim_response_releases_orphans_without_using_an_attempt(
         rows = await original_claim(c, *args, **kwargs)
         if rows.tasks and not lost:
             lost.extend(r.id for r in rows.tasks)
-            await c.close()
-            raise psycopg.OperationalError("committed claim response lost")
+            if isinstance(c, psycopg.AsyncConnection):
+                await c.close()
+            raise client.store.TEMPORARY_ERRORS[0]("committed claim response lost")
         return rows
 
     async def release(c, token):
@@ -302,6 +304,7 @@ async def test_the_release_of_a_claim_takes_only_its_own_tasks(client, conn):
     assert (await client.get_task(lost[0].id)).attempt == 0
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("clock", ["now() - interval '2 s' * NEW.id", "date_trunc('hour', now())"])
 async def test_a_lost_claim_gives_back_exactly_its_own_tasks_with_any_clock(
     client, conn, run_worker, monkeypatch, clock
@@ -320,8 +323,9 @@ async def test_a_lost_claim_gives_back_exactly_its_own_tasks_with_any_clock(
         rows = await original(c, *args, **kwargs)
         if rows.tasks and rows.tasks[0].id == 3 and not lost:
             lost.append(rows)
-            await c.close()
-            raise psycopg.OperationalError("committed claim response lost")
+            if isinstance(c, psycopg.AsyncConnection):
+                await c.close()
+            raise client.store.TEMPORARY_ERRORS[0]("committed claim response lost")
         return rows
 
     monkeypatch.setattr(client.store, "claim", lose_the_third)
@@ -351,6 +355,7 @@ async def _started(starts, task_id):
     return task_id in starts
 
 
+@pytest.mark.postgres
 async def test_a_claim_that_commits_after_its_connection_was_lost_goes_back(
     client, conn, dsn, run_worker, monkeypatch
 ):
@@ -366,7 +371,7 @@ async def test_a_claim_that_commits_after_its_connection_was_lost_goes_back(
         if not background:
             background.append(asyncio.create_task(commit_later(*args, **kwargs)))
             await claimed.wait()
-            raise psycopg.OperationalError("connection lost during the claim")
+            raise client.store.TEMPORARY_ERRORS[0]("connection lost during the claim")
         return await original(c, *args, **kwargs)
 
     await client.store.publish_types(conn, [sleep_task.spec])
@@ -427,6 +432,7 @@ async def _relay(dsn, hold=None):
                 connection.cancel()
 
 
+@pytest.mark.postgres
 async def test_a_worker_gives_up_connections_that_fall_silent(client, dsn, run_worker):
     async with _relay(dsn) as (relayed, links):
         limits = {"statement_timeout_s": 0.5, "connect_timeout_s": 1.0, "pool_size": 1}
@@ -442,6 +448,7 @@ async def test_a_worker_gives_up_connections_that_fall_silent(client, dsn, run_w
     assert (await client.get_task(second)).attempt == 1
 
 
+@pytest.mark.postgres
 async def test_a_cancelled_worker_ends_although_a_rollback_gets_no_answer(client, conn, dsn):
     """The claim is given back with one try: its first answer comes too late, then none comes."""
     claimed, released = asyncio.Event(), asyncio.Event()
@@ -484,6 +491,7 @@ async def _hold_a_batch(client, entered):
             await asyncio.sleep(60)
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("application", [_hold_a_transaction, _hold_a_batch])
 async def test_a_cancelled_application_leaves_a_silent_connection(client, conn, dsn, application):
     await client.store.publish_types(conn, [sleep_task.spec])
@@ -507,6 +515,7 @@ async def test_a_cancelled_application_leaves_a_silent_connection(client, conn, 
                 passing.set()
 
 
+@pytest.mark.postgres
 async def test_a_feed_reports_a_silent_connection(client):
     limits = {"statement_timeout_s": 0.5, "connect_timeout_s": 1.0}
 
@@ -524,6 +533,7 @@ async def test_a_feed_reports_a_silent_connection(client):
             await asyncio.wait_for(consume(remote, links), 10)
 
 
+@pytest.mark.postgres
 async def test_a_registration_without_an_answer_fails(client):
     async def hold(request, _answer):
         if b"INSERT INTO fronta.subscriptions" in request:
@@ -542,6 +552,7 @@ async def test_a_registration_without_an_answer_fails(client):
             await asyncio.wait_for(subscribe(remote), 10)
 
 
+@pytest.mark.postgres
 async def test_many_slow_answers_are_not_one_silent_connection(client):
     """The limit is for one answer: a pause needs five, and all of them together take longer."""
     slow, answers = False, 0
@@ -563,6 +574,7 @@ async def test_many_slow_answers_are_not_one_silent_connection(client):
     assert answers >= 5
 
 
+@pytest.mark.postgres
 async def test_a_client_connects_again_soon_after_an_outage(client, maint_dsn):
     """The pause between two tries must not grow with the outage."""
     dsn = client.settings.dsn
@@ -588,6 +600,7 @@ async def test_a_client_connects_again_soon_after_an_outage(client, maint_dsn):
         await wait_until(works, timeout=4)
 
 
+@pytest.mark.postgres
 async def test_all_types_are_published_in_one_round_trip(client):
     """With one round trip for each type, the start of a worker depends on their number."""
     answers = []
@@ -609,6 +622,7 @@ async def test_all_types_are_published_in_one_round_trip(client):
         assert len(await client.store.get_task_types(conn)) == 20
 
 
+@pytest.mark.postgres
 async def test_hints_come_again_after_their_connection_fell_silent(client, conn, monkeypatch):
     """The hint on the silent connection is lost, the next one finds that out."""
     monkeypatch.setattr(hints, "_ANSWER_LIMIT_S", 0.5)
@@ -623,6 +637,7 @@ async def test_hints_come_again_after_their_connection_fell_silent(client, conn,
         assert [n.payload async for n in conn.notifies(timeout=10, stop_after=1)] == ["task:sleep"]
 
 
+@pytest.mark.postgres
 async def test_a_listener_finds_out_that_its_connection_fell_silent(client, monkeypatch):
     monkeypatch.setattr(postgres, "_LISTEN_CHECK_S", 0.2)
     heard = []
@@ -688,7 +703,7 @@ async def test_an_outage_longer_than_the_lease_never_starts_a_task_without_retri
 
         async def call(*args, **kwargs):
             if outage.is_set():
-                raise psycopg.OperationalError("simulated outage")
+                raise client.store.TEMPORARY_ERRORS[0]("simulated outage")
             return await real(*args, **kwargs)
 
         monkeypatch.setattr(client.store, name, call)

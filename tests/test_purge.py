@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 
 import psycopg
+import pytest
 
 from fronta import Client, Settings, State, Worker
 from tests.conftest import FAST, wait_until
@@ -58,6 +59,7 @@ async def test_batches_delete_the_oldest_first_and_never_more_than_the_batch(cli
     assert await count(conn) == 0
 
 
+@pytest.mark.postgres
 async def test_concurrent_purges_with_forced_lock_overlap_delete_each_row_exactly_once(
     client, conn, dsn
 ):

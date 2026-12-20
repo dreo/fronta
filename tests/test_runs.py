@@ -31,6 +31,8 @@ from fronta.config import Settings
 from tests.conftest import FAST, wait_until
 from tests.workers import In, Ledger, sleep_task
 
+pytestmark = pytest.mark.postgres  # SQLite has no workflow runs yet
+
 
 class Job(BaseModel):
     n: int = 0
@@ -228,6 +230,7 @@ async def test_a_block_in_a_larger_transaction_is_undone_alone(client, conn):
     assert sorted(t.input["n"] for t in tasks) == [1, 3]
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("autocommit", [False, True])
 async def test_a_run_in_a_transaction_of_the_application(client, dsn, autocommit):
     """The application commits, except on a connection that commits each statement by itself."""
@@ -245,6 +248,7 @@ async def test_a_run_in_a_transaction_of_the_application(client, dsn, autocommit
     assert [r.key for r in await client.list_runs()] == (["b", "a"] if autocommit else ["b"])
 
 
+@pytest.mark.postgres
 async def test_own_sql_commits_with_the_run(client, conn, run_worker, subprocess_worker):
     """`run.conn`: one row for each event, also after a kill and an error behind the write."""
     await conn.execute("DROP TABLE IF EXISTS ledger")
