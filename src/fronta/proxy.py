@@ -37,6 +37,12 @@ _MAX_HEAD = 64 * 1024
 _MAX_PROBLEMS = 10
 _CHUNK = 64 * 1024
 _READS_PER_S = 2000  # up to 128 MB/s, for about a tenth of a core
+_MAX_LOOKUPS = 64
+_MAX_LOOKUPS_EACH = 8
+_lookups: list[Proxy] = []
+"""The owner of each name lookup that runs in this process. A lookup takes a thread until the
+resolver of the host gives up, also after the end of its sandbox: so there is a limit for all, and a
+lower one for each sandbox, which must leave some for the others."""
 _HEAD_TIMEOUT_S = 30.0
 _RESOLVE_TIMEOUT_S = 30.0
 _CONNECT_TIMEOUT_S = 10.0
@@ -319,15 +325,21 @@ class Proxy:
 
     async def _resolve(self, host: str, port: int) -> list[str]:
         """The addresses of a name that the sandbox may reach."""
-        try:  # the final dot keeps the search domains of the worker's host out
+        missing = "too many name lookups wait for an answer"
+        try:
             async with asyncio.timeout(_RESOLVE_TIMEOUT_S):
-                found = await in_own_thread(
-                    socket.getaddrinfo, f"{host}.", port, socket.AF_UNSPEC, socket.SOCK_STREAM
-                )
+                while len(_lookups) >= _MAX_LOOKUPS or _lookups.count(self) >= _MAX_LOOKUPS_EACH:
+                    await asyncio.sleep(0.05)
+                missing = "no answer"
+                _lookups.append(self)  # `_look_up` removes it
+                addresses = await in_own_thread(self._look_up, host, port)
         except OSError as exc:
-            problem = f"{host}:{port} has no address ({exc.strerror or 'no answer'})"
+            problem = f"{host}:{port} has no address ({exc.strerror or missing})"
             raise _RefusedError("502 Bad Gateway", problem) from exc
-        addresses = [str(info[4][0]) for info in found]
+        except RuntimeError as exc:  # no new thread, so `_look_up` did not run
+            _lookups.remove(self)
+            problem = f"{host}:{port} has no address (the worker has no thread for the lookup)"
+            raise _RefusedError("502 Bad Gateway", problem) from exc
         allowed = [a for a in addresses if _is_public(a) or join_target(a, port) in self._network]
         if not allowed:
             problem = (
@@ -336,6 +348,14 @@ class Proxy:
             )
             raise _RefusedError("403 Forbidden", problem)
         return allowed
+
+    def _look_up(self, host: str, port: int) -> list[str]:
+        """Runs in a thread. The final dot keeps the search domains of the worker's host out."""
+        try:
+            found = socket.getaddrinfo(f"{host}.", port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+        finally:
+            _lookups.remove(self)
+        return [str(info[4][0]) for info in found]
 
     async def _refuse(self, client: socket.socket, refused: _RefusedError) -> None:
         if refused.problem not in self.problems and len(self.problems) < _MAX_PROBLEMS:

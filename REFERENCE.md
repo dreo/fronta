@@ -541,6 +541,8 @@ plain HTTP) on `127.0.0.1:3128` inside it and sets `HTTP_PROXY`, `HTTPS_PROXY` a
 upper and lower case. A program that ignores these variables has no network; Node.js needs
 `env={"NODE_USE_ENV_PROXY": "1"}`. The public CA certificates of the host are readable.
 
+- Plain HTTP ends the connection after each answer. `ws://` works only in clients that open a tunnel
+  with `CONNECT` for it, as all do for `wss://`.
 - An entry is a host and a port. `*.example.org:443` opens all names below `example.org`, not
   `example.org` itself. Write names that are not ASCII in their `xn--` form.
 - The worker resolves the name, once for each connection, and connects to the address that it has
@@ -548,6 +550,10 @@ upper and lower case. A program that ignores these variables has no network; Nod
   itself are refused.
 - To open a private address, list it literally: `10.0.0.5:8080`, `[fd00::5]:8080`. If the program
   needs a name for it (HTTPS inside a company), list both the name and the address.
+- At most 64 name lookups run at once in a worker, at most 8 of them for one sandbox; the others wait.
+  After 30 s without an address the request is refused, and the error of the task says whether the
+  name server gave no answer or too many lookups wait for one. A lookup counts until the resolver of
+  the host gives up, also after the end of its sandbox.
 - The proxy takes at most 32 connections at once (more wait) and reads at most 2000 blocks of 64 KiB
   in a second for each sandbox, so that a flood does not keep the worker busy.
 - `"full"` gives the network of the host without any filter: also its local services, its private

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import socket
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -428,6 +429,47 @@ time.sleep(1)
     assert web.most == proxy.MAX_CONNECTIONS
     # The test server is in this process too, so each connection has three ends here.
     assert most - before < 3 * proxy.MAX_CONNECTIONS + 40
+
+
+async def test_slow_name_lookups_take_only_a_few_threads_of_the_worker(
+    client, run_worker, web, monkeypatch
+):
+    """A lookup outlives its sandbox: each new task added threads until the resolver gave up."""
+    running = most = 0
+    answer = threading.Event()
+
+    def getaddrinfo(host, port, *_args, **_kwargs):
+        nonlocal running, most
+        if host == "slow.test.":
+            running += 1
+            most = max(most, running)
+            answer.wait()
+            running -= 1
+        return [(None, None, None, "", ("127.0.0.1", port))]
+
+    monkeypatch.setattr(proxy.socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(proxy, "_MAX_LOOKUPS", 3)
+    monkeypatch.setattr(proxy, "_MAX_LOOKUPS_EACH", 2)
+    monkeypatch.setattr(proxy, "_RESOLVE_TIMEOUT_S", 0.5)
+    ask = f"""{ASK}
+from concurrent.futures import ThreadPoolExecutor
+requests = ["GET http://slow.test:{web.port}/ HTTP/1.1\\r\\n\\r\\n"] * 4
+print(*ThreadPoolExecutor().map(status, requests))
+raise SystemExit(1)
+"""
+    network = [f"*.test:{web.port}", web.address]
+    waits = f"slow.test:{web.port} has no address (too many name lookups wait for an answer)"
+    silent = f"slow.test:{web.port} has no address (no answer)"
+    try:
+        rows = [await run_code(client, run_worker, ask, network) for _ in range(3)]
+        assert [row.result or row.error["stdout"] for row in rows] == ["502 502 502 502\n"] * 3
+        problems = [set(row.error["message"].split("; ")[1:]) for row in rows]
+        assert problems == [{silent, waits}, {silent, waits}, {waits}]
+        assert most == 3
+    finally:
+        answer.set()
+    row = await run_code(client, run_worker, fetch(f"http://quick.test:{web.port}/"), network)
+    assert row.state is State.SUCCEEDED, row.error
 
 
 @pytest.mark.parametrize("flood", ["connections", "data"])
