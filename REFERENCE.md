@@ -138,7 +138,8 @@ over-cap `progress()` raises in the task, and error metadata is truncated.
 limit_key=None, metadata=None) -> int` commits the task and returns its id (a monotonic
 bigint). `input` is the input model or a mapping that the model accepts. `retries` is 0 to 2147483646
 ([retries](#retries-and-reasons)); `priority` is a 32-bit integer; names are 1..255 and keys 1..1024
-UTF-8 bytes without NUL or lone surrogates; `run_at` must be timezone-aware and between the second day of the year 1 and the last day of the year 9999 (UTC). An invalid argument raises `InvalidInput`
+UTF-8 bytes without NUL or lone surrogates; `run_at` must be timezone-aware and between
+0001-01-02 and 9999-12-31 in UTC. An invalid argument raises `InvalidInput`
 (also a `ValueError`) before anything is written; the server answers 422 and MCP a tool error.
 
 `key` deduplicates: while a queued or running task of the same type has the key, `enqueue`
@@ -872,11 +873,17 @@ cancellable or not requeueable, 413 over the cap, 422 invalid input (schema mism
 of a limit, an unknown field or query parameter). MCP reports the same cases as tool errors.
 Request bodies over `payload_cap + progress_cap + 64 KiB` are refused with 413 before parsing.
 
+While the database does not answer in time, REST gives 503 with `Retry-After`, MCP a tool error that says
+"try again", and the log has one line for each request. The work of such a request can be done
+already: give an enqueue a `key` if you repeat it. A 500 is an error of Fronta; its traceback is in the log.
+`GET /api/v1/openapi.json` describes the REST API. There is no page for it.
+
 **Authentication:** `FRONTA_SERVER_TOKEN` is required; the server refuses to start without it,
 so a page in a browser on the same host cannot enqueue or cancel tasks with a cross-origin
-request. Every REST and MCP request needs `Authorization: Bearer <token>`. The dashboard HTML is
-public and tells nothing about the system: it asks for the token, sends no request before, and keeps the
-token in the browser's local storage until "Sign out". The server is
+request. The token is printable ASCII without spaces. Every request needs `Authorization: Bearer <token>`,
+except for `/` and `/static/*`: the page of the dashboard is
+public and tells nothing about the system. It asks for the token, sends no request before, and keeps the
+token in the browser's local storage until "Sign out". No other page can show it in a frame. The server is
 single-tenant, binds 127.0.0.1 by default and is meant for a trusted network or a reverse proxy
 that terminates TLS.
 
@@ -912,6 +919,9 @@ location / {
 Loopback stays allowed, an unlisted host gets 421 and an unlisted origin 403; REST and the
 dashboard do not check the host. Without any allowed host, a non-loopback bind runs the MCP
 endpoint with the check disabled (the MCP SDK's default), so prefer listing the names.
+
+The server never closes a connection that sends nothing, and enough of them use up its files. A
+server that others can reach needs a proxy with time limits for headers and bodies (nginx has them).
 
 ## Configuration
 

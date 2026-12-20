@@ -12,6 +12,7 @@ import contextlib
 import json
 import logging
 import math
+import select
 import time
 from dataclasses import asdict
 from datetime import timedelta
@@ -665,6 +666,7 @@ class PostgresStore(PostgresRuns):
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._open: _Connections | None = None
+        self._checks: set[asyncio.Task[None]] = set()
 
     # ------------------------------------------------------------------ connections
 
@@ -697,7 +699,26 @@ class PostgresStore(PostgresRuns):
             # was empty would read all of it: 200 ms for a claim after 200,000 new tasks,
             # until the next ANALYZE. And JIT needs 25 ms before such a statement can begin.
             kwargs["options"] += " -c enable_seqscan=off -c jit=off"
-        return AsyncConnectionPool(
+
+        async def limit_answers(conn: Connection) -> None:
+            conn.answer_limit_s = self._answer_limit_s
+
+        async def check(conn: Connection) -> None:
+            """Find a closed connection without a round trip: an idle one has nothing to read."""
+            try:
+                unread = select.poll()
+                unread.register(conn.fileno(), select.POLLIN)
+                if unread.poll(0):
+                    await pool.check_connection(conn)
+            except psycopg.OperationalError:
+                # Replace all closed ones now: the pool waits longer after each one that it meets.
+                # In a task, since a cancellation would lose the connections that it looks at.
+                look = asyncio.create_task(pool.check(), name="fronta-pool-check")
+                self._checks.add(look)
+                look.add_done_callback(self._checks.discard)
+                raise
+
+        pool = AsyncConnectionPool(
             self._dsn,
             connection_class=Connection,
             min_size=1,
@@ -708,7 +729,10 @@ class PostgresStore(PostgresRuns):
             # a new series. With the default (5 min), an outage of 20 s ends a lease of 30 s.
             reconnect_timeout=self.settings.connect_timeout_s,
             kwargs=kwargs,
+            configure=limit_answers,
+            check=check,
         )
+        return pool
 
     async def _connect(self, name: str) -> Connection:
         conn = await Connection.connect(self._dsn, **self._connection_kwargs(name))

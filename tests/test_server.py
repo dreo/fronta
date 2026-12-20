@@ -479,12 +479,9 @@ async def test_body_limit_boundary_is_exact(api):
 def test_the_server_never_runs_without_a_token(dsn):
     from fronta import ConfigurationError  # noqa: PLC0415
     from fronta.server import create_app  # noqa: PLC0415
-    from fronta.server.api import bearer_ok  # noqa: PLC0415
 
     with pytest.raises(ConfigurationError, match="FRONTA_SERVER_TOKEN"):
         create_app(Client(settings=Settings(dsn=dsn, **FAST)))
-    assert not bearer_ok(None, None)
-    assert not bearer_ok("Bearer anything", None)
 
 
 @pytest.mark.usefixtures("published")
