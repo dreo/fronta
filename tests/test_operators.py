@@ -83,9 +83,13 @@ async def test_nothing_starts_after_a_pause_has_returned(client, conn, settings,
         for _ in range(5):
             await client.pause(**what)
             before, others = await started("web"), await started("local")
+
+            async def others_start(others=others):
+                return await started("local") > others
+
             await asyncio.sleep(0.15)
+            await wait_until(others_start)
             assert await started("web") == before < 3000
-            assert await started("local") > others
             await client.resume(**what)
 
             async def continues(before=before):

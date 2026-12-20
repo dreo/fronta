@@ -729,6 +729,11 @@ class Client:
     ) -> AsyncIterator[Feed]:
         """Consume durable events, optionally projecting retained tasks on first registration.
 
+            async with client.subscribe("my-feed") as feed:
+                async for batch in feed:
+                    ...  # use batch.events
+                    await batch.ack()
+
         Backfill accepts True (all retained matches), seconds, or a timedelta. A duration limits
         terminal rows by finished_at; queued/running rows always describe current state. Pending
         backfills resume even when this call omits the argument. Concurrent live events may
