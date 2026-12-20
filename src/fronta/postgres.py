@@ -78,8 +78,8 @@ _OTHER_SCHEMA = (
 """There is no migration."""
 
 _INSERT_ROWS = 1_000
-_INSERT_CHARS = 4 * MIB
-"""Of the inputs in one statement; a larger input has its own."""
+_INSERT_BYTES = 4 * MIB
+"""Of the inputs in one statement, as JSON in UTF-8; a larger input has its own."""
 
 _LISTEN_RETRY_S = 1.0
 _BACKFILL_CHUNK = 5_000
@@ -504,9 +504,9 @@ def _chunks(tasks: list[NewTask], places: list[int]) -> Iterator[list[int]]:
     chunk: list[int] = []
     size, shared = 0, None
     for n in places:
-        length, params = len(tasks[n].input_json), _shared_params(tasks[n])
+        length, params = codec.utf8_len(tasks[n].input_json), _shared_params(tasks[n])
         size += length
-        if len(chunk) == _INSERT_ROWS or size > _INSERT_CHARS or params != shared:
+        if len(chunk) == _INSERT_ROWS or size > _INSERT_BYTES or params != shared:
             if chunk:
                 yield sorted(chunk)
             chunk, size, shared = [], length, params

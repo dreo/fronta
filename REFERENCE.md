@@ -153,9 +153,9 @@ priority start in this order.
   finishes before its lookup, which `enqueue_many` does not do.
 - A wrong input raises `InvalidInput` or `PayloadTooLarge` with its position, for example `inputs[17]: ...`,
   before anything is written.
-- One call takes up to 256 MiB of inputs (as JSON, which the client holds in memory) and any number of
-  them. Fronta cuts it into statements of 1,000 tasks or 4 MiB. For more, use several calls in one
-  `client.transaction()`.
+- One call takes up to 256 MiB of inputs (UTF-8 bytes of their JSON, which the client holds in memory)
+  and any number of them. Fronta cuts it into statements of 1,000 tasks or 4 MiB. For more, use several
+  calls in one `client.transaction()`.
 - A call that fails adds nothing. To go on in the same transaction after an error, put the call in a
   [savepoint](#transactions) of your own: after a call of one statement, PostgreSQL refuses all
   further statements, as after a failed `enqueue`. Only a call of several statements has a savepoint
