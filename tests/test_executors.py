@@ -8,7 +8,7 @@ import time
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from fronta import Backoff, State, process_task
+from fronta import State, process_task
 from fronta.executors import ProcessExecution
 from fronta.model import TaskRow
 from tests.workers import In
@@ -35,6 +35,7 @@ def _row() -> TaskRow:
         id=1,
         type="p",
         state=State.RUNNING,
+        reason=None,
         priority=0,
         key=None,
         concurrency_key=None,
@@ -43,10 +44,7 @@ def _row() -> TaskRow:
         error=None,
         progress=None,
         attempt=1,
-        failures=0,
         max_attempts=3,
-        attempt_timeout_s=30.0,
-        backoff=Backoff(),
         token=uuid4(),
         lease_until=now,
         worker="w",

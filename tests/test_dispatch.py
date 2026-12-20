@@ -13,11 +13,11 @@ from uuid import uuid4
 import psycopg
 import pytest
 
-from fronta import Backoff, Client, Settings, State, Worker, task
+from fronta import Client, Reason, Settings, State, Worker, task
 from fronta import worker as worker_module
-from fronta.model import Completion, NewTask, Policy
+from fronta.model import Completion, NewTask
 from fronta.worker import _Completions
-from tests.conftest import FAST, settle, wait_until
+from tests.conftest import FAST, completion, settle, wait_until
 from tests.workers import In, limited_task, sleep_task
 
 LOCK_TYPE_ROW = "SELECT 1 FROM fronta.task_types WHERE name = 'limited' FOR UPDATE"
@@ -42,7 +42,7 @@ async def _remaining_lease(conn, task_id) -> float:
 
 async def test_a_claim_skips_a_locked_type_and_later_returns_a_full_lease(client, conn, dsn):
     await client.store.publish_types(conn, [limited_task.spec])
-    await client.store.enqueue(conn, NewTask("limited", "{}", Policy()), notify=False)
+    await client.store.enqueue(conn, NewTask("limited", "{}"), notify=False)
     async with await psycopg.AsyncConnection.connect(dsn) as holder:
         await holder.execute(LOCK_TYPE_ROW)
         assert (
@@ -59,7 +59,7 @@ async def test_a_claim_skips_a_locked_type_and_later_returns_a_full_lease(client
 
 async def test_a_heartbeat_delayed_by_a_row_lock_carries_a_full_lease(client, conn, dsn):
     await client.store.publish_types(conn, [sleep_task.spec])
-    task_id = await client.store.enqueue(conn, NewTask("sleep", "{}", Policy()), notify=False)
+    task_id = await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
     row = (
         await client.store.claim(conn, types=["sleep"], worker="w", lease_s=2.0, count=1) or [None]
     )[0]
@@ -78,7 +78,7 @@ async def test_a_heartbeat_delayed_by_a_row_lock_carries_a_full_lease(client, co
 async def test_completion_locks_follow_renewal_id_order(client, conn, dsn, operation):
     await client.store.publish_types(conn, [sleep_task.spec])
     for _ in range(2):
-        await client.store.enqueue(conn, NewTask("sleep", "{}", Policy()), notify=False)
+        await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
     rows = sorted(
         await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=2),
         key=lambda row: row.id,
@@ -89,11 +89,9 @@ async def test_completion_locks_follow_renewal_id_order(client, conn, dsn, opera
         # must follow that version after waiting; targeting the new ctid would silently miss it.
         assert await client.store.renew(holder, [(low.id, low.token)], 30) == {low.token: False}
         write = asyncio.create_task(
-            client.store.complete(
-                conn, [Completion(r.id, r.token, "succeed", "null") for r in rows[::-1]]
-            )
+            client.store.complete(conn, [completion(r, "succeed", "null") for r in rows[::-1]])
             if operation == "complete"
-            else client.store.release_orphans(conn, "w", [])
+            else client.store.release_orphans(conn, "w", None)
         )
         try:
 
@@ -135,7 +133,6 @@ async def test_a_worker_behind_a_long_type_lock_runs_the_task_once_with_a_fresh_
         await wait_until(lambda: _state(client, task_id, State.SUCCEEDED), timeout=15)
     row = await client.get_task(task_id)
     assert row.attempt == 1
-    assert row.failures == 0
     assert row.result["n"] == 1
 
 
@@ -160,8 +157,7 @@ async def test_a_claimed_row_starts_before_slower_sibling_claims_return(
     async with run_worker(Worker(tuned, [sleep_task])):
         await wait_until(lambda: _state(client, task_id, State.SUCCEEDED), timeout=10)
     row = await client.get_task(task_id)
-    assert row.failures == 0  # never reaped: its attempt ran while the sibling was still stalled
-    assert row.attempt == 1
+    assert row.attempt == 1  # never reaped: its attempt ran while the sibling was still stalled
 
 
 async def test_a_claim_returned_after_its_lease_expired_does_not_run(
@@ -171,7 +167,7 @@ async def test_a_claim_returned_after_its_lease_expired_does_not_run(
     learns the lease is gone and never runs the handler; the requeued row runs once."""
     runs: list[int] = []
 
-    @task("late_dispatch", input=In, attempt_timeout=30, backoff=Backoff(0.1, 2.0, 0.2))
+    @task("late_dispatch", input=In)
     async def late(ctx: Any, inp: In) -> int:
         runs.append(ctx.attempt)
         return inp.n
@@ -189,11 +185,10 @@ async def test_a_claim_returned_after_its_lease_expired_does_not_run(
 
     monkeypatch.setattr(tuned.store, "claim", claim)
     async with run_worker(Worker(tuned, [late])):
-        task_id = await client.enqueue(late, In(n=5))
+        task_id = await client.enqueue(late, In(n=5), retries=1)
         await wait_until(lambda: _state(client, task_id, State.SUCCEEDED), timeout=20)
     row = await client.get_task(task_id)
-    assert row.failures == 1  # the stale claim was reaped ...
-    assert row.attempt == 2  # ... and the row claimed again
+    assert row.attempt == 2  # the stale claim was reaped and the row claimed again
     assert runs == [2]  # only the fresh attempt ever ran the handler
     assert row.result == 5
 
@@ -210,9 +205,7 @@ async def batch_claims(client, conn, count=16, types=None):
 async def batch_seed(client, conn, definition=sleep_task, count=16):
     await client.store.publish_types(conn, [definition.spec])
     return [
-        await client.store.enqueue(
-            conn, NewTask(definition.name, "{}", Policy(max_attempts=2)), notify=False
-        )
+        await client.store.enqueue(conn, NewTask(definition.name, "{}", retries=1), notify=False)
         for _ in range(count)
     ]
 
@@ -227,27 +220,24 @@ async def batch_all_done(conn, ids):
 
 
 async def test_mixed_completions_fence_every_row_and_retry_idempotently(client, conn):
-    ids = await batch_seed(client, conn, count=10)
+    ids = await batch_seed(client, conn, count=9)
     rows = await batch_claims(client, conn)
     for i in (3, 5, 6):
         await client.store.request_cancel(conn, ids[i])
-    await settle(client, conn, rows[9], "succeed", '"already"')
-    kinds = [
+    await settle(client, conn, rows[8], "succeed", '"already"')
+    ends = [
         "succeed",
-        "fail",
-        "fail_final",
-        "cancel",
+        Reason.ERROR,
+        Reason.NON_RETRYABLE,
+        Reason.CANCELLED,
         "release",
         "release",
-        "fail",
-        "cancel",
+        Reason.TIMEOUT,
         "succeed",
         "succeed",
     ]
-    outcomes = [
-        Completion(r.id, r.token if i != 8 else uuid4(), kinds[i], '{"value":1}')
-        for i, r in enumerate(rows)
-    ]
+    outcomes = [completion(r, e, '{"value":1}') for r, e in zip(rows, ends, strict=False)]
+    outcomes[7] = replace(outcomes[7], token=uuid4())
     applied = await client.store.complete(conn, outcomes)
     assert {task.id: task.state for task in applied} == dict(
         zip(
@@ -266,10 +256,18 @@ async def test_mixed_completions_fence_every_row_and_retry_idempotently(client, 
     )
     assert await client.store.complete(conn, outcomes) == []
     fresh = [await client.get_task(i) for i in ids]
-    assert [r.failures for r in fresh] == [0, 1, 1, 0, 0, 0, 1, 0, 0, 0]
+    assert [(r.attempt, r.reason) for r in fresh[:7]] == [
+        (1, None),
+        (1, Reason.ERROR),
+        (1, Reason.NON_RETRYABLE),
+        (1, Reason.CANCELLED),
+        (0, None),
+        (0, Reason.CANCELLED),
+        (1, Reason.CANCELLED),
+    ]
     assert fresh[0].result == {"value": 1}
-    assert fresh[9].result == "already"
-    assert fresh[7].state is fresh[8].state is State.RUNNING
+    assert fresh[8].result == "already"
+    assert fresh[7].state is State.RUNNING
 
 
 async def test_batch_obeys_caller_rollback(client, conn, dsn):
@@ -277,11 +275,7 @@ async def test_batch_obeys_caller_rollback(client, conn, dsn):
     rows = await batch_claims(client, conn)
     async with await psycopg.AsyncConnection.connect(dsn) as caller, caller.transaction():
         assert (
-            len(
-                await client.store.complete(
-                    caller, [Completion(r.id, r.token, "succeed", "1") for r in rows]
-                )
-            )
+            len(await client.store.complete(caller, [completion(r, "succeed", "1") for r in rows]))
             == 4
         )
         raise psycopg.Rollback
@@ -318,8 +312,7 @@ async def test_worker_batch_retries_outage_and_uncertain_commit(
         if not response_lost:
             for i in ids:
                 row = await client.get_task(i)
-                assert row.state is State.RUNNING
-                assert row.failures == 0  # renewed while waiting for the completion connection
+                assert row.state is State.RUNNING  # renewed while waiting for the connection
         release.set()
         await wait_until(lambda: batch_all_done(conn, ids), timeout=10)
     assert calls >= 2
@@ -353,7 +346,7 @@ async def test_a_result_the_database_refuses_fails_only_its_own_task(
     rows = [await client.get_task(i) for i in ids]
     assert max(sizes) > 1  # the refused value shared its batch
     assert [r.state for r in rows] == [State.FAILED] + [State.SUCCEEDED] * 4
-    assert [r.failures for r in rows] == [1, 0, 0, 0, 0]
+    assert (rows[0].attempt, rows[0].reason) == (1, Reason.INVALID_RESULT)
     assert rows[0].error["type"] == "ResultSerializationError"
 
 
@@ -363,10 +356,10 @@ async def test_a_refused_result_inside_a_transaction_fails_only_its_own_task(cli
     rows = await batch_claims(client, conn)
     data = ["1", "1" + "0" * 140_000, "1"]
     async with client.store.long() as tx:
-        await client.store.enqueue(tx, NewTask("sleep", "{}", sleep_task.policy), notify=False)
+        await client.store.enqueue(tx, NewTask("sleep", "{}"), notify=False)
         applied = await client.store.complete(
             tx,
-            [Completion(r.id, r.token, "succeed", d) for r, d in zip(rows, data, strict=True)],
+            [completion(r, "succeed", d) for r, d in zip(rows, data, strict=True)],
         )
     states = [State.SUCCEEDED, State.FAILED, State.SUCCEEDED]
     assert [(task.id, task.state) for task in applied] == list(zip(ids, states, strict=True))
@@ -380,7 +373,7 @@ async def test_a_connection_lost_while_a_refused_batch_is_split_loses_no_outcome
     ids = await batch_seed(client, conn, count=3)
     rows = await batch_claims(client, conn)
     data = ["1" + "0" * 140_000, "1", "1"]  # the first is refused: the batch is split
-    batch = [Completion(r.id, r.token, "succeed", d) for r, d in zip(rows, data, strict=True)]
+    batch = [completion(r, "succeed", d) for r, d in zip(rows, data, strict=True)]
     async with (
         await psycopg.AsyncConnection.connect(dsn) as holder,
         await psycopg.AsyncConnection.connect(dsn, autocommit=True) as doomed,
@@ -413,7 +406,7 @@ async def test_a_connection_lost_while_a_refused_batch_is_split_loses_no_outcome
 async def test_batched_retry_events_and_attempts(client, conn, run_worker):
     seen = Counter()
 
-    @task("retry_batch", input=In, max_attempts=2, backoff=Backoff(0, 2, 0))
+    @task("retry_batch", input=In)
     async def retry(ctx, inp):
         seen[ctx.task_id] += 1
         if ctx.attempt == 1:
@@ -422,7 +415,7 @@ async def test_batched_retry_events_and_attempts(client, conn, run_worker):
 
     await client.store.publish_types(conn, [retry.spec])
     ids = [
-        await client.store.enqueue(conn, NewTask(retry.name, "{}", retry.policy), notify=False)
+        await client.store.enqueue(conn, NewTask(retry.name, "{}", retries=1), notify=False)
         for _ in range(100)
     ]
     async with run_worker(Worker(client, [retry])):
@@ -448,8 +441,7 @@ async def test_batch_cap_never_reserves_more_than_free_worker_slots(client, conn
 
     await client.store.publish_types(conn, [handler.spec])
     ids = [
-        await client.store.enqueue(conn, NewTask("slots", "{}", handler.policy), notify=False)
-        for _ in range(100)
+        await client.store.enqueue(conn, NewTask("slots", "{}"), notify=False) for _ in range(100)
     ]
     worker = Worker(client, [handler])
     async with run_worker(worker):
@@ -472,10 +464,12 @@ async def test_sparse_completion_writes_immediately_and_coalesces_inflight_sibli
         return {c.id: State.SUCCEEDED for c in batch}
 
     completions = _Completions(write)
-    first = asyncio.create_task(completions.complete(Completion(1, uuid4(), "succeed", "null")))
+    first = asyncio.create_task(
+        completions.complete(Completion(1, uuid4(), "succeed", data="null"))
+    )
     await asyncio.wait_for(entered.wait(), 0.5)
     siblings = [
-        asyncio.create_task(completions.complete(Completion(i, uuid4(), "succeed", "null")))
+        asyncio.create_task(completions.complete(Completion(i, uuid4(), "succeed", data="null")))
         for i in range(2, 10)
     ]
     await asyncio.sleep(0)

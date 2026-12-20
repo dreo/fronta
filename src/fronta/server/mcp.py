@@ -12,7 +12,7 @@ from pydantic import Field
 
 from fronta.errors import FrontaError
 from fronta.model import JSON, State
-from fronta.server.service import task_to_dict, task_type_to_dict
+from fronta.server.service import task_to_dict
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -51,13 +51,18 @@ def make_mcp(service: Service) -> MCPServer[Any]:
 
     @mcp.tool(name="list_task_types", description="Published task types with their input schemas.")
     async def list_task_types() -> list[dict[str, Any]]:
-        return [task_type_to_dict(row) for row in await service.list_task_types()]
+        return await service.list_task_types()
 
-    @mcp.tool(name="enqueue", description="Enqueue a task; returns its id (dedupe by key).")
+    @mcp.tool(
+        name="enqueue",
+        description="Enqueue a task; returns its id (dedupe by key). It starts at most"
+        " 1 + `retries` times.",
+    )
     async def enqueue(  # noqa: PLR0913  # the operation's parameters, as specified
         type: str,
         input: dict[str, Any],
         *,
+        retries: Annotated[int, Field(strict=True)] = 0,
         priority: Annotated[int, Field(strict=True)] = 0,
         run_at: str | None = None,
         key: str | None = None,
@@ -68,6 +73,7 @@ def make_mcp(service: Service) -> MCPServer[Any]:
             task_id = await service.enqueue(
                 type,
                 input,
+                retries=retries,
                 priority=priority,
                 run_at=_parse_run_at(run_at),
                 key=key,
@@ -76,7 +82,9 @@ def make_mcp(service: Service) -> MCPServer[Any]:
             )
         return {"id": task_id}
 
-    @mcp.tool(name="get_task", description="One task with its input, result, error and progress.")
+    @mcp.tool(
+        name="get_task", description="One task with its input, result, reason, error and progress."
+    )
     async def get_task(id: int) -> dict[str, Any]:
         with _tool_errors():
             return task_to_dict(await service.client.get_task(id))
@@ -115,7 +123,7 @@ def make_mcp(service: Service) -> MCPServer[Any]:
 
     @mcp.tool(
         name="requeue",
-        description="Requeue a failed or cancelled task with a fresh failure budget.",
+        description="Start a failed or cancelled task once more, without further retries.",
     )
     async def requeue(id: int) -> dict[str, Any]:
         with _tool_errors():

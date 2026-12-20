@@ -2,7 +2,7 @@
 
 Pools hand out autocommit connections: a single statement is one round trip and one commit, and an
 operation with several statements opens a block (a savepoint inside the transaction of a caller).
-Every worker write is fenced by `state = 'running' AND token = $token`.
+Every worker write is fenced by `id` and `token` alone: only a running task has a token.
 """
 
 from __future__ import annotations
@@ -36,11 +36,10 @@ from fronta.errors import (
 from fronta.hints import CHANNELS, Hints
 from fronta.model import (
     Applied,
-    Backoff,
     Completion,
     Executor,
     Hint,
-    Policy,
+    Reason,
     State,
     TaskEvent,
     TaskRow,
@@ -55,7 +54,7 @@ if TYPE_CHECKING:
     from uuid import UUID
 
     from fronta.config import Settings
-    from fronta.model import CompletionKind, NewTask, TaskFilter, TaskTypeSpec
+    from fronta.model import NewTask, TaskFilter, TaskTypeSpec
 
 log = logging.getLogger(__name__)
 
@@ -63,8 +62,14 @@ type Conn = psycopg.AsyncConnection[Any]
 """Any connection. SQL that runs on a caller's connection must set its own row factory; Fronta's
 own connections return tuples."""
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 """Raise it with every change of `schema.sql` or the claim function. Clients require exactly it."""
+
+_OTHER_SCHEMA = (
+    "install the Fronta release that matches the database, or stop all clients, drop the schema"
+    " `fronta` with all its tasks and run `fronta db init`"
+)
+"""There is no migration."""
 
 _LISTEN_RETRY_S = 1.0
 _BACKFILL_CHUNK = 5_000
@@ -78,21 +83,20 @@ class Backfill(TypedDict):
 
 
 _TASK_COLUMNS = (
-    "id", "type", "state", "priority", "key", "concurrency_key", "input", "result", "error",
-    "progress", "attempt", "failures", "max_attempts", "attempt_timeout_s", "backoff_base_s",
-    "backoff_factor", "backoff_cap_s", "token", "lease_until", "worker", "cancel_requested_at",
-    "created_at", "run_at", "started_at", "finished_at", "metadata",
+    "id", "type", "state", "reason", "priority", "key", "concurrency_key", "input", "result",
+    "error", "progress", "attempt", "max_attempts", "token", "lease_until", "worker",
+    "cancel_requested_at", "created_at", "run_at", "started_at", "finished_at", "metadata",
 )  # fmt: skip
 
 _SUMMARY_COLUMNS = (
-    "id", "type", "state", "priority", "key", "concurrency_key", "attempt", "failures",
+    "id", "type", "state", "reason", "priority", "key", "concurrency_key", "attempt",
     "max_attempts", "worker", "cancel_requested_at", "created_at", "run_at", "started_at",
     "finished_at",
 )  # fmt: skip
 
 _TASK_TYPE_COLUMNS = (
-    "name", "executor", "input_schema", "output_schema", "policy", "fingerprint", "updated_at",
-    "paused",
+    "name", "executor", "input_schema", "output_schema", "max_concurrency",
+    "max_concurrency_per_key", "fingerprint", "updated_at", "paused",
 )  # fmt: skip
 
 
@@ -100,14 +104,16 @@ def _columns(names: tuple[str, ...], prefix: str = "") -> sql.Composed:
     return sql.SQL(", ").join(sql.SQL(prefix) + sql.Identifier(n) for n in names)
 
 
+# Seconds: doubled with each attempt, at most one hour, with jitter in [d/2, d].
 _BACKOFF = (
-    "now() + make_interval(secs => least({t}backoff_cap_s, {t}backoff_base_s"
-    " * power({t}backoff_factor, least({t}failures, 64))) * (0.5 + 0.5 * random()))"
+    "least(3600, %(backoff_s)s::float8 * power(2, least(t.attempt - 1, 64)))"
+    " * (0.5 + 0.5 * random())"
 )
 
+# The row of a running task keeps the reason of the attempt before; it does not explain the start.
 _PUBLISHED = """
-INSERT INTO fronta.events (subscription, task_id, type, state, attempt)
-SELECT s.name, a.id, a.type, a.state, a.attempt
+INSERT INTO fronta.events (subscription, task_id, type, state, attempt, reason)
+SELECT s.name, a.id, a.type, a.state, a.attempt, CASE WHEN a.state <> 'running' THEN a.reason END
 FROM applied a CROSS JOIN LATERAL (
     SELECT s.name FROM fronta.subscriptions s
     WHERE a.state = ANY(s.states) AND (s.types IS NULL OR a.type = ANY(s.types))
@@ -128,13 +134,12 @@ def _with_events(query: sql.SQL | sql.Composed, columns: str, *, where: str = ""
 
 
 _INSERT = sql.SQL("""
-INSERT INTO fronta.tasks (type, state, priority, key, concurrency_key, input, max_attempts,
-    attempt_timeout_s, backoff_base_s, backoff_factor, backoff_cap_s, run_at, metadata)
+INSERT INTO fronta.tasks (type, state, priority, key, concurrency_key, input, max_attempts, run_at,
+    metadata)
 VALUES (%(type)s, 'queued', %(priority)s, %(key)s, %(concurrency_key)s, %(input)s::jsonb,
-    %(max_attempts)s, %(attempt_timeout_s)s, %(backoff_base_s)s, %(backoff_factor)s,
-    %(backoff_cap_s)s, coalesce(%(run_at)s, now()), %(metadata)s::jsonb)
+    %(max_attempts)s, coalesce(%(run_at)s, now()), %(metadata)s::jsonb)
 ON CONFLICT (type, key) WHERE key IS NOT NULL AND state IN ('queued', 'running') DO NOTHING
-RETURNING id, type, state, attempt
+RETURNING id, type, state, attempt, reason
 """)
 _ENQUEUE = _with_events(_INSERT, "id")
 _ENQUEUE_AND_NOTIFY = _with_events(  # one statement: both or nothing, also in autocommit mode
@@ -158,19 +163,25 @@ SELECT {cols} FROM fronta.claim(
 def _completion_statement(outcomes: str) -> sql.Composed:
     return sql.SQL(resources.files("fronta").joinpath("complete.sql").read_text()).format(
         outcomes=sql.SQL(outcomes),
-        backoff=sql.SQL(_BACKOFF.format(t="t.")),
+        backoff=sql.SQL(_BACKOFF),
         published=sql.SQL(_PUBLISHED),
     )
 
 
 _COMPLETE = _completion_statement("""
-    SELECT * FROM unnest(%(ids)s::bigint[], %(tokens)s::uuid[], %(kinds)s::text[], %(data)s::text[])
-        AS c(id, token, kind, data)
+    SELECT * FROM unnest(%(ids)s::bigint[], %(tokens)s::uuid[], %(kinds)s::text[],
+        %(reasons)s::text[], %(data)s::text[]) AS c(id, token, kind, reason, data)
 """)
 _ORPHANS = _completion_statement("""
-    SELECT id, token, 'release'::text AS kind, NULL::text AS data FROM fronta.tasks
+    SELECT id, token, 'release' AS kind, NULL AS reason, NULL AS data FROM fronta.tasks
     WHERE worker = %(worker)s AND state = 'running' AND token <> ALL(%(live)s::uuid[])
     ORDER BY id LIMIT 256
+""")
+_REAP = _completion_statement("""
+    SELECT id, token, 'fail' AS kind, 'worker_lost' AS reason, jsonb_build_object('message',
+        'worker ' || worker || ' did not renew its lease; perhaps the handler ran')::text AS data
+    FROM fronta.tasks WHERE state = 'running' AND lease_until < now()
+    ORDER BY lease_until LIMIT %(limit)s FOR UPDATE SKIP LOCKED
 """)
 
 
@@ -181,17 +192,17 @@ WITH renewals AS (
     SELECT * FROM unnest(%(ids)s::bigint[], %(tokens)s::uuid[]) AS r(id, token)
 ), locked AS (
     SELECT t.id, t.token FROM fronta.tasks t JOIN renewals r ON t.id = r.id
-    WHERE t.state = 'running' AND t.token = r.token ORDER BY t.id FOR UPDATE OF t
+    WHERE t.token = r.token ORDER BY t.id FOR UPDATE OF t
 )
 UPDATE fronta.tasks t
 SET lease_until = clock_timestamp() + make_interval(secs => %(lease_s)s)
-FROM locked WHERE t.id = locked.id AND t.state = 'running' AND t.token = locked.token
+FROM locked WHERE t.id = locked.id AND t.token = locked.token
 RETURNING t.token, t.cancel_requested_at IS NOT NULL
 """)
 
 _PROGRESS = sql.SQL("""
 UPDATE fronta.tasks SET progress = %(progress)s::jsonb
-WHERE id = %(id)s AND state = 'running' AND token = %(token)s
+WHERE id = %(id)s AND token = %(token)s
 RETURNING id
 """)
 
@@ -199,41 +210,19 @@ _REQUEST_CANCEL: sql.SQL | sql.Composed = sql.SQL("""
 UPDATE fronta.tasks
 SET cancel_requested_at = coalesce(cancel_requested_at, now()),
     state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END,
+    reason = CASE WHEN state = 'queued' THEN 'cancelled' ELSE reason END,
     finished_at = CASE WHEN state = 'queued' THEN now() ELSE finished_at END
 WHERE id = %(id)s AND state IN ('queued', 'running')
-RETURNING id, type, state, attempt
+RETURNING id, type, state, attempt, reason
 """)
 _REQUEST_CANCEL = _with_events(_REQUEST_CANCEL, "state", where=" WHERE a.state = 'cancelled'")
 
-_REAP = sql.SQL("""
-WITH expired AS (
-    SELECT id FROM fronta.tasks WHERE state = 'running' AND lease_until < now()
-    ORDER BY lease_until LIMIT %(limit)s FOR UPDATE SKIP LOCKED)
-UPDATE fronta.tasks t
-SET token = NULL, lease_until = NULL,
-    failures = CASE WHEN t.cancel_requested_at IS NULL THEN t.failures + 1 ELSE t.failures END,
-    error = CASE WHEN t.cancel_requested_at IS NULL THEN jsonb_build_object(
-                'type', 'LeaseExpired',
-                'message', 'lease expired: worker ' || coalesce(t.worker, '?')
-                           || ' stopped heartbeating',
-                'worker', t.worker, 'attempt', t.attempt) ELSE t.error END,
-    state = CASE WHEN t.cancel_requested_at IS NOT NULL THEN 'cancelled'
-                 WHEN t.failures + 1 < t.max_attempts THEN 'queued' ELSE 'failed' END,
-    run_at = CASE WHEN t.cancel_requested_at IS NULL AND t.failures + 1 < t.max_attempts
-                  THEN {backoff} ELSE t.run_at END,
-    finished_at = CASE WHEN t.cancel_requested_at IS NOT NULL OR t.failures + 1 >= t.max_attempts
-                       THEN now() END
-FROM expired WHERE t.id = expired.id
-RETURNING t.id, t.type, t.state, t.attempt
-""").format(backoff=sql.SQL(_BACKOFF.format(t="t.")))
-_REAP = _with_events(_REAP, "id, type, state")
-
 _REQUEUE = _with_events(
     sql.SQL("""
-UPDATE fronta.tasks SET state = 'queued', run_at = now(), failures = 0,
-    cancel_requested_at = NULL, finished_at = NULL, token = NULL, lease_until = NULL
+UPDATE fronta.tasks SET state = 'queued', reason = NULL, run_at = now(),
+    max_attempts = attempt + 1, cancel_requested_at = NULL, finished_at = NULL
 WHERE id = %(id)s AND state IN ('failed', 'cancelled')
-RETURNING id, type, state, attempt
+RETURNING id, type, state, attempt, reason
 """),
     "type",
 )
@@ -261,8 +250,10 @@ SELECT jsonb_build_object(
 
 _BACKFILL = sql.SQL("""
 WITH ins AS (
-    INSERT INTO fronta.events (subscription, task_id, type, state, attempt)
-    SELECT %(name)s, t.id, t.type, t.state, t.attempt FROM fronta.tasks t
+    INSERT INTO fronta.events (subscription, task_id, type, state, attempt, reason)
+    SELECT %(name)s, t.id, t.type, t.state, t.attempt,
+        CASE WHEN t.state <> 'running' THEN t.reason END
+    FROM fronta.tasks t
     WHERE t.state = %(state)s AND t.id > %(after)s
       AND (%(types)s::text[] IS NULL OR t.type = ANY(%(types)s::text[]))
       AND (%(since)s::timestamptz IS NULL OR t.finished_at >= %(since)s)
@@ -299,15 +290,13 @@ RETURNING generation, backfill
 """)
 
 _PUBLISH = sql.SQL("""
-INSERT INTO fronta.task_types (name, executor, input_schema, output_schema, policy,
+INSERT INTO fronta.task_types (name, executor, input_schema, output_schema,
     max_concurrency, max_concurrency_per_key, fingerprint, updated_at)
 SELECT %(name)s, %(executor)s, %(input_schema)s::jsonb, %(output_schema)s::jsonb,
-    %(policy)s::jsonb, %(max_concurrency)s, %(max_concurrency_per_key)s, %(fingerprint)s,
-    now()
+    %(max_concurrency)s, %(max_concurrency_per_key)s, %(fingerprint)s, now()
 ON CONFLICT (name) DO UPDATE SET
     executor = EXCLUDED.executor, input_schema = EXCLUDED.input_schema,
-    output_schema = EXCLUDED.output_schema, policy = EXCLUDED.policy,
-    max_concurrency = EXCLUDED.max_concurrency,
+    output_schema = EXCLUDED.output_schema, max_concurrency = EXCLUDED.max_concurrency,
     max_concurrency_per_key = EXCLUDED.max_concurrency_per_key,
     fingerprint = EXCLUDED.fingerprint, updated_at = now()
 RETURNING (SELECT t.fingerprint FROM fronta.task_types t WHERE t.name = fronta.task_types.name)
@@ -328,30 +317,20 @@ _LIST_TASKS = sql.SQL(
 )
 
 
+def _reason(value: str | None) -> Reason | None:
+    return None if value is None else Reason(value)
+
+
 def _task(rec: dict[str, Any]) -> TaskRow:
-    fields = {k: rec[k] for k in _TASK_COLUMNS if not k.startswith("backoff_")}
-    fields["state"] = State(rec["state"])
-    return TaskRow(
-        backoff=Backoff(rec["backoff_base_s"], rec["backoff_factor"], rec["backoff_cap_s"]),
-        **fields,
-    )
+    return TaskRow(**{**rec, "state": State(rec["state"]), "reason": _reason(rec["reason"])})
 
 
 def _summary(rec: dict[str, Any]) -> TaskSummary:
-    return TaskSummary(**{**rec, "state": State(rec["state"])})
+    return TaskSummary(**{**rec, "state": State(rec["state"]), "reason": _reason(rec["reason"])})
 
 
 def _task_type(rec: dict[str, Any]) -> TaskTypeRow:
-    return TaskTypeRow(
-        name=rec["name"],
-        executor=Executor(rec["executor"]),
-        input_schema=rec["input_schema"],
-        output_schema=rec["output_schema"],
-        policy=Policy.from_json(rec["policy"]),
-        fingerprint=rec["fingerprint"],
-        updated_at=rec["updated_at"],
-        paused=rec["paused"],
-    )
+    return TaskTypeRow(**{**rec, "executor": Executor(rec["executor"])})
 
 
 def _applied(records: list[tuple[int, str, str]]) -> list[Applied]:
@@ -367,9 +346,9 @@ def _refused(completion: Completion, exc: psycopg.DataError) -> Completion:
             "message": f"the database refused the value (SQLSTATE {exc.sqlstate})",
         }
     )
-    # The same result would be refused again; a failure keeps its retry policy.
-    kind: CompletionKind = "fail_final" if completion.kind == "succeed" else completion.kind
-    return Completion(completion.id, completion.token, kind, error)
+    # The same result would be refused again; a failure keeps its reason.
+    reason = completion.reason or Reason.INVALID_RESULT
+    return Completion(completion.id, completion.token, "fail", reason, error)
 
 
 async def _require_transaction(conn: Conn) -> None:
@@ -405,7 +384,10 @@ def schema_sql() -> str:
     function = resources.files("fronta").joinpath("claim.sql").read_text()
     function = function.replace("{candidate}", candidate_sql()).replace("{published}", _PUBLISHED)
     return (
-        ddl.replace("{version}", str(SCHEMA_VERSION)) + "\n" + function + "\n"
+        ddl.replace("{version}", str(SCHEMA_VERSION)).replace("{advice}", _OTHER_SCHEMA)
+        + "\n"
+        + function
+        + "\n"
         "INSERT INTO fronta.meta (key, value) "
         f"VALUES ('schema_version', '{SCHEMA_VERSION}') "
         "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;\n"
@@ -518,7 +500,7 @@ class PostgresStore:
             await init_schema(conn)
 
     async def check_schema(self, conn: Conn) -> None:
-        """An older or a newer schema would fail in later statements."""
+        """The schema of another release would fail in later statements."""
         try:
             row = await (
                 await conn.execute("SELECT value FROM fronta.meta WHERE key = 'schema_version'")
@@ -528,16 +510,12 @@ class PostgresStore:
             installed = 0
         if installed == SCHEMA_VERSION:
             return
-        if installed > SCHEMA_VERSION:
-            msg = (
-                f"Fronta schema version {installed} is newer than version {SCHEMA_VERSION} of this "
-                "release; install the Fronta release that matches the database"
-            )
-        else:
-            msg = (
-                f"Fronta schema version {installed} is behind required version {SCHEMA_VERSION}; "
-                "run `fronta db init` before starting workers, consumers or the server"
-            )
+        msg = (
+            f"the database has Fronta schema version {installed}, this release needs version"
+            f" {SCHEMA_VERSION}; {_OTHER_SCHEMA}"
+            if installed
+            else "the database has no Fronta schema; run `fronta db init`"
+        )
         raise ConfigurationError(msg)
 
     def short(self) -> AbstractAsyncContextManager[Conn]:
@@ -600,11 +578,7 @@ class PostgresStore:
             "key": task.key,
             "concurrency_key": task.concurrency_key,
             "input": task.input_json,
-            "max_attempts": task.policy.max_attempts,
-            "attempt_timeout_s": task.policy.attempt_timeout_s,
-            "backoff_base_s": task.policy.backoff.base_s,
-            "backoff_factor": task.policy.backoff.factor,
-            "backoff_cap_s": task.policy.backoff.cap_s,
+            "max_attempts": 1 + task.retries,
             "run_at": task.run_at,
             "metadata": task.metadata_json,
         }
@@ -670,9 +644,16 @@ class PostgresStore:
             "ids": [c.id for c in completions],
             "tokens": [c.token for c in completions],
             "kinds": [c.kind for c in completions],
+            "reasons": [c.reason for c in completions],
             "data": [c.data for c in completions],
         }
-        return _applied(await (await conn.execute(_COMPLETE, params)).fetchall())
+        return await self._end_attempts(conn, _COMPLETE, params)
+
+    async def _end_attempts(
+        self, conn: Conn, statement: sql.Composed, params: dict[str, Any]
+    ) -> list[Applied]:
+        cur = await conn.execute(statement, {**params, "backoff_s": self.settings.backoff_s})
+        return _applied(await cur.fetchall())
 
     async def renew(
         self, conn: Conn, leases: list[tuple[int, UUID]], lease_s: float
@@ -685,11 +666,10 @@ class PostgresStore:
         return dict(await (await conn.execute(_RENEW, params)).fetchall())
 
     async def reap(self, conn: Conn, limit: int = 100) -> list[Applied]:
-        return _applied(await (await conn.execute(_REAP, {"limit": limit})).fetchall())
+        return await self._end_attempts(conn, _REAP, {"limit": limit})
 
     async def release_orphans(self, conn: Conn, worker: str, live: list[UUID]) -> list[Applied]:
-        cur = await conn.execute(_ORPHANS, {"worker": worker, "live": live})
-        return _applied(await cur.fetchall())
+        return await self._end_attempts(conn, _ORPHANS, {"worker": worker, "live": live})
 
     async def set_progress(self, conn: Conn, task_id: int, token: UUID, progress_json: str) -> bool:
         params = {"id": task_id, "token": token, "progress": progress_json}
@@ -754,9 +734,8 @@ class PostgresStore:
                     "output_schema": (
                         None if spec.output_schema is None else json.dumps(spec.output_schema)
                     ),
-                    "policy": json.dumps(spec.policy.to_json()),
-                    "max_concurrency": spec.policy.max_concurrency,
-                    "max_concurrency_per_key": spec.policy.max_concurrency_per_key,
+                    "max_concurrency": spec.max_concurrency,
+                    "max_concurrency_per_key": spec.max_concurrency_per_key,
                     "fingerprint": spec.fingerprint,
                 }
                 rec = await (await conn.execute(_PUBLISH, params)).fetchone()
@@ -993,7 +972,7 @@ class PostgresStore:
             return None
         rows = await (
             await conn.execute(
-                "SELECT seq, task_id, type, state, attempt FROM fronta.events "
+                "SELECT seq, task_id, type, state, attempt, reason FROM fronta.events "
                 "WHERE subscription = %s ORDER BY seq LIMIT %s FOR UPDATE SKIP LOCKED",
                 (name, limit),
             )
@@ -1001,8 +980,8 @@ class PostgresStore:
         if not rows:
             await conn.rollback()
         return [
-            TaskEvent(seq, task_id, typ, State(state), attempt)
-            for seq, task_id, typ, state, attempt in rows
+            TaskEvent(seq, task_id, typ, State(state), attempt, _reason(reason))
+            for seq, task_id, typ, state, attempt, reason in rows
         ]
 
     async def wait_for_events(self, conn: Conn, timeout_s: float) -> None:

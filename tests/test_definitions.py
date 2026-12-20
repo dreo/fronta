@@ -1,11 +1,11 @@
-"""Definitions: decorators, policy validation, publishing, fingerprints."""
+"""Definitions: decorators, validation, publishing, fingerprints."""
 
 from __future__ import annotations
 
 import logging
 import os
 import subprocess
-from datetime import timedelta
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -13,10 +13,8 @@ from click.testing import CliRunner
 from pydantic import BaseModel, Field, ValidationError
 
 from fronta import (
-    Backoff,
     Client,
     ConfigurationError,
-    Policy,
     Sandbox,
     Settings,
     Worker,
@@ -24,8 +22,8 @@ from fronta import (
     task,
 )
 from fronta.cli import main
-from fronta.model import Executor, TaskTypeSpec
-from tests.conftest import delay_bounds, fronta_cli
+from fronta.model import Executor
+from tests.conftest import fronta_cli
 from tests.workers import In, Out, limited_task, sleep_task
 
 
@@ -34,14 +32,16 @@ def test_task_decorator_builds_a_definition_with_defaults():
     assert sleep_task.executor is Executor.ASYNCIO
     assert sleep_task.input_model is In
     assert sleep_task.output_model is Out
-    assert sleep_task.policy == Policy(attempt_timeout_s=30)
-    assert sleep_task.policy.max_attempts == 3
-    assert sleep_task.policy.backoff == Backoff(1.0, 2.0, 3600.0)
+    assert sleep_task.max_concurrency is sleep_task.max_concurrency_per_key is None
 
 
-def test_timedelta_timeouts_are_normalized_to_seconds():
-    definition = task("t", input=In, attempt_timeout=timedelta(minutes=2))(sleep_task.handler)  # type: ignore[arg-type]
-    assert definition.policy.attempt_timeout_s == 120.0
+@pytest.mark.parametrize("name", ["retries", "max_attempts", "attempt_timeout", "backoff"])
+def test_a_definition_takes_no_retry_rules(name):
+    """The place that enqueues knows what a repetition costs; the task only names final errors."""
+    with pytest.raises(TypeError, match=name):
+        task("t", input=In, **{name: 1})
+    with pytest.raises(TypeError, match=name):
+        process_task("p", ["/bin/true"], input=In, **{name: 1})
 
 
 def test_process_task_carries_argv_and_sandbox():
@@ -52,44 +52,10 @@ def test_process_task_carries_argv_and_sandbox():
     assert definition.handler is None
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {"max_attempts": 0},
-        {"attempt_timeout_s": 0},
-        {"attempt_timeout_s": float("inf")},
-        {"attempt_timeout_s": 31 * 86400},
-        {"max_concurrency": 0},
-        {"max_concurrency_per_key": -1},
-    ],
-)
-def test_invalid_policy_numbers_are_rejected(kwargs):
+@pytest.mark.parametrize("kwargs", [{"max_concurrency": 0}, {"max_concurrency_per_key": -1}])
+def test_invalid_limits_are_rejected(kwargs):
     with pytest.raises(ValueError, match="must be"):
-        Policy(**kwargs)
-
-
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {"base_s": -1},
-        {"factor": 0.5},
-        {"factor": 11},
-        {"cap_s": float("nan")},
-        {"base_s": 10, "cap_s": 5},
-        {"base_s": 40 * 86400, "cap_s": 40 * 86400},
-    ],
-)
-def test_invalid_backoff_numbers_are_rejected(kwargs):
-    with pytest.raises(ValueError, match="backoff"):
-        Backoff(**kwargs)
-
-
-def test_backoff_delay_bounds_follow_the_formula_and_the_cap():
-    backoff = Backoff(base_s=1.0, factor=2.0, cap_s=5.0)
-    assert delay_bounds(backoff, 1) == (0.5, 1.0)
-    assert delay_bounds(backoff, 3) == (2.0, 4.0)
-    assert delay_bounds(backoff, 4) == (2.5, 5.0)
-    assert delay_bounds(backoff, 1000) == (2.5, 5.0)
+        task("t", input=In, **kwargs)(sleep_task.handler)
 
 
 def test_sandbox_rejects_reserved_env_relative_binds_and_non_positive_limits():
@@ -105,7 +71,7 @@ def test_fingerprint_is_stable_and_changes_with_the_published_fields():
     spec = sleep_task.spec
     assert spec.fingerprint == sleep_task.spec.fingerprint
     assert len(spec.fingerprint) == 64
-    other = TaskTypeSpec(spec.name, spec.executor, spec.input_schema, spec.output_schema, Policy())
+    other = replace(spec, max_concurrency=1)
     assert other.fingerprint != spec.fingerprint
 
 
@@ -150,7 +116,7 @@ async def test_definitions_are_published_atomically(client, conn):
     assert await client.store.get_task_types(conn) == []
 
 
-async def test_worker_start_publishes_schemas_policy_and_limits(client, conn, run_worker):
+async def test_worker_start_publishes_schemas_and_limits(client, conn, run_worker):
     async with run_worker(Worker(client, [sleep_task, limited_task])):
         rows = {row.name: row for row in await client.store.get_task_types(conn)}
     assert set(rows) == {"sleep", "limited"}
@@ -158,8 +124,8 @@ async def test_worker_start_publishes_schemas_policy_and_limits(client, conn, ru
     assert rows["sleep"].input_schema == sleep_task.spec.input_schema
     assert rows["sleep"].output_schema == sleep_task.spec.output_schema
     assert rows["sleep"].fingerprint == sleep_task.spec.fingerprint
-    assert rows["limited"].policy.max_concurrency == 2
-    assert rows["limited"].policy.max_concurrency_per_key == 1
+    assert rows["limited"].max_concurrency == 2
+    assert rows["limited"].max_concurrency_per_key == 1
 
 
 async def test_same_name_different_fingerprint_last_writer_wins_with_a_warning(
@@ -168,7 +134,7 @@ async def test_same_name_different_fingerprint_last_writer_wins_with_a_warning(
     class Other(BaseModel):
         x: str
 
-    @task("sleep", input=Other, max_attempts=9)
+    @task("sleep", input=Other, max_concurrency=9)
     async def other(ctx: Any, inp: Other) -> None:
         del ctx, inp
 
@@ -180,7 +146,7 @@ async def test_same_name_different_fingerprint_last_writer_wins_with_a_warning(
     row = await client.store.get_task_type(conn, "sleep")
     assert row is not None
     assert row.fingerprint == other.spec.fingerprint
-    assert row.policy.max_attempts == 9
+    assert row.max_concurrency == 9
     assert any("last writer wins" in record.message for record in caplog.records)
 
 
@@ -207,6 +173,10 @@ async def test_republishing_the_same_definition_is_silent(client, run_worker, ca
         {"statement_timeout_s": float("inf")},
         {"connect_timeout_s": 0.2},
         {"server_port": 70000},
+        {"attempt_timeout_s": 0},
+        {"attempt_timeout_s": float("inf")},
+        {"backoff_s": -1},
+        {"backoff_s": 3601},
     ],
 )
 def test_settings_reject_unsafe_values(kwargs):

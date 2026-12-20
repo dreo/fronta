@@ -102,7 +102,7 @@ class Store[TxT](Protocol):
         """Extend the leases that are still valid: token -> whether a cancel request waits."""
 
     async def reap(self, tx: TxT, limit: int = 100) -> list[Applied]:
-        """End attempts whose lease has ended."""
+        """End attempts whose lease has ended as `worker_lost`."""
 
     async def release_orphans(self, tx: TxT, worker: str, live: list[UUID]) -> list[Applied]:
         """Give back up to 256 tasks of this worker that it does not know (a lost claim answer)."""
@@ -114,7 +114,7 @@ class Store[TxT](Protocol):
         """Cancel a queued task at once or flag a running one. None when unknown or terminal."""
 
     async def requeue(self, tx: TxT, task_id: int) -> str:
-        """Queue a failed or cancelled task again; returns its type."""
+        """Queue a failed or cancelled task for exactly one more start; returns its type."""
 
     async def get_task(self, tx: TxT, task_id: int) -> TaskRow | None: ...
 

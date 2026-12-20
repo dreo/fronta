@@ -96,6 +96,7 @@ async def test_dashboard_workflow_in_a_browser(dash):
     assert [t["id"] for t in listing["items"]] == [running]
     newest = (await dash.api.get("/api/v1/tasks", params={"type": "sleep"})).json()
     form_task = newest["items"][0]["id"]
+    assert newest["items"][0]["max_attempts"] == 3
     assert form_task > running  # the task enqueued from the form
     await wait_until(lambda: _state(dash, form_task, "succeeded"), timeout=15)
 
@@ -215,10 +216,12 @@ async def test_keyboard_only_workflow_and_a_small_viewport(dash):
         f"document.querySelector('{DETAIL} span.state').textContent.trim() === 'cancelled'",
         timeout=15000,
     )
+    assert await page.inner_text("[data-testid=task-reason]") == "cancelled"
     # Enqueue from the form by keyboard: nav, type, input, submit.
     await page.locator("nav >> text=Enqueue").focus()
     await page.keyboard.press("Enter")
-    for label in ("Task type", "Priority", "Dedupe key", "Concurrency key", "Input (JSON object)"):
+    labels = ("Task type", "Priority", "Retries", "Dedupe key", "Concurrency key")
+    for label in (*labels, "Input (JSON object)"):
         assert await page.get_by_label(label, exact=True).count() == 1, label
     await page.get_by_label("Task type", exact=True).select_option("sleep")
     await page.get_by_label("Input (JSON object)", exact=True).fill('{"n": 42}')
@@ -263,6 +266,7 @@ async def _cancel(page, running):
         f"document.querySelector('{DETAIL} span.state').textContent.trim() === 'cancelled'",
         timeout=15000,
     )
+    assert await page.inner_text("[data-testid=task-reason]") == "cancelled"
 
 
 async def _enqueue_from_the_form(page):
@@ -272,6 +276,7 @@ async def _enqueue_from_the_form(page):
         "document.querySelector('[data-testid=enqueue-input]').value.includes('\"n\"')"
     )
     await page.fill("[data-testid=enqueue-input]", '{"n": 42}')
+    await page.fill("#enqueue-retries", "2")
     await page.click("button.primary")
     await page.wait_for_function("document.body.innerText.includes('enqueued task')")
     await page.fill("[data-testid=enqueue-input]", "{not json")

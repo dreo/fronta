@@ -13,7 +13,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import BaseModel
 
-from fronta import Client, Settings, State, Worker, task
+from fronta import Client, Reason, Settings, State, Worker, task
 from fronta.model import NewTask
 from fronta.server import create_app
 from fronta.server.service import Service
@@ -112,7 +112,7 @@ async def test_list_task_types_returns_the_published_definitions(api):
     assert row["executor"] == "asyncio"
     assert row["input_schema"]["properties"]["n"]["type"] == "integer"
     assert row["output_schema"]["properties"]["n"]["type"] == "integer"
-    assert row["policy"]["max_attempts"] == 3
+    assert row["max_concurrency"] is row["max_concurrency_per_key"] is None
     assert row["fingerprint"] == sleep_task.spec.fingerprint
 
 
@@ -126,6 +126,7 @@ async def test_enqueue_get_and_cancel_through_rest(client, api):
             "priority": 2,
             "key": "k",
             "concurrency_key": "c",
+            "retries": 2,
         },
     )
     assert created.status_code == 201
@@ -138,7 +139,7 @@ async def test_enqueue_get_and_cancel_through_rest(client, api):
     assert body["priority"] == 2
     assert body["key"] == "k"
     assert body["concurrency_key"] == "c"
-    assert body["max_attempts"] == 3
+    assert (body["attempt"], body["max_attempts"], body["reason"]) == (0, 3, None)
     assert body["token"] is None
     assert body["result"] is None
     duplicate = await api.post("/tasks", json={"type": "sleep", "input": {"n": 6}, "key": "k"})
@@ -149,7 +150,10 @@ async def test_enqueue_get_and_cancel_through_rest(client, api):
     assert cancelled.json() == {"id": task_id, "state": "cancelled"}
     again = await api.post(f"/tasks/{task_id}/cancel")
     assert again.status_code == 409
-    assert (await client.get_task(task_id)).state is State.CANCELLED
+    assert (await api.get(f"/tasks/{task_id}")).json()["reason"] == "cancelled"
+    (summary,) = (await api.get("/tasks")).json()["items"]
+    assert (summary["state"], summary["reason"]) == ("cancelled", "cancelled")
+    assert (await client.get_task(task_id)).reason is Reason.CANCELLED
 
 
 @pytest.mark.usefixtures("published")
@@ -215,9 +219,7 @@ async def _chunks(total, size=65536):
 @pytest.mark.usefixtures("published")
 async def test_list_returns_summaries_with_keyset_pagination_and_filters(client, api, conn):
     ids = [
-        await client.store.enqueue(
-            conn, NewTask("sleep", "{}", sleep_task.policy, key=f"k{i}"), notify=False
-        )
+        await client.store.enqueue(conn, NewTask("sleep", "{}", key=f"k{i}"), notify=False)
         for i in range(7)
     ]
     page = await api.get("/tasks")
@@ -234,7 +236,8 @@ async def test_list_returns_summaries_with_keyset_pagination_and_filters(client,
         "priority",
         "key",
         "attempt",
-        "failures",
+        "max_attempts",
+        "reason",
         "created_at",
         "run_at",
     }
@@ -299,7 +302,7 @@ async def test_mcp_tools_mirror_the_rest_operations(client, server):
         assert not types.is_error
         assert types.structured_content["result"][0]["name"] == "sleep"
         created = await session.call_tool(
-            "enqueue", {"type": "sleep", "input": {"n": 1}, "key": "mcp"}
+            "enqueue", {"type": "sleep", "input": {"n": 1}, "key": "mcp", "retries": 1}
         )
         assert not created.is_error
         task_id = created.structured_content["id"]
@@ -310,6 +313,7 @@ async def test_mcp_tools_mirror_the_rest_operations(client, server):
         got = await session.call_tool("get_task", {"id": task_id})
         assert got.structured_content["state"] == "queued"
         assert got.structured_content["input"] == {"n": 1}
+        assert got.structured_content["max_attempts"] == 2
         listed = await session.call_tool("list_tasks", {"state": "queued"})
         assert [t["id"] for t in listed.structured_content["items"]] == [task_id]
         clamped = await session.call_tool("list_tasks", {"state": "queued", "limit": 0})
@@ -317,6 +321,10 @@ async def test_mcp_tools_mirror_the_rest_operations(client, server):
         assert clamped.structured_content["next"] == task_id
         cancelled = await session.call_tool("cancel", {"id": task_id})
         assert cancelled.structured_content == {"id": task_id, "state": "cancelled"}
+        got = await session.call_tool("get_task", {"id": task_id})
+        assert got.structured_content["reason"] == "cancelled"
+        listed = await session.call_tool("list_tasks", {})
+        assert listed.structured_content["items"][0]["reason"] == "cancelled"
         for name, args, text in [
             ("cancel", {"id": task_id}, "NotCancellable"),
             ("cancel", {"id": 424242}, "TaskNotFound"),
@@ -325,6 +333,8 @@ async def test_mcp_tools_mirror_the_rest_operations(client, server):
             ("enqueue", {"type": "bad\x00name", "input": {}}, "InvalidInput"),
             ("enqueue", {"type": "é" * 128, "input": {}}, "InvalidInput"),
             ("enqueue", {"type": "sleep", "input": {}, "priority": True}, "integer"),
+            ("enqueue", {"type": "sleep", "input": {}, "retries": True}, "integer"),
+            ("enqueue", {"type": "sleep", "input": {}, "retries": -1}, "InvalidInput"),
             ("enqueue", {"type": "sleep", "input": {"n": "x"}}, "InvalidInput"),
             ("enqueue", {"type": "sleep", "input": {}, "priority": 2**31}, "InvalidInput"),
             ("enqueue", {"type": "sleep", "input": {}, "key": "a\x00b"}, "InvalidInput"),
@@ -411,6 +421,9 @@ async def test_invalid_arguments_are_422_and_insert_nothing(api, conn):
         {"type": "sleep", "input": {}, "priority": True},
         {"type": "sleep", "input": {}, "priority": "1"},
         {"type": "sleep", "input": {}, "priority": 2**31},
+        {"type": "sleep", "input": {}, "retries": True},
+        {"type": "sleep", "input": {}, "retries": -1},
+        {"type": "sleep", "input": {}, "retries": 2**31 - 1},
         {"type": "sleep", "input": {}, "priority": -(2**31) - 1},
         {"type": "sleep", "input": {}, "key": "a\x00b"},
         {"type": "sleep", "input": {}, "concurrency_key": "\udcff"},

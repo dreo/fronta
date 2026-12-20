@@ -11,9 +11,8 @@ from tests.conftest import FAST, wait_until
 from tests.workers import sleep_task
 
 INSERT = """
-INSERT INTO fronta.tasks (type, state, input, max_attempts, attempt_timeout_s, backoff_base_s,
-    backoff_factor, backoff_cap_s, finished_at)
-SELECT 'sleep', %(state)s, '{}', 1, 1, 1, 2, 10, now() - make_interval(secs => %(age_s)s)
+INSERT INTO fronta.tasks (type, state, input, max_attempts, finished_at)
+SELECT 'sleep', %(state)s, '{}', 1, now() - make_interval(secs => %(age_s)s)
 FROM generate_series(1, %(n)s)
 """
 

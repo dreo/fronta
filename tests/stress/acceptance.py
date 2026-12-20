@@ -79,7 +79,8 @@ async def renewals(conn, dsn, duration):
     assert batches
     assert max(b["requested"] for b in batches) == 1000
     assert not reaped
-    assert await scalar(conn, "SELECT max(failures) FROM fronta.tasks") == 0
+    # The end of the run stops the tasks that still run; nothing else may stop one.
+    assert await scalar(conn, "SELECT count(*) FROM fronta.tasks WHERE reason <> 'shutdown'") == 0
     return {"duration_s": duration, "batches": batches, "samples": samples, "reaped": reaped}
 
 
@@ -137,7 +138,7 @@ async def contention(conn, dsn, duration):
             await asyncio.sleep(1)
     after = await db_snapshot(conn)
     assert after["database"]["deadlocks"] == before["database"]["deadlocks"]
-    assert await scalar(conn, "SELECT max(failures) FROM fronta.tasks") == 0
+    assert await scalar(conn, "SELECT count(*) FROM fronta.tasks WHERE reason <> 'shutdown'") == 0
     assert not any(active.values())
     assert all(peaks[d.name] == 8 for d in definitions)
     return {

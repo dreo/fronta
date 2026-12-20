@@ -7,7 +7,7 @@ import psycopg
 import pytest
 
 from fronta import State, postgres
-from fronta.model import NewTask, Policy
+from fronta.model import NewTask
 from tests.test_feed import (
     backlog,
     pending_marker,
@@ -23,14 +23,14 @@ async def replacement(client, conn, mode):
     await client.store._register(conn, "workflow", ["queued"], ["replacement"], mode != "off")
     if mode == "complete":
         await register(client, states=[State.QUEUED], types=["replacement"])
-    return await client.store.enqueue(conn, NewTask("replacement", "{}", Policy()), notify=False)
+    return await client.store.enqueue(conn, NewTask("replacement", "{}"), notify=False)
 
 
 @pytest.mark.parametrize("backfill", [False, True])
 @pytest.mark.parametrize("mode", ["off", "pending", "complete"])
 async def test_open_feed_never_attaches_to_a_recreated_name(client, conn, backfill, mode):
     async with client.subscribe("workflow", states=[State.QUEUED], backfill=backfill) as old:
-        first = await client.store.enqueue(conn, NewTask("original", "{}", Policy()), notify=False)
+        first = await client.store.enqueue(conn, NewTask("original", "{}"), notify=False)
         batch = await pull(old)
         assert [e.id for e in batch.events] == [first]
         await batch.ack()
@@ -68,7 +68,7 @@ async def test_filter_updates_and_backfill_completion_preserve_generation(client
         assert await pending_marker(conn) is None
         await register(client, states=[State.QUEUED], types=["updated"])
         assert await subscription_generation(conn) == generation
-        task_id = await client.store.enqueue(conn, NewTask("updated", "{}", Policy()), notify=False)
+        task_id = await client.store.enqueue(conn, NewTask("updated", "{}"), notify=False)
         batch = await pull(feed)
         assert [e.id for e in batch.events] == [task_id]
         await batch.ack()

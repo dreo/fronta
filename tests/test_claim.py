@@ -9,8 +9,8 @@ from datetime import UTC, datetime, timedelta
 import psycopg
 import pytest
 
-from fronta import Client, Settings, State, Worker, codec
-from fronta.model import NewTask, Policy
+from fronta import Client, Reason, Settings, State, Worker, codec
+from fronta.model import NewTask
 from tests import workers
 from tests.conftest import FAST, running_all, settle, wait_until
 from tests.workers import In, fail_task, limited_task, sleep_task
@@ -52,26 +52,38 @@ async def test_only_accepted_types_are_claimed(client, conn):
 
 
 async def test_only_published_types_are_claimed(client, conn):
-    await client.store.enqueue(conn, NewTask("unpublished", "{}", Policy()), notify=False)
+    await client.store.enqueue(conn, NewTask("unpublished", "{}"), notify=False)
     assert await claim(client, conn, "unpublished") is None
     await client.store.publish_types(conn, [sleep_task.spec])
-    await client.store.enqueue(conn, NewTask("sleep", "{}", Policy()), notify=False)
+    await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
     assert (await claim(client, conn, "unpublished", "sleep")).type == "sleep"
 
 
 async def test_claim_issues_a_fresh_token_and_increments_attempt(client, conn):
     await publish(client, conn, sleep_task)
-    await client.enqueue(sleep_task, In())
+    await client.enqueue(sleep_task, In(), retries=1)
     first = await claim(client, conn, "sleep")
     assert first.state is State.RUNNING
     assert first.attempt == 1
     assert first.token is not None
     assert first.lease_until is not None
     assert first.worker == "w"
-    assert await settle(client, conn, first, "release") is State.QUEUED
+    assert await settle(client, conn, first, Reason.SHUTDOWN) is State.QUEUED
     second = await claim(client, conn, "sleep")
     assert second.attempt == 2
     assert second.token != first.token
+
+
+async def test_a_released_task_gets_its_attempt_and_its_place_back(client, conn):
+    await publish(client, conn, sleep_task)
+    first = await client.enqueue(sleep_task, In())
+    second = await client.enqueue(sleep_task, In())
+    before = await client.get_task(first)
+    assert await settle(client, conn, await claim(client, conn, "sleep"), "release") is State.QUEUED
+    after = await client.get_task(first)
+    assert (after.attempt, after.started_at, after.reason) == (0, None, None)
+    assert after.run_at == before.run_at
+    assert [(await claim(client, conn, "sleep")).id for _ in range(2)] == [first, second]
 
 
 async def test_a_rolled_back_claim_leaves_no_trace(client, conn, dsn):
@@ -107,7 +119,7 @@ async def test_twenty_workers_hundred_jobs_all_succeed_exactly_once_without_over
     ids = [
         await client.store.enqueue(
             conn,
-            NewTask("sleep", f'{{"n": {i}, "sleep_s": 0.05}}', sleep_task.policy),
+            NewTask("sleep", f'{{"n": {i}, "sleep_s": 0.05}}'),
             notify=False,
         )
         for i in range(100)
@@ -115,7 +127,7 @@ async def test_twenty_workers_hundred_jobs_all_succeed_exactly_once_without_over
     async with running_all(fleet):
         await wait_until(lambda: _all_in(conn, ids, State.SUCCEEDED), timeout=60)
     cur = await conn.execute(
-        "SELECT count(*) FILTER (WHERE attempt = 1 AND failures = 0) FROM fronta.tasks"
+        "SELECT count(*) FILTER (WHERE attempt = 1 AND reason IS NULL) FROM fronta.tasks"
     )
     assert (await cur.fetchone())[0] == 100
     seen = [i.task_id for i in workers.INTERVALS]
@@ -144,9 +156,7 @@ async def batch_claims(client, conn, count=16, types=None):
 async def batch_seed(client, conn, definition=sleep_task, count=16):
     await client.store.publish_types(conn, [definition.spec])
     return [
-        await client.store.enqueue(
-            conn, NewTask(definition.name, "{}", Policy(max_attempts=2)), notify=False
-        )
+        await client.store.enqueue(conn, NewTask(definition.name, "{}", retries=1), notify=False)
         for _ in range(count)
     ]
 
@@ -169,7 +179,7 @@ async def test_multiple_types_merge_global_order_and_skip_locked_heads(
     due = datetime.now(UTC) - timedelta(seconds=1)
     ids = [
         await client.store.enqueue(
-            conn, NewTask(ty, "{}", Policy(), priority=priority, run_at=due), notify=False
+            conn, NewTask(ty, "{}", priority=priority, run_at=due), notify=False
         )
         for ty, priority in zip(["sleep", "limited", "sleep", "limited"], priorities, strict=True)
     ]
@@ -188,7 +198,7 @@ async def test_claim_byte_budget_admits_at_least_one_and_bounds_large_batches(cl
     try:
         payload = codec.encode({"n": 1, "data": secrets.token_hex(100 * 1024)})
         for _ in range(32):
-            await client.store.enqueue(conn, NewTask("sleep", payload, Policy()), notify=False)
+            await client.store.enqueue(conn, NewTask("sleep", payload), notify=False)
         rows = await client.store.claim(
             conn, types=["sleep"], worker="bytes", lease_s=30, count=256
         )
@@ -205,7 +215,7 @@ async def test_claim_byte_budget_admits_at_least_one_and_bounds_large_batches(cl
         await conn.execute("TRUNCATE fronta.tasks")
         task_id = await client.store.enqueue(
             conn,
-            NewTask("sleep", codec.encode({"data": "x" * (9 * 1024 * 1024)}), Policy()),
+            NewTask("sleep", codec.encode({"data": "x" * (9 * 1024 * 1024)})),
             notify=False,
         )
         rows = await client.store.claim(
@@ -244,25 +254,23 @@ async def test_a_claim_never_locks_rows_of_a_type_it_does_not_accept(client, con
     """Locked rows are invisible to other claims: they would look like an empty queue there."""
     await publish(client, conn, sleep_task, fail_task, limited_task)
     for _ in range(5):
-        await client.store.enqueue(
-            conn, NewTask("limited", "{}", Policy(), priority=10), notify=False
-        )
+        await client.store.enqueue(conn, NewTask("limited", "{}", priority=10), notify=False)
     for name in accepted:
-        await client.store.enqueue(conn, NewTask(name, "{}", Policy()), notify=False)
+        await client.store.enqueue(conn, NewTask(name, "{}"), notify=False)
     args = {"lease_s": 30, "count": 10}
     async with await psycopg.AsyncConnection.connect(dsn) as busy:
         rows = await client.store.claim(busy, types=accepted, worker="one", **args)
         assert sorted(r.type for r in rows) == sorted(accepted)
         # `busy` still holds its locks: its transaction is open.
         other = await client.store.claim(conn, types=["limited"], worker="two", **args)
-        assert len(other) == limited_task.policy.max_concurrency
+        assert len(other) == limited_task.max_concurrency
 
 
 async def test_workers_that_share_types_do_not_hide_rows_from_each_other(client, conn, dsn):
     """An idle foreign type must not make a claim lock more rows than it takes."""
     await publish(client, conn, sleep_task, fail_task, limited_task)  # `limited` has no task
     for name in ("sleep", "fail"):
-        await client.store.enqueue(conn, NewTask(name, "{}", Policy()), notify=False)
+        await client.store.enqueue(conn, NewTask(name, "{}"), notify=False)
     args = {"types": ["sleep", "fail"], "lease_s": 30, "count": 1}
     async with await psycopg.AsyncConnection.connect(dsn) as busy:
         [first] = await client.store.claim(busy, worker="one", **args)

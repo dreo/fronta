@@ -10,7 +10,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from fronta import State, Worker, postgres, task
+from fronta import State, Worker, task
 from tests.conftest import wait_until
 
 
@@ -23,13 +23,13 @@ class ThingV2(BaseModel):
     b: str  # a new required field: incompatible with v1 inputs
 
 
-@task("thing", input=ThingV1, attempt_timeout=30)
+@task("thing", input=ThingV1)
 async def thing_v1(ctx: Any, inp: ThingV1) -> dict[str, Any]:
     del ctx
     return {"v": 1, "a": inp.a}
 
 
-@task("thing_v2", input=ThingV2, attempt_timeout=30, max_concurrency=3)
+@task("thing_v2", input=ThingV2, max_concurrency=3)
 async def thing_v2(ctx: Any, inp: ThingV2) -> dict[str, Any]:
     del ctx
     return {"v": 2, "a": inp.a, "b": inp.b}
@@ -69,7 +69,7 @@ async def test_versioned_names_route_each_input_to_a_capable_worker(client, conn
         pass
     published = {row.name: row for row in await client.store.get_task_types(conn)}
     assert published["thing_v2"].fingerprint == thing_v2.spec.fingerprint
-    assert published["thing_v2"].policy.max_concurrency == 3
+    assert published["thing_v2"].max_concurrency == 3
     assert published["thing_v2"].input_schema["required"] == ["a", "b"]
 
 
@@ -84,36 +84,3 @@ async def test_dedupe_and_concurrency_keys_are_scoped_by_name(client, conn):
     assert await client.enqueue(thing_v2, ThingV2(a=2, b="y"), key="k") == second
     cur = await conn.execute("SELECT count(*) FROM fronta.tasks WHERE state = %s", (State.QUEUED,))
     assert (await cur.fetchone())[0] == 2
-
-
-async def test_backfill_after_upgrade_preserves_history_and_live_events(client, conn, run_worker):
-    async with run_worker(Worker(client, [thing_v1])):
-        old = [await client.enqueue(thing_v1, ThingV1(a=i)) for i in range(8)]
-        await wait_until(lambda: _all_succeeded(conn, old))
-    # Upgrade with workers stopped, then reconcile retained history and new completions.
-    await conn.execute(
-        "ALTER TABLE fronta.subscriptions DROP COLUMN backfill, DROP COLUMN generation"
-    )
-    try:
-        await postgres.init_schema(conn)
-        await postgres.init_schema(conn)
-        async with run_worker(Worker(client, [thing_v1])):
-            async with client.subscribe("upgraded", backfill=True) as feed:
-                new = [await client.enqueue(thing_v1, ThingV1(a=i)) for i in range(8, 16)]
-                await wait_until(lambda: _all_succeeded(conn, new))
-                received = set()
-                while received != set(old + new):
-                    batch = await anext(feed)
-                    received.update(e.id for e in batch.events)
-                    assert all(e.state is State.SUCCEEDED and e.attempt == 1 for e in batch.events)
-                    await batch.ack()
-                assert (await client.store.stats(conn))["subscriptions"][0][
-                    "backfill_pending"
-                ] is False
-            assert (
-                await (
-                    await conn.execute("SELECT value FROM fronta.meta WHERE key='schema_version'")
-                ).fetchone()
-            )[0] == str(postgres.SCHEMA_VERSION)
-    finally:
-        await postgres.init_schema(conn)

@@ -24,8 +24,7 @@ import threading
 import time
 from collections import deque
 from contextlib import AbstractAsyncContextManager
-from enum import StrEnum
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from fronta import codec, sandbox
 from fronta.cleanup import finish_cleanup
@@ -38,7 +37,7 @@ from fronta.errors import (
     ResultSerializationError,
 )
 from fronta.executors import AsyncioExecution, Execution, ProcessExecution, ProcessFailed
-from fronta.model import Applied, Completion, Hint, State
+from fronta.model import Completion, Hint, Reason, State
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -47,7 +46,7 @@ if TYPE_CHECKING:
     from fronta.client import Client
     from fronta.config import Settings
     from fronta.definitions import TaskDefinition
-    from fronta.model import JSON, CompletionKind, TaskRow
+    from fronta.model import JSON, Applied, TaskRow
 
 log = logging.getLogger("fronta.worker")
 
@@ -61,14 +60,11 @@ of an unexpected error: the worker shut down in order and leaves the restart to 
 _TRANSITION_RETRY_S = 1.0
 _TRANSITION_RETRY_MAX_S = 10.0
 _WATCHDOG_TICK_S = 0.5
-_FINAL_ERRORS = (NonRetryableError, InputValidationError, ResultSerializationError)
-
-
-class Cause(StrEnum):
-    TIMEOUT = "timeout"
-    CANCEL = "cancel"
-    SHUTDOWN = "shutdown"
-    LOST = "lost"
+_FINAL_ERRORS = {
+    NonRetryableError: Reason.NON_RETRYABLE,
+    InputValidationError: Reason.INVALID_INPUT,
+    ResultSerializationError: Reason.INVALID_RESULT,
+}
 
 
 class TaskLogAdapter(logging.LoggerAdapter[logging.Logger]):
@@ -110,7 +106,7 @@ class TaskContext[StateT]:
         async with store.short() as tx:
             stored = await store.set_progress(tx, self.task_id, self._attempt.token, encoded)
         if not stored:
-            self._attempt.stop(Cause.LOST)
+            self._attempt.stop(Reason.WORKER_LOST)
 
 
 class Attempt:
@@ -123,7 +119,7 @@ class Attempt:
         self.row = row
         assert row.token is not None  # noqa: S101  # a claimed row always carries a token
         self.token = row.token
-        self.cause: Cause | None = None
+        self.cause: Reason | None = None  # why this worker stops it
         self._stop_event = asyncio.Event()
         self._settled = False  # the final transition is done: heartbeats must end
         # Monotonic time before the claim was issued: a conservative bound on the lease's age.
@@ -150,11 +146,14 @@ class Attempt:
             )
         return AsyncioExecution(definition, self.row, self.ctx, settings.result_cap)
 
-    def stop(self, cause: Cause) -> None:
-        """Record the cause (first one wins) and ask the attempt to end."""
+    def stop(self, cause: Reason) -> None:
+        """Record the cause (first one wins) and ask the attempt to end.
+
+        `WORKER_LOST`: the lease is gone, so the row belongs to the reaper or to a new attempt.
+        """
         if self.cause is None:
             self.cause = cause
-            if cause is Cause.CANCEL:
+            if cause is Reason.CANCELLED:
                 self.ctx.cancelled.set()
             self._stop_event.set()
 
@@ -166,24 +165,24 @@ class Attempt:
             self._settled = True
 
     async def _fresh_lease(self) -> bool:
-        """A claim dispatched late may hold a partly consumed lease: renew it before running.
+        """The last check before the handler starts; False means that nothing may run.
 
-        False means nothing may run: the lease is gone (the reaper owns the row now) or the
-        database could not confirm it, in which case the row is released without a charge.
+        A claim dispatched late may hold a partly consumed lease: renew it first. If the lease is
+        gone, the reaper owns the row now. If the database cannot confirm it, or the attempt was
+        stopped meanwhile, the row goes back and no attempt is used.
         """
-        settings = self.worker.settings
         delayed = time.monotonic() - self.claimed_at
-        if delayed <= settings.heartbeat_s:
-            return True
-        self.ctx.log.warning("dispatched %.1fs after the claim; renewing the lease first", delayed)
-        confirmed = await self.worker._renew_attempts([self])
-        if self.cause is Cause.LOST:
+        confirmed = True
+        if delayed > self.worker.settings.heartbeat_s:
+            self.ctx.log.warning("dispatched %.1fs after the claim; renewing the lease", delayed)
+            confirmed = await self.worker._renew_attempts([self])
+        if self.cause is Reason.WORKER_LOST:
             self.ctx.log.warning("lease lost before the attempt started; nothing runs")
             return False
-        if not confirmed:
-            await self._complete("release")
-            return False
-        return True
+        if confirmed and self.cause is None:
+            return True
+        await self._complete("release")
+        return False
 
     async def _run_execution(self) -> None:  # one settlement protocol
         settings = self.worker.settings
@@ -192,13 +191,13 @@ class Attempt:
         try:
             await asyncio.wait(
                 {runner, stop},
-                timeout=self.row.attempt_timeout_s,
+                timeout=settings.attempt_timeout_s,
                 return_when=asyncio.FIRST_COMPLETED,
             )
             stopped = not runner.done()
             if stopped:
                 if self.cause is None:
-                    self.cause = Cause.TIMEOUT
+                    self.cause = Reason.TIMEOUT
                 self.ctx.log.info("stopping attempt: %s", self.cause)
                 await self._stop_execution()
                 await asyncio.wait({runner}, timeout=settings.grace_s)
@@ -266,26 +265,21 @@ class Attempt:
 
     async def _finish_completed(self, runner: asyncio.Task[str]) -> None:
         """The execution ended on its own: its result or exception is the outcome."""
-        if self.cause is Cause.LOST:
+        if self.cause is Reason.WORKER_LOST:
             self.ctx.log.warning("token lost; outcome discarded")
             return
         exc = None if runner.cancelled() else runner.exception()
         if exc is None and not runner.cancelled():
-            result = runner.result()
-            await self._complete("succeed", result)
-        elif isinstance(exc, _FINAL_ERRORS):
-            error = self._error_json(exc)
-            await self._complete("fail_final", error)
+            await self._complete("succeed", data=runner.result())
+            return
+        if exc is None:
+            error = codec.encode({"type": "CancelledError", "message": "handler cancelled itself"})
+        elif isinstance(exc, ProcessFailed):
+            error = self._metadata_json(exc.metadata)
         else:
-            if isinstance(exc, ProcessFailed):
-                failure = self._metadata_json(exc.metadata)
-            elif exc is None:
-                failure = codec.encode(
-                    {"type": "CancelledError", "message": "handler cancelled itself"}
-                )
-            else:
-                failure = self._error_json(exc)
-            await self._complete("fail", failure)
+            error = self._error_json(exc)
+        final = (reason for kind, reason in _FINAL_ERRORS.items() if isinstance(exc, kind))
+        await self._complete("fail", next(final, Reason.ERROR), error)
 
     def _error_json(self, exc: BaseException) -> str:
         try:
@@ -311,28 +305,30 @@ class Attempt:
         """A stop was issued: the recorded cause is the outcome; the runner is only logged."""
         if runner.done() and not runner.cancelled() and runner.exception() is not None:
             self.ctx.log.info("runner ended after the stop: %r", runner.exception())
-        if self.cause is Cause.TIMEOUT:
-            metadata = {
-                "type": "AttemptTimeout",
-                "message": f"attempt exceeded {self.row.attempt_timeout_s} s",
-            }
-            timeout_error = codec.encode(metadata)
-            await self._complete("fail", timeout_error)
-        elif self.cause is Cause.CANCEL:
-            await self._complete("cancel")
-        elif self.cause is Cause.SHUTDOWN:
-            await self._complete("release")
-        else:
+        error = None
+        if self.cause is Reason.WORKER_LOST:
             self.ctx.log.warning("token lost; outcome discarded")
+            return
+        if self.cause is Reason.TIMEOUT:
+            timeout = self.worker.settings.attempt_timeout_s
+            error = codec.encode({"message": f"attempt exceeded {timeout} s"})
+        elif self.cause is Reason.SHUTDOWN:
+            error = codec.encode({"message": "the worker shut down during the attempt"})
+        await self._complete("fail", self.cause, error)
 
-    async def _complete(self, kind: CompletionKind, data: str | None = None) -> None:
+    async def _complete(
+        self,
+        kind: Literal["succeed", "fail", "release"],
+        reason: Reason | None = None,
+        data: str | None = None,
+    ) -> None:
         outcome = await self.worker._completions.complete(
-            Completion(self.row.id, self.token, kind, data)
+            Completion(self.row.id, self.token, kind, reason, data)
         )
         if outcome is None:
-            self.ctx.log.warning("%s rejected: token no longer valid", kind)
+            self.ctx.log.warning("%s rejected: token no longer valid", reason or kind)
         else:
-            self.ctx.log.info("%s -> %s", kind, outcome)
+            self.ctx.log.info("%s -> %s", reason or kind, outcome)
 
 
 class _Completions:
@@ -583,7 +579,7 @@ class Worker[StateT]:
             )
             await self._wait_all(pending, settings.grace_s, stop_on_immediate=True)
         for attempt in list(self.attempts.values()):
-            attempt.stop(Cause.SHUTDOWN)
+            attempt.stop(Reason.SHUTDOWN)
         pending = {a.task for a in self.attempts.values() if a.task is not None}
         if not pending:
             return
@@ -738,7 +734,7 @@ class Worker[StateT]:
                     await asyncio.wait_for((abort or asyncio.Event()).wait(), delay)
                 delay = min(delay * 2, _TRANSITION_RETRY_MAX_S)
             except store.ERRORS:
-                log.exception("%s failed permanently; the reaper will requeue", what)
+                log.exception("%s failed permanently; left to the reaper", what)
                 return None
             else:
                 self.client._announce(applied)
@@ -797,8 +793,8 @@ class Worker[StateT]:
         for attempt in attempts:
             if started - attempt._renewed_at >= settings.lease_s:
                 attempt.ctx.log.warning("lease lost: no confirmed renewal before the deadline")
-                attempt.stop(Cause.LOST)
-            elif not attempt._settled and attempt.cause is not Cause.LOST:
+                attempt.stop(Reason.WORKER_LOST)
+            elif not attempt._settled and attempt.cause is not Reason.WORKER_LOST:
                 live.append(attempt)
         attempts = live
         if not attempts:
@@ -818,11 +814,11 @@ class Worker[StateT]:
         for attempt in attempts:
             if attempt.token not in renewed:
                 attempt.ctx.log.warning("heartbeat rejected: lease lost")
-                attempt.stop(Cause.LOST)
+                attempt.stop(Reason.WORKER_LOST)
             else:
                 attempt._renewed_at = started
                 if renewed[attempt.token]:
-                    attempt.stop(Cause.CANCEL)
+                    attempt.stop(Reason.CANCELLED)
         return True
 
     async def _renewals(self) -> None:
@@ -835,7 +831,7 @@ class Worker[StateT]:
                 a
                 for a in self.attempts.values()
                 if not a._settled
-                and a.cause is not Cause.LOST
+                and a.cause is not Reason.WORKER_LOST
                 and (a._renew_requested or started - a._renewed_at >= interval)
             ]
             for attempt in due:
@@ -844,7 +840,7 @@ class Worker[StateT]:
                 await self._renew_attempts(due[offset : offset + 1000])
                 for attempt in self.attempts.values():
                     if time.monotonic() - attempt._renewed_at >= self.settings.lease_s:
-                        attempt.stop(Cause.LOST)
+                        attempt.stop(Reason.WORKER_LOST)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(
                     self._renew_now.wait(), max(0, interval - (time.monotonic() - started))

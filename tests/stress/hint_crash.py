@@ -86,12 +86,12 @@ async def measure(conn, dsn, _unused):
                     await batch.ack()
             tasks = await rows(
                 conn,
-                "SELECT id,type,state,attempt,failures,result,"
+                "SELECT id,type,state,attempt,reason,result,"
                 "extract(epoch FROM started_at-created_at) delay_s FROM fronta.tasks ORDER BY id",
             )
             assert len(tasks) == 2
             assert all(
-                r["state"] == "succeeded" and r["attempt"] == 1 and r["failures"] == 0
+                r["state"] == "succeeded" and r["attempt"] == 1 and r["reason"] is None
                 for r in tasks
             )
             assert tasks[0]["id"] == task_id

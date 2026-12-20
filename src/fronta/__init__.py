@@ -27,9 +27,8 @@ from fronta.errors import (
     UnknownTaskType,
 )
 from fronta.model import (
-    Backoff,
     Executor,
-    Policy,
+    Reason,
     Sandbox,
     State,
     TaskEvent,
@@ -42,7 +41,6 @@ from fronta.worker import Worker
 __version__: str = version("fronta")
 
 __all__ = [
-    "Backoff",
     "Batch",
     "Client",
     "ConfigurationError",
@@ -56,9 +54,9 @@ __all__ = [
     "NotCancellable",
     "NotRequeueable",
     "PayloadTooLarge",
-    "Policy",
     "ProcessTaskDefinition",
     "ProgressTooLarge",
+    "Reason",
     "ResultSerializationError",
     "Sandbox",
     "SandboxError",

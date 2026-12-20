@@ -26,7 +26,7 @@ import pytest_asyncio
 import uvicorn
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-from fronta import Client, Settings, State, Worker, sandbox
+from fronta import Client, Reason, Settings, State, Worker, sandbox
 from fronta.model import Completion
 
 if TYPE_CHECKING:
@@ -45,13 +45,9 @@ FAST = {
     "statement_timeout_s": 10.0,
     "connect_timeout_s": 5.0,
     "purge_interval_s": 3600.0,
+    "attempt_timeout_s": 30.0,
+    "backoff_s": 0.1,
 }
-
-
-def delay_bounds(backoff, retry: int) -> tuple[float, float]:
-    """Inclusive `[min, max]` delay of retry `retry` (1-based), as the SQL computes it."""
-    nominal = min(backoff.cap_s, backoff.base_s * backoff.factor ** min(retry - 1, 64))
-    return nominal / 2, nominal
 
 
 def _require_dsn() -> str:
@@ -107,9 +103,16 @@ async def conn(dsn: str) -> AsyncIterator[psycopg.AsyncConnection[Any]]:
         yield c
 
 
-async def settle(client, conn, row, kind, data=None) -> State | None:
+def completion(row, outcome, data=None) -> Completion:
+    """What a worker reports for `row`: `outcome` is "succeed", "release" or a `Reason`."""
+    if isinstance(outcome, Reason):
+        return Completion(row.id, row.token, "fail", outcome, data)
+    return Completion(row.id, row.token, outcome, data=data)
+
+
+async def settle(client, conn, row, outcome, data=None) -> State | None:
     """End one attempt as its worker would; None: the write came too late."""
-    applied = await client.store.complete(conn, [Completion(row.id, row.token, kind, data)])
+    applied = await client.store.complete(conn, [completion(row, outcome, data)])
     return applied[0].state if applied else None
 
 

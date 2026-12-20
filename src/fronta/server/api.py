@@ -9,8 +9,8 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 
-from fronta.model import JSON, MAX_PRIORITY, MIN_PRIORITY, State
-from fronta.server.service import Service, task_to_dict, task_type_to_dict
+from fronta.model import JSON, MAX_PRIORITY, MAX_RETRIES, MIN_PRIORITY, State
+from fronta.server.service import Service, task_to_dict
 
 
 def get_service(request: Request) -> Service:
@@ -44,6 +44,7 @@ router = APIRouter(prefix="/api/v1", dependencies=[Depends(require_auth)])
 class EnqueueRequest(BaseModel):
     type: str = Field(min_length=1, max_length=255)
     input: dict[str, Any]
+    retries: int = Field(0, strict=True, ge=0, le=MAX_RETRIES)
     priority: int = Field(0, strict=True, ge=MIN_PRIORITY, le=MAX_PRIORITY)
     run_at: datetime | None = None
     key: str | None = Field(None, min_length=1, max_length=1024)
@@ -55,7 +56,7 @@ class EnqueueRequest(BaseModel):
 async def list_task_types(
     service: Annotated[Service, Depends(get_service)],
 ) -> list[dict[str, Any]]:
-    return [task_type_to_dict(row) for row in await service.list_task_types()]
+    return await service.list_task_types()
 
 
 @router.post("/tasks", status_code=status.HTTP_201_CREATED)
@@ -65,6 +66,7 @@ async def enqueue(
     task_id = await service.enqueue(
         body.type,
         body.input,
+        retries=body.retries,
         priority=body.priority,
         run_at=body.run_at,
         key=body.key,

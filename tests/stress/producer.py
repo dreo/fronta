@@ -37,6 +37,7 @@ async def main():
             task_id = await client.enqueue(
                 tasks[i % len(tasks)],
                 Input(n=i, payload=payload),
+                retries=config.get("retries", 0),
                 concurrency_key=f"k{i % config['keys']}" if config.get("keys") else None,
             )
             if config.get("identity"):

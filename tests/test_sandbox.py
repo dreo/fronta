@@ -12,7 +12,17 @@ import time
 import psycopg
 import pytest
 
-from fronta import Client, Sandbox, SandboxError, Settings, State, Worker, process_task, sandbox
+from fronta import (
+    Client,
+    Reason,
+    Sandbox,
+    SandboxError,
+    Settings,
+    State,
+    Worker,
+    process_task,
+    sandbox,
+)
 from fronta import worker as worker_module
 from fronta.model import NewTask
 from tests.conftest import FAST, leftover_sandboxes, spawn_worker, wait_until, worker_env
@@ -28,15 +38,20 @@ def script(name, body, **kwargs):
     return process_task(name, [SH, "-c", body], input=In, **kwargs)
 
 
-async def run_one(client, run_worker, definition, inp=None):
+def impatient(dsn, **overrides):
+    """A client whose worker stops each attempt after a second."""
+    return Client(settings=Settings(dsn=dsn, **{**FAST, "attempt_timeout_s": 1.0, **overrides}))
+
+
+async def run_one(client, run_worker, definition, inp=None, retries=0):
     async with run_worker(Worker(client, [definition])):
-        task_id = await client.enqueue(definition, inp or In())
+        task_id = await client.enqueue(definition, inp or In(), retries=retries)
         await wait_until(lambda: _terminal(client, task_id), timeout=30)
     return await client.get_task(task_id)
 
 
 def _new_task(definition, inp, **kwargs):
-    return NewTask(definition.name, inp.model_dump_json(), definition.policy, **kwargs)
+    return NewTask(definition.name, inp.model_dump_json(), **kwargs)
 
 
 async def _terminal(client, task_id):
@@ -130,11 +145,11 @@ async def test_boundary_read_only_root_bounded_tmpfs_no_network_no_nested_namesp
 
 
 async def test_exit_zero_is_a_result_and_non_zero_a_retried_failure(client, run_worker):
-    failing = script("failing", "echo partial; echo bad >&2; exit 7", max_attempts=2)
-    row = await run_one(client, run_worker, failing)
+    failing = script("failing", "echo partial; echo bad >&2; exit 7")
+    row = await run_one(client, run_worker, failing, retries=1)
     assert row.state is State.FAILED
     assert row.attempt == 2  # retried once
-    assert row.failures == 2
+    assert row.reason is Reason.ERROR
     assert row.error["type"] == "ProcessFailed"
     assert row.error["exit_code"] == 7
     assert row.error["stdout"] == "partial\n"
@@ -147,7 +162,7 @@ async def test_exit_zero_is_a_result_and_non_zero_a_retried_failure(client, run_
 
 
 async def test_missing_executable_is_a_failed_attempt(client, run_worker):
-    missing = process_task("missing", ["/nonexistent/binary"], input=In, max_attempts=1)
+    missing = process_task("missing", ["/nonexistent/binary"], input=In)
     row = await run_one(client, run_worker, missing)
     assert row.state is State.FAILED
     assert row.error["type"] == "ProcessFailed"
@@ -184,15 +199,12 @@ async def test_memory_cpu_and_pid_limits_are_enforced(client, run_worker):
         "hog",
         "python3 -c 'x = bytearray(300 << 20); print(\"allocated\")'",
         sandbox=Sandbox(memory_bytes=128 << 20),
-        max_attempts=1,
     )
     row = await run_one(client, run_worker, hog)
     assert row.state is State.FAILED
     assert "MemoryError" in row.error["stderr"]
 
-    spinner = script(
-        "spinner", "while :; do :; done", sandbox=Sandbox(cpu_time_s=1), max_attempts=1
-    )
+    spinner = script("spinner", "while :; do :; done", sandbox=Sandbox(cpu_time_s=1))
     started = time.monotonic()
     row = await run_one(client, run_worker, spinner)
     assert row.state is State.FAILED
@@ -203,7 +215,6 @@ async def test_memory_cpu_and_pid_limits_are_enforced(client, run_worker):
         "forker",
         "for i in $(seq 40); do sleep 2 & done; wait; echo forks-done",
         sandbox=Sandbox(max_pids=10),
-        max_attempts=1,
     )
     row = await run_one(client, run_worker, forker)
     assert "Cannot fork" in (row.error or {}).get("stderr", "") + (row.result or {}).get(
@@ -212,9 +223,9 @@ async def test_memory_cpu_and_pid_limits_are_enforced(client, run_worker):
 
 
 async def test_term_ignoring_setsid_tree_is_killed_after_the_grace_period_on_timeout(
-    client, conn, settings, run_worker
+    client, conn, dsn, settings, run_worker
 ):
-    async with run_worker(Worker(client, [hostile_proc])):
+    async with run_worker(Worker(impatient(dsn), [hostile_proc])):
         task_id = await client.store.enqueue(conn, _new_task(hostile_proc, In()), notify=False)
         await wait_until(lambda: _state(client, task_id, State.RUNNING))
         await wait_until(lambda: _marked(task_id), timeout=10)
@@ -223,8 +234,7 @@ async def test_term_ignoring_setsid_tree_is_killed_after_the_grace_period_on_tim
         # The slot was freed only after the sandbox was verified dead.
         assert not marked(task_id)
         assert time.monotonic() - started <= settings.grace_s + settings.kill_timeout_s + 5
-    row = await client.get_task(task_id)
-    assert row.error["type"] == "AttemptTimeout"
+    assert (await client.get_task(task_id)).reason is Reason.TIMEOUT
     assert not marked(task_id)
 
 
@@ -235,7 +245,6 @@ async def test_term_ignoring_tree_is_killed_on_cancel_and_the_task_is_cancelled(
         "stubborn_proc",
         [SH, "-c", "trap '' TERM; setsid sleep 600 & sleep 600"],
         input=In,
-        attempt_timeout=600,
         sandbox=Sandbox(max_pids=20),
     )
     async with run_worker(Worker(client, [stubborn])):
@@ -250,7 +259,7 @@ async def test_term_ignoring_tree_is_killed_on_cancel_and_the_task_is_cancelled(
 async def test_cooperative_process_gets_sigterm_and_exits_in_time(
     client, conn, settings, run_worker
 ):
-    polite = script("polite", "trap 'echo bye; exit 0' TERM; sleep 600 & wait", attempt_timeout=600)
+    polite = script("polite", "trap 'echo bye; exit 0' TERM; sleep 600 & wait")
     async with run_worker(Worker(client, [polite])):
         task_id = await client.store.enqueue(conn, _new_task(polite, In()), notify=False)
         await wait_until(lambda: _state(client, task_id, State.RUNNING))
@@ -322,13 +331,11 @@ async def test_a_stop_during_the_sandbox_spawn_leaves_nothing_behind(
     wrapper = tmp_path / "slow-bwrap"
     wrapper.write_text('#!/bin/sh\nsleep 6\nexec bwrap "$@"\n')
     wrapper.chmod(0o755)
-    slow = Settings(dsn=dsn, **{**FAST, "bwrap_path": str(wrapper)})
-    lazy = script("lazy", "sleep 600", attempt_timeout=1, max_attempts=1)
-    async with run_worker(Worker(Client(settings=slow), [lazy])):
+    lazy = script("lazy", "sleep 600")
+    async with run_worker(Worker(impatient(dsn, bwrap_path=str(wrapper)), [lazy])):
         task_id = await client.store.enqueue(conn, _new_task(lazy, In()), notify=False)
         await wait_until(lambda: _state(client, task_id, State.FAILED), timeout=30)
-    row = await client.get_task(task_id)
-    assert row.error["type"] == "AttemptTimeout"
+    assert (await client.get_task(task_id)).reason is Reason.TIMEOUT
     assert marked(task_id) == []
     assert leftover_sandboxes() == []
 
@@ -341,7 +348,7 @@ async def test_a_failing_graceful_stop_still_ends_in_a_verified_kill(
         raise OSError(msg)
 
     monkeypatch.setattr(sandbox, "signal_marked", broken)
-    stubborn = script("stubborn2", "trap '' TERM; sleep 600", attempt_timeout=600, max_attempts=1)
+    stubborn = script("stubborn2", "trap '' TERM; sleep 600")
     async with run_worker(Worker(client, [stubborn])):
         task_id = await client.store.enqueue(conn, _new_task(stubborn, In()), notify=False)
         await wait_until(lambda: _state(client, task_id, State.RUNNING))
@@ -454,7 +461,7 @@ async def test_a_runner_that_crashes_after_the_spawn_does_not_leak_the_sandbox(
         raise RuntimeError(msg)
 
     monkeypatch.setattr(sandbox.SandboxProcess, "run", crash)
-    sleeper = script("sleeper2", "sleep 600", attempt_timeout=600, max_attempts=1)
+    sleeper = script("sleeper2", "sleep 600")
     async with run_worker(Worker(client, [sleeper])):
         task_id = await client.store.enqueue(conn, _new_task(sleeper, In()), notify=False)
         await wait_until(lambda: _state(client, task_id, State.FAILED), timeout=30)
@@ -491,7 +498,7 @@ async def test_a_crashed_runner_has_its_sandbox_killed_before_the_outcome_is_wri
     monkeypatch.setattr(client.store, "complete", gated_fail)
     monkeypatch.setattr(worker_module, "_TRANSITION_RETRY_S", 0.1)
     monkeypatch.setattr(worker_module, "_TRANSITION_RETRY_MAX_S", 0.1)
-    sleeper = script("sleeper3", "sleep 600", attempt_timeout=600, max_attempts=1)
+    sleeper = script("sleeper3", "sleep 600")
     async with run_worker(Worker(client, [sleeper])):
         task_id = await client.store.enqueue(conn, _new_task(sleeper, In()), notify=False)
         await wait_until(lambda: _calls_at_least(gate, 3), timeout=15)  # the transition is retrying
@@ -506,11 +513,12 @@ async def _calls_at_least(gate, n):
 
 
 async def test_an_unverified_kill_blocks_the_outcome_until_the_sandbox_is_verified_dead(
-    client, conn, run_worker, monkeypatch
+    client, conn, dsn, run_worker, monkeypatch
 ):
     """While `kill()` reports False the sandbox is really alive: no outcome, no free slot."""
+    worker_client = impatient(dsn)
     original_kill = sandbox.SandboxProcess.kill
-    original_fail = client.store.complete
+    original_fail = worker_client.store.complete
     state = {"refusals": 3, "fail_calls": 0, "alive_at_refusal": []}
 
     async def refusing_kill(self, timeout_s):
@@ -533,18 +541,18 @@ async def test_an_unverified_kill_blocks_the_outcome_until_the_sandbox_is_verifi
         return await original_fail(*args, **kwargs)
 
     monkeypatch.setattr(sandbox.SandboxProcess, "kill", refusing_kill)
-    monkeypatch.setattr(client.store, "complete", counting_fail)
-    lingering = script("lingering", "trap '' TERM; sleep 600", attempt_timeout=1, max_attempts=1)
-    async with run_worker(Worker(client, [lingering])):
+    monkeypatch.setattr(worker_client.store, "complete", counting_fail)
+    lingering = script("lingering", "trap '' TERM; sleep 600")
+    async with run_worker(Worker(worker_client, [lingering])):
         task_id = await client.store.enqueue(conn, _new_task(lingering, In()), notify=False)
         await wait_until(lambda: _state(client, task_id, State.FAILED), timeout=40)
     assert state["refusals"] == 0
     assert state["alive_at_refusal"] == [(True, 0)] * 3  # alive each time, outcome not yet written
-    assert (await client.get_task(task_id)).error["type"] == "AttemptTimeout"
+    assert (await client.get_task(task_id)).reason is Reason.TIMEOUT
     assert leftover_sandboxes() == []
 
 
-async def test_kill_errors_never_spin_the_event_loop(client, conn, run_worker, monkeypatch):
+async def test_kill_errors_never_spin_the_event_loop(client, conn, dsn, run_worker, monkeypatch):
     """A kill that raises must yield: the watchdog would otherwise abort the worker (exit 70)."""
     original_kill = sandbox.SandboxProcess.kill
     state = {"errors": 3}
@@ -559,8 +567,8 @@ async def test_kill_errors_never_spin_the_event_loop(client, conn, run_worker, m
         return await original_kill(self, timeout_s)
 
     monkeypatch.setattr(sandbox.SandboxProcess, "kill", failing_kill)
-    stubborn = script("stubborn3", "trap '' TERM; sleep 600", attempt_timeout=1, max_attempts=1)
-    async with run_worker(Worker(client, [stubborn])):
+    stubborn = script("stubborn3", "trap '' TERM; sleep 600")
+    async with run_worker(Worker(impatient(dsn), [stubborn])):
         task_id = await client.store.enqueue(conn, _new_task(stubborn, In()), notify=False)
         await wait_until(lambda: _state(client, task_id, State.FAILED), timeout=40)
     assert state["errors"] == 0

@@ -41,7 +41,7 @@ Fronta's internal batching or durability.
 - **Enqueue/claim exploration:** the harness also supports producer transaction sizes and claim
   distributions. Use `python -m tests.stress --help` and copy/edit the workload matrix.
 
-Every drain checks counts, results, `attempt=1`, `failures=0` and clean worker exits. Reports record
+Every drain checks counts, results, `attempt=1`, no `reason` and clean worker exits. Reports record
 source hashes, versions/settings, rates, operation and feed latency, CPU/RSS, pool waits and WAL
 counters. WAL counters are instance-wide; optional `pg_stat_statements` profiling is used when
 available. Latency measured from PostgreSQL's commit timestamp includes its durable flush wait.

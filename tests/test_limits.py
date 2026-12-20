@@ -12,7 +12,7 @@ import pytest
 from psycopg import sql
 
 from fronta import Client, Settings, State, Worker, task
-from fronta.model import NewTask, Policy
+from fronta.model import NewTask
 from tests import workers
 from tests.conftest import FAST, max_overlap, running_all, settle, wait_until
 from tests.workers import In, Out, limited_task, sleep_task
@@ -33,7 +33,7 @@ async def test_type_limit_holds_under_twenty_workers(client, conn, dsn):
     ids = [
         await client.store.enqueue(
             conn,
-            NewTask("limited", f'{{"n": {i}, "sleep_s": 0.1}}', limited_task.policy),
+            NewTask("limited", f'{{"n": {i}, "sleep_s": 0.1}}'),
             notify=False,
         )
         for i in range(30)
@@ -48,7 +48,7 @@ async def test_type_limit_holds_under_twenty_workers(client, conn, dsn):
 async def test_per_key_limit_holds_and_other_keys_run_concurrently(client, conn, dsn):
     workers.INTERVALS.clear()
 
-    @task("keyed", input=In, output=Out, attempt_timeout=30, max_concurrency_per_key=1)
+    @task("keyed", input=In, output=Out, max_concurrency_per_key=1)
     async def keyed(ctx: Any, inp: In) -> Out:
         return await workers._timed_sleep(ctx, inp)
 
@@ -64,7 +64,6 @@ async def test_per_key_limit_holds_and_other_keys_run_concurrently(client, conn,
                 NewTask(
                     "keyed",
                     f'{{"n": {i}, "sleep_s": 0.2, "key": "{key}"}}',
-                    keyed.policy,
                     concurrency_key=key,
                 ),
                 notify=False,
@@ -91,7 +90,6 @@ async def test_both_limits_are_acquired_atomically(client, conn, dsn):
                 NewTask(
                     "limited",
                     f'{{"n": {i}, "sleep_s": 0.15, "key": "{key}"}}',
-                    limited_task.policy,
                     concurrency_key=key,
                 ),
                 notify=False,
@@ -112,14 +110,14 @@ async def test_a_saturated_type_does_not_starve_other_types_or_lower_priorities(
     blockers = [
         await client.store.enqueue(
             conn,
-            NewTask("limited", '{"sleep_s": 4}', limited_task.policy, priority=10),
+            NewTask("limited", '{"sleep_s": 4}', priority=10),
             notify=False,
         )
         for _ in range(6)
     ]
     quick = [
         await client.store.enqueue(
-            conn, NewTask("sleep", '{"sleep_s": 0}', sleep_task.policy, priority=0), notify=False
+            conn, NewTask("sleep", '{"sleep_s": 0}', priority=0), notify=False
         )
         for _ in range(3)
     ]
@@ -138,11 +136,11 @@ async def test_limits_are_the_published_value_not_the_workers_own(client, conn, 
     """Two workers declare different limits; the last publisher's value binds both."""
     workers.INTERVALS.clear()
 
-    @task("shared", input=In, output=Out, attempt_timeout=30, max_concurrency=3)
+    @task("shared", input=In, output=Out, max_concurrency=3)
     async def generous(ctx: Any, inp: In) -> Out:
         return await workers._timed_sleep(ctx, inp)
 
-    @task("shared", input=In, output=Out, attempt_timeout=30, max_concurrency=1)
+    @task("shared", input=In, output=Out, max_concurrency=1)
     async def strict(ctx: Any, inp: In) -> Out:
         return await workers._timed_sleep(ctx, inp)
 
@@ -156,7 +154,7 @@ async def test_limits_are_the_published_value_not_the_workers_own(client, conn, 
             ids.append(
                 await client.store.enqueue(
                     conn,
-                    NewTask("shared", f'{{"n": {i}, "sleep_s": 0.15}}', strict.policy),
+                    NewTask("shared", f'{{"n": {i}, "sleep_s": 0.15}}'),
                     notify=False,
                 )
             )
@@ -167,7 +165,7 @@ async def test_limits_are_the_published_value_not_the_workers_own(client, conn, 
 async def test_shrinking_a_limit_admits_nothing_until_running_drops_below_it(client, conn):
     await client.store.publish_types(conn, [_spec(limited_task, max_concurrency=3)])
     for _ in range(5):
-        await client.store.enqueue(conn, NewTask("limited", "{}", Policy()), notify=False)
+        await client.store.enqueue(conn, NewTask("limited", "{}"), notify=False)
     running = [await _claim(client, conn) for _ in range(3)]
     assert all(running)
     assert await _claim(client, conn) is None
@@ -185,7 +183,7 @@ async def test_shrinking_a_limit_admits_nothing_until_running_drops_below_it(cli
 async def test_enabling_a_limit_counts_tasks_already_running(client, conn):
     await client.store.publish_types(conn, [_spec(limited_task, max_concurrency=None)])
     for _ in range(3):
-        await client.store.enqueue(conn, NewTask("limited", "{}", Policy()), notify=False)
+        await client.store.enqueue(conn, NewTask("limited", "{}"), notify=False)
     assert await _claim(client, conn)
     assert await _claim(client, conn)
     await client.store.publish_types(conn, [_spec(limited_task, max_concurrency=2)])
@@ -195,9 +193,7 @@ async def test_enabling_a_limit_counts_tasks_already_running(client, conn):
 async def test_reaping_a_holder_frees_its_share(client, conn):
     await client.store.publish_types(conn, [_spec(limited_task, max_concurrency=1)])
     for _ in range(2):
-        await client.store.enqueue(
-            conn, NewTask("limited", "{}", Policy(max_attempts=5)), notify=False
-        )
+        await client.store.enqueue(conn, NewTask("limited", "{}", retries=4), notify=False)
     holder = await _claim(client, conn)
     assert await _claim(client, conn) is None
     await conn.execute(
@@ -211,19 +207,7 @@ async def test_reaping_a_holder_frees_its_share(client, conn):
 
 
 def _spec(definition, **overrides):
-    spec = definition.spec
-    policy = Policy(**{**_policy_dict(spec.policy), **overrides})
-    return type(spec)(spec.name, spec.executor, spec.input_schema, spec.output_schema, policy)
-
-
-def _policy_dict(policy):
-    return {
-        "max_attempts": policy.max_attempts,
-        "attempt_timeout_s": policy.attempt_timeout_s,
-        "backoff": policy.backoff,
-        "max_concurrency": policy.max_concurrency,
-        "max_concurrency_per_key": policy.max_concurrency_per_key,
-    }
+    return replace(definition.spec, **overrides)
 
 
 async def _claim(client, conn):
@@ -244,9 +228,7 @@ async def batch_claims(client, conn, count=16, types=None):
 async def batch_seed(client, conn, definition=sleep_task, count=16):
     await client.store.publish_types(conn, [definition.spec])
     return [
-        await client.store.enqueue(
-            conn, NewTask(definition.name, "{}", Policy(max_attempts=2)), notify=False
-        )
+        await client.store.enqueue(conn, NewTask(definition.name, "{}", retries=1), notify=False)
         for _ in range(count)
     ]
 
@@ -281,9 +263,7 @@ async def test_batch_per_key_limits_include_its_uncommitted_reservations(client,
 
     await client.store.publish_types(conn, [keyed.spec])
     for key in ["hot"] * 20 + ["cold"] * 3 + [None] * 4:
-        await client.store.enqueue(
-            conn, NewTask("sleep", "{}", Policy(), concurrency_key=key), notify=False
-        )
+        await client.store.enqueue(conn, NewTask("sleep", "{}", concurrency_key=key), notify=False)
     batch = await batch_claims(client, conn)
     assert Counter(r.concurrency_key for r in batch) == {"hot": 1, "cold": 1, None: 4}
     assert await batch_claims(client, conn) == []
@@ -299,9 +279,7 @@ async def test_busy_type_and_rejected_key_do_not_skip_another_types_candidates(c
 
         await client.store.publish_types(conn, [keyed.spec])
     ids = [
-        await client.store.enqueue(
-            conn, NewTask(typ, "{}", Policy(), concurrency_key=key), notify=False
-        )
+        await client.store.enqueue(conn, NewTask(typ, "{}", concurrency_key=key), notify=False)
         for typ, key in [("a", "hot"), ("a", "hot"), ("b", "hot"), ("b", "cold")]
     ]
     async with await psycopg.AsyncConnection.connect(dsn) as holder:
@@ -314,9 +292,7 @@ async def test_batched_fleet_limits_and_slot_caps(client, conn, dsn):
     workers.INTERVALS.clear()
     await client.store.publish_types(conn, [limited_task.spec])
     ids = [
-        await client.store.enqueue(
-            conn, NewTask("limited", '{"sleep_s":0.04}', limited_task.policy), notify=False
-        )
+        await client.store.enqueue(conn, NewTask("limited", '{"sleep_s":0.04}'), notify=False)
         for _ in range(80)
     ]
     settings = Settings(dsn=dsn, **FAST)
@@ -335,7 +311,7 @@ async def test_publication_waits_for_unlimited_admissions_then_recounts(client, 
     ):
         async with admission.transaction():
             assert len(await batch_claims(client, admission, count=2)) == 2
-            limited = replace(sleep_task.spec, policy=Policy(max_concurrency=1))
+            limited = replace(sleep_task.spec, max_concurrency=1)
             publishing = asyncio.create_task(client.store.publish_types(publisher, [limited]))
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(asyncio.shield(publishing), 0.05)
@@ -345,7 +321,7 @@ async def test_publication_waits_for_unlimited_admissions_then_recounts(client, 
     )  # the newly enabled limit includes both earlier admissions
 
 
-async def test_raw_policy_update_waits_for_unlimited_admission(client, conn, dsn):
+async def test_raw_limit_update_waits_for_unlimited_admission(client, conn, dsn):
     await batch_seed(client, conn, count=5)
     async with (
         await psycopg.AsyncConnection.connect(dsn) as admission,
@@ -411,7 +387,6 @@ async def test_twenty_multi_type_workers_hold_type_and_key_limits(client, conn, 
             NewTask(
                 definitions[i % 3].name,
                 f'{{"key":"k{i % 5}"}}',
-                Policy(),
                 concurrency_key=f"k{i % 5}",
             ),
             notify=False,
@@ -431,6 +406,6 @@ async def test_twenty_multi_type_workers_hold_type_and_key_limits(client, conn, 
     assert not any(active.values())
     assert (
         await (
-            await conn.execute("SELECT max(attempt), max(failures) FROM fronta.tasks")
+            await conn.execute("SELECT max(attempt), count(reason) FROM fronta.tasks")
         ).fetchone()
     ) == (1, 0)

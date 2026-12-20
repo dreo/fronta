@@ -48,6 +48,7 @@ class Transaction:
         task: TaskDefinition[I, Any],
         input: I | Mapping[str, Any],
         *,
+        retries: int = 0,
         priority: int = 0,
         run_at: datetime | None = None,
         key: str | None = None,
@@ -62,6 +63,7 @@ class Transaction:
             self._client.settings,
             task,
             input,
+            retries=retries,
             priority=priority,
             run_at=run_at,
             key=key,
@@ -218,18 +220,24 @@ class Client:
         task: TaskDefinition[I, Any],
         input: I | Mapping[str, Any],
         *,
+        retries: int = 0,
         priority: int = 0,
         run_at: datetime | None = None,
         key: str | None = None,
         concurrency_key: str | None = None,
         metadata: JSON = None,
     ) -> int:
-        """Add a task and commit. Returns its id, or the id of the active task with this `key`."""
+        """Add a task and commit. Returns its id, or the id of the active task with this `key`.
+
+        The task starts at most `1 + retries` times, whatever stops it: an error, a timeout, the
+        shutdown or the loss of its worker. Some errors permit no retry, see `Reason`.
+        """
         return await self._enqueue(
             _new_task(
                 self.settings,
                 task,
                 input,
+                retries=retries,
                 priority=priority,
                 run_at=run_at,
                 key=key,
@@ -316,7 +324,7 @@ class Client:
         return state
 
     async def requeue(self, id: int) -> None:
-        """Run a failed or cancelled task again, now and with all its attempts."""
+        """Start a failed or cancelled task once more, now. This attempt has no retries."""
         async with self.store.short() as conn:
             task_type = await self.store.requeue(conn, id)
         self._wake(_queued(task_type))
@@ -393,6 +401,7 @@ def _new_task[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
     task: TaskDefinition[I, Any],
     input: I | Mapping[str, Any],
     *,
+    retries: int,
     priority: int,
     run_at: datetime | None,
     key: str | None,
@@ -402,7 +411,7 @@ def _new_task[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
     return NewTask(
         type=task.name,
         input_json=task.encode_input(input, settings.payload_cap),
-        policy=task.policy,
+        retries=retries,
         priority=priority,
         run_at=run_at,
         key=key,

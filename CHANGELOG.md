@@ -8,8 +8,9 @@ follow each release's database initialization instructions.
 
 ## [Unreleased]
 
-Run `fronta db init` after stopping all older workers, consumers and servers: the schema version
-is now 2 and older workers cannot claim from it.
+The schema version is now 3 and there is no migration from an older one: let the old workers empty
+the queue, stop all old clients, drop the schema `fronta` (or take a new database) and run
+`fronta db init`. [Procedure](REFERENCE.md#initialization-and-upgrades).
 
 ### Added
 
@@ -21,6 +22,13 @@ is now 2 and older workers cannot claim from it.
   commits or raises: also when your code has caught the error of a failed statement.
 - `batch.enqueue()` adds tasks to the transaction of a feed batch.
 - `list_tasks` and `cancel` in Python; before, only the server had them.
+- `retries=` on every enqueue call (Python, REST, MCP, dashboard). A task starts at most `1 + retries`
+  times, plus once for each `requeue`. The default is 0: a task never starts twice, also not after a
+  shutdown or the loss of its worker.
+- `reason` says why the last attempt ended: `error`, `non_retryable`, `invalid_input`,
+  `invalid_result`, `timeout`, `shutdown`, `worker_lost` or `cancelled`. It is in `get_task`,
+  `list_tasks`, events, REST, MCP, the dashboard and the column `fronta.tasks.reason`.
+- The settings `FRONTA_ATTEMPT_TIMEOUT_S` (3600) and `FRONTA_BACKOFF_S` (1) of the worker.
 
 ### Fixed
 
@@ -42,8 +50,14 @@ is now 2 and older workers cannot claim from it.
 
 ### Changed
 
-- `fronta db init` refuses a database that belongs to a newer release, and drops the claim
-  functions of earlier releases.
+- `fronta db init` refuses a database that belongs to any other release, older or newer.
+- A shutdown uses an attempt of each task that it stops after the grace period: without an attempt
+  left, the task is `failed` with the reason `shutdown`. Before, it always went back to the queue. A
+  task that was claimed but not started still goes back, and no longer counts as an attempt.
+- A retry after `shutdown` or `worker_lost` starts at once, without the backoff.
+- `requeue` permits exactly one more start, without retries.
+- The task types of `GET /api/v1/task-types` and `list_task_types` have `max_concurrency` and
+  `max_concurrency_per_key` in place of `policy`.
 - `Worker(client, tasks, *, lifespan=None)` and `fronta.server.create_app(client)` take a client in
   place of `settings`. In a handler, `ctx.client` replaces `ctx.enqueue`.
 - `application_name` is `fronta-client` in place of `fronta-worker`, `fronta-server` and `fronta-sdk`.
@@ -62,6 +76,16 @@ is now 2 and older workers cannot claim from it.
   | `await ctx.enqueue(task, input)` | `await ctx.client.enqueue(task, input)` |
   | `get_task`, `requeue`, `stats`, `subscribe`, `unsubscribe` | the method of the client |
   | `pause(name)`, `resume(name)` | `client.pause(task=name)`, `client.resume(task=name)` |
+
+- The retry rules of the task definition, `Policy` and `Backoff`, with their columns:
+
+  | Before | Now |
+  |---|---|
+  | `@task(..., max_attempts=3)` (the default) | `client.enqueue(..., retries=2)` |
+  | `@task(..., attempt_timeout=...)` | `FRONTA_ATTEMPT_TIMEOUT_S` of the worker |
+  | `@task(..., backoff=Backoff(...))` | `FRONTA_BACKOFF_S` of the worker; factor 2, at most one hour |
+  | `failures` | `attempt` (starts so far) and `max_attempts` |
+  | the error types `AttemptTimeout` and `LeaseExpired` | the reasons `timeout` and `worker_lost` |
 
 - `fronta db init --prune` and versioned claim functions (`claim_v1` is now `claim`): they served
   mixed-version operation, which is not supported.

@@ -1,4 +1,4 @@
-"""Enqueue: ids, caps, run_at, policy snapshot, caller transactions, dedupe, notifications."""
+"""Enqueue: ids, caps, run_at, retries, caller transactions, dedupe, notifications."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from fronta import (
     Worker,
     task,
 )
-from fronta.model import NewTask, Policy, TaskTypeSpec
+from fronta.model import NewTask
 from tests.conftest import FAST, settle, wait_until
 from tests.workers import In, sleep_task
 
@@ -38,21 +38,27 @@ async def test_ids_are_monotonic(client, conn):
     assert len(set(ids)) == 5
 
 
-async def test_enqueue_stores_the_json_input_and_the_policy_snapshot(client, conn):
+async def test_enqueue_stores_the_json_input_and_the_options(client, conn):
     await publish(client, conn, sleep_task)
-    task_id = await client.enqueue(sleep_task, In(n=7, key="k"), priority=3, concurrency_key="ck")
+    task_id = await client.enqueue(
+        sleep_task, In(n=7, key="k"), priority=3, concurrency_key="ck", retries=4
+    )
     row = await client.get_task(task_id)
     assert row is not None
     assert row.state is State.QUEUED
     assert row.input == {"n": 7, "sleep_s": 0.0, "key": "k"}
     assert row.priority == 3
     assert row.concurrency_key == "ck"
-    assert row.max_attempts == sleep_task.policy.max_attempts
-    assert row.attempt_timeout_s == 30.0
-    assert row.backoff == sleep_task.policy.backoff
-    assert row.attempt == 0
-    assert row.failures == 0
+    assert (row.attempt, row.max_attempts, row.reason) == (0, 5, None)
     assert row.token is None
+
+
+async def test_a_task_has_no_retries_unless_the_caller_asks(client, conn):
+    await publish(client, conn, sleep_task)
+    assert (await client.get_task(await client.enqueue(sleep_task, In()))).max_attempts == 1
+    async with client.store.short() as tx:
+        bound = await client.bind(tx).enqueue(sleep_task, In(), retries=2)
+    assert (await client.get_task(bound)).max_attempts == 3
 
 
 async def test_dict_input_is_validated_against_the_model(client, conn):
@@ -88,7 +94,7 @@ async def test_oversized_key_and_type_are_rejected_before_the_insert(client, con
     with pytest.raises(ValueError, match="concurrency_key must be"):
         await client.enqueue(sleep_task, In(), concurrency_key="")
     with pytest.raises(ValueError, match="name must be"):
-        await client.store.enqueue(conn, NewTask("t" * 256, "{}", Policy()), notify=False)
+        await client.store.enqueue(conn, NewTask("t" * 256, "{}"), notify=False)
 
 
 async def test_future_run_at_is_not_claimed_before_it_is_due(client, settings, run_worker):
@@ -103,22 +109,6 @@ async def test_future_run_at_is_not_claimed_before_it_is_due(client, settings, r
         )
     row = await client.get_task(task_id)
     assert row.started_at >= soon - timedelta(milliseconds=50)
-
-
-async def test_policy_snapshot_survives_a_definition_change(client, conn):
-    await publish(client, conn, sleep_task)
-    old = await client.enqueue(sleep_task, In())
-    spec = sleep_task.spec
-    changed = TaskTypeSpec(
-        spec.name, spec.executor, spec.input_schema, spec.output_schema, Policy(max_attempts=9)
-    )
-    await client.store.publish_types(conn, [changed])
-    published = await client.store.get_task_type(conn, "sleep")
-    new = await client.store.enqueue(
-        conn, NewTask("sleep", "{}", published.policy), notify=False
-    )  # the server path
-    assert (await client.get_task(new)).max_attempts == 9
-    assert (await client.get_task(old)).max_attempts == sleep_task.policy.max_attempts
 
 
 async def test_bind_joins_the_callers_transaction_and_never_commits_it(client, conn, dsn):
@@ -184,9 +174,7 @@ async def test_dedupe_returns_the_existing_id_while_active_and_a_new_one_after_t
 
 async def test_keys_are_scoped_per_task_type(client, conn):
     await publish(client, conn, sleep_task)
-    other = await client.store.enqueue(
-        conn, NewTask("other", "{}", Policy(), key="k"), notify=False
-    )
+    other = await client.store.enqueue(conn, NewTask("other", "{}", key="k"), notify=False)
     mine = await client.enqueue(sleep_task, In(), key="k")
     assert mine != other
     assert await client.enqueue(sleep_task, In(), key="k") == mine
@@ -213,6 +201,10 @@ async def test_priority_and_key_bounds_are_enforced_before_the_insert(client, co
     for kwargs, message in [
         ({"priority": 2**31}, "priority"),
         ({"priority": -(2**31) - 1}, "priority"),
+        ({"retries": -1}, "retries"),
+        ({"retries": 2**31 - 1}, "retries"),
+        ({"retries": True}, "retries"),
+        ({"retries": 1.5}, "retries"),
         ({"key": "é" * 513}, "key must be"),
         ({"key": "a\x00b"}, "NUL"),
         ({"concurrency_key": "\udcff"}, "Unicode"),
@@ -240,7 +232,7 @@ async def test_bind_needs_no_dsn_and_no_open_client(client, conn, monkeypatch):
 async def test_the_client_of_a_handler_uses_the_workers_own_caps(client, dsn, run_worker):
     small = Settings(dsn=dsn, **{**FAST, "payload_cap": 2048})
 
-    @task("parent", input=In, attempt_timeout=30)
+    @task("parent", input=In)
     async def parent(ctx: Any, inp: In) -> str:
         del inp
         try:

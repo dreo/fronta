@@ -32,6 +32,16 @@ class Settings(BaseSettings):
     grace_s: float = Field(30.0, ge=0, allow_inf_nan=False)
     kill_timeout_s: float = Field(5.0, gt=0, allow_inf_nan=False)
 
+    # Attempts
+    attempt_timeout_s: float = Field(3600.0, gt=0, allow_inf_nan=False)
+    backoff_s: float = Field(
+        1.0,
+        ge=0,
+        le=3600,
+        description="Wait before the retry of a first attempt; it doubles with each further"
+        " attempt, up to one hour.",
+    )
+
     # Worker
     concurrency: int = Field(10, ge=1)
     pool_size: int = Field(4, ge=1)

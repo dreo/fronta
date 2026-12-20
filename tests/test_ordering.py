@@ -4,19 +4,19 @@ import asyncio
 from uuid import uuid4
 
 import psycopg
+import pytest
 
-from fronta import Backoff, State
-from fronta.model import Completion, NewTask, Policy
-from tests.conftest import delay_bounds, settle
+from fronta import Reason, State
+from fronta.model import Completion, NewTask
+from tests.conftest import settle
 from tests.workers import sleep_task
 
 
-async def setup(client, conn, n=1, **policy):
-    """Publish, enqueue `n` tasks (no retry delay unless given) and claim them all."""
+async def setup(client, conn, n=1, retries=2):
+    """Publish, enqueue `n` tasks and claim them all."""
     await client.store.publish_types(conn, [sleep_task.spec])
-    policy.setdefault("backoff", Backoff(0.0, 2.0, 0.0))
     ids = [
-        await client.store.enqueue(conn, NewTask("sleep", "{}", Policy(**policy)), notify=False)
+        await client.store.enqueue(conn, NewTask("sleep", "{}", retries), notify=False)
         for _ in range(n)
     ]
     rows = [
@@ -52,16 +52,15 @@ async def test_reap_before_completion_rejects_the_stale_completion(client, conn)
     await expire(conn, row.id)
     assert await client.store.reap(conn) == [(row.id, "sleep", State.QUEUED)]
     assert not await settle(client, conn, row, "succeed", "1")
-    assert await settle(client, conn, row, "fail", "{}") is None
+    assert await settle(client, conn, row, Reason.ERROR, "{}") is None
     assert await settle(client, conn, row, "release") is None
-    assert not await settle(client, conn, row, "cancel")
     assert await client.store.renew(conn, [(row.id, row.token)], 30) == {}
     assert not await client.store.set_progress(conn, row.id, row.token, "1")
     final = await client.get_task(row.id)
     assert final.state is State.QUEUED
-    assert final.failures == 1
+    assert (final.attempt, final.reason) == (1, Reason.WORKER_LOST)
     assert final.result is None
-    assert final.error["type"] == "LeaseExpired"
+    assert "worker w did not renew its lease" in final.error["message"]
     assert final.token is None
 
 
@@ -76,7 +75,7 @@ async def test_stale_writer_cannot_touch_the_replacement_attempt(client, conn):
     assert second.attempt == 2
     assert second.token != first.token
     assert not await settle(client, conn, first, "succeed", '"stale"')
-    assert await settle(client, conn, first, "fail", "{}") is None
+    assert await settle(client, conn, first, Reason.ERROR, "{}") is None
     assert await client.store.renew(conn, [(first.id, first.token)], 30) == {}
     mid = await client.get_task(first.id)
     assert mid.state is State.RUNNING
@@ -106,55 +105,44 @@ async def test_completion_then_cancel_request_is_refused(client, conn):
 async def test_pending_cancel_turns_retry_and_release_into_cancelled_but_not_final_failure(
     client, conn
 ):
-    retry, release, final = await setup(client, conn, 3, max_attempts=5)
+    retry, release, final = await setup(client, conn, 3)
     for row in (retry, release, final):
         assert await client.store.request_cancel(conn, row.id) is State.RUNNING
-    assert await settle(client, conn, retry, "fail", "{}") is State.CANCELLED
+    assert await settle(client, conn, retry, Reason.ERROR, "{}") is State.CANCELLED
     assert await settle(client, conn, release, "release") is State.CANCELLED
-    assert await settle(client, conn, final, "fail_final", "{}") is State.FAILED
-    for row, expected in (
-        (retry, State.CANCELLED),
-        (release, State.CANCELLED),
-        (final, State.FAILED),
+    assert await settle(client, conn, final, Reason.NON_RETRYABLE, "{}") is State.FAILED
+    for row, expected, reason, attempt in (
+        (retry, State.CANCELLED, Reason.CANCELLED, 1),
+        (release, State.CANCELLED, Reason.CANCELLED, 0),  # its handler never started
+        (final, State.FAILED, Reason.NON_RETRYABLE, 1),
     ):
         fresh = await client.get_task(row.id)
-        assert fresh.state is expected
+        assert (fresh.state, fresh.reason, fresh.attempt) == (expected, reason, attempt)
         assert fresh.finished_at is not None
         assert fresh.token is None
 
 
-async def test_cancel_ack_requires_a_pending_request(client, conn):
-    (row,) = await setup(client, conn)
-    assert not await settle(client, conn, row, "cancel")
-    assert (await client.get_task(row.id)).state is State.RUNNING
-    await client.store.request_cancel(conn, row.id)
-    assert await settle(client, conn, row, "cancel")
-    final = await client.get_task(row.id)
-    assert final.state is State.CANCELLED
-    assert final.failures == 0
-
-
-async def test_reap_with_a_pending_cancel_cancels_without_charging(client, conn):
+async def test_reap_with_a_pending_cancel_cancels(client, conn):
     (row,) = await setup(client, conn)
     await client.store.request_cancel(conn, row.id)
     await expire(conn, row.id)
     assert await client.store.reap(conn) == [(row.id, "sleep", State.CANCELLED)]
     final = await client.get_task(row.id)
-    assert final.failures == 0
-    assert final.error is None
+    assert final.reason is Reason.CANCELLED
+    assert "did not renew its lease" in final.error["message"]  # how the last attempt ended
 
 
 async def test_reap_exhausting_the_budget_fails_the_task(client, conn):
-    (row,) = await setup(client, conn, max_attempts=1)
+    (row,) = await setup(client, conn, retries=0)
     await expire(conn, row.id)
     assert await client.store.reap(conn) == [(row.id, "sleep", State.FAILED)]
     final = await client.get_task(row.id)
     assert final.finished_at is not None
-    assert final.error["type"] == "LeaseExpired"
+    assert final.reason is Reason.WORKER_LOST
 
 
-async def test_two_concurrent_reapers_charge_exactly_one_failure(client, conn, dsn):
-    rows = await setup(client, conn, 30, max_attempts=5)
+async def test_two_concurrent_reapers_end_each_attempt_once(client, conn, dsn):
+    rows = await setup(client, conn, 30)
     await expire(conn, *(r.id for r in rows))
     async with (
         await psycopg.AsyncConnection.connect(dsn, autocommit=True) as a,
@@ -167,31 +155,34 @@ async def test_two_concurrent_reapers_charge_exactly_one_failure(client, conn, d
     reaped = [r for batch in results for r in batch]
     assert sorted(r[0] for r in reaped) == sorted(r.id for r in rows)  # each exactly once
     cur = await conn.execute(
-        "SELECT count(*) FROM fronta.tasks WHERE failures = 1 AND state = 'queued'"
+        "SELECT count(*) FROM fronta.tasks WHERE attempt = 1 AND state = 'queued'"
+        " AND run_at <= now()"  # a lost worker says nothing against an immediate retry
     )
     assert (await cur.fetchone())[0] == 30
 
 
-async def test_retry_delay_is_computed_by_the_database_from_the_snapshot(client, conn):
-    rows = await setup(client, conn, 20, max_attempts=3, backoff=Backoff(1.0, 2.0, 10.0))
+@pytest.mark.parametrize(("attempt", "nominal"), [(1, 0.1), (3, 0.4), (1000, 3600)])
+async def test_retry_delay_doubles_up_to_an_hour(client, conn, attempt, nominal):
+    rows = await setup(client, conn, 20, retries=1000)
+    await conn.execute("UPDATE fronta.tasks SET attempt = %s", (attempt,))
     # PostgreSQL's now() is fixed at the outer transaction start, so sequential test work cannot
     # erode the earliest delay before it is measured on a busy runner.
     async with conn.transaction():
         for row in rows:
-            assert await settle(client, conn, row, "fail", "{}") is State.QUEUED
+            assert await settle(client, conn, row, Reason.ERROR, "{}") is State.QUEUED
         cur = await conn.execute(
             "SELECT extract(epoch FROM run_at - now()) FROM fronta.tasks WHERE state = 'queued'"
         )
         delays = [float(r[0]) for r in await cur.fetchall()]
-    low, high = delay_bounds(rows[0].backoff, 1)
-    assert all(low <= d <= high for d in delays)
+    assert len(delays) == 20
+    assert all(nominal / 2 <= d <= nominal for d in delays)
     assert len({round(d, 3) for d in delays}) > 1  # jitter is real
 
 
 async def test_only_applied_transitions_publish_feed_rows(client, conn):
     async with client.subscribe("ordering", states=list(State)):
         (row,) = await setup(client, conn)
-        foreign = Completion(row.id, uuid4(), "succeed", "1")
+        foreign = Completion(row.id, uuid4(), "succeed", data="1")
         assert await client.store.complete(conn, [foreign]) == []
         assert await settle(client, conn, row, "succeed", "1")
         rows = await (

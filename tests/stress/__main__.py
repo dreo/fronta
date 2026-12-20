@@ -83,12 +83,11 @@ async def seed(conn, config, n, *, state="queued", task_type="stress", priority=
     task_types = config.get("types", [task_type]) if task_type == "stress" else [task_type]
     await conn.execute(
         "INSERT INTO fronta.tasks (type, state, input, concurrency_key, priority, run_at,"
-        " max_attempts, attempt_timeout_s, backoff_base_s, backoff_factor, backoff_cap_s,"
-        " finished_at, token, lease_until)"
+        " max_attempts, finished_at, token, lease_until)"
         " SELECT (%s::text[])[(g-1) %% cardinality(%s::text[])+1], %s,"
         " jsonb_build_object('n', g, 'payload', %s::text),"
         " CASE WHEN %s::int > 0 THEN 'k' || (g %% greatest(1, %s))::text END,"
-        " %s, now() + make_interval(secs => %s), 3, 300, 1, 2, 3600,"
+        " %s, now() + make_interval(secs => %s), 3,"
         " CASE WHEN %s = 'succeeded' THEN now() END,"
         " CASE WHEN %s = 'running' THEN gen_random_uuid() END,"
         " CASE WHEN %s = 'running' THEN now() + interval '1 hour' END"
@@ -395,7 +394,7 @@ async def drain(conn, dsn, config, directory):
             await rows(
                 conn,
                 "SELECT count(*) AS total, count(*) FILTER(WHERE state='succeeded') AS succeeded,"
-                " count(*) FILTER(WHERE attempt<>1 OR failures<>0) AS bad_attempts,"
+                " count(*) FILTER(WHERE attempt<>1 OR reason IS NOT NULL) AS bad_attempts,"
                 " count(*) FILTER(WHERE result->>'n' IS DISTINCT FROM input->>'n'"
                 " OR (result->>'bytes')::int IS DISTINCT FROM length(input->>'payload'))"
                 " AS bad_results,"
@@ -604,7 +603,7 @@ async def claims(conn, dsn, config, _directory):
     elif shape == "saturated":
         await conn.execute(
             "INSERT INTO fronta.task_types SELECT 'other', executor, input_schema,"
-            " output_schema, policy, 1, NULL, fingerprint, updated_at, false FROM fronta.task_types"
+            " output_schema, 1, NULL, fingerprint, updated_at, false FROM fronta.task_types"
         )
         await seed(conn, {}, 1, state="running", task_type="other")
         await seed(conn, {}, backlog, task_type="other", priority=10)

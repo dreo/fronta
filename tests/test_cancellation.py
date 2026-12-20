@@ -12,7 +12,7 @@ import threading
 import psycopg
 import pytest
 
-from fronta import Client, State, Worker, sandbox, task
+from fronta import Client, Reason, State, Worker, sandbox, task
 from fronta import worker as worker_module
 from fronta.model import NewTask
 from fronta.worker import EXIT_LOOP_FAILED
@@ -54,12 +54,11 @@ async def test_cancelling_run_settles_a_running_attempt_before_the_client_closes
     threads = threading.active_count()
     worker = Worker(Client(settings=settings), [sleep_task])
     run = await _started(worker)
-    task_id = await client.enqueue(sleep_task, In(sleep_s=60))
+    task_id = await client.enqueue(sleep_task, In(sleep_s=60), retries=1)
     await wait_until(lambda: _state(client, task_id, State.RUNNING))
     await _cancelled(run, timeout=30)
     row = await client.get_task(task_id)
-    assert row.state is State.QUEUED  # released through the shutdown protocol, without a charge
-    assert row.failures == 0
+    assert (row.state, row.reason) == (State.QUEUED, Reason.SHUTDOWN)  # through the protocol
     assert row.token is None
     assert worker.attempts == {}
     assert live_worker_tasks() == []
@@ -113,7 +112,7 @@ async def test_a_repeated_cancellation_still_ends_every_task(client, monkeypatch
     monkeypatch.setattr(worker_module, "_TRANSITION_RETRY_MAX_S", 0.1)
     worker = Worker(client, [sleep_task])
     run = await _started(worker)
-    task_id = await client.enqueue(sleep_task, In(sleep_s=60))
+    task_id = await client.enqueue(sleep_task, In(sleep_s=60), retries=1)
     await wait_until(lambda: _state(client, task_id, State.RUNNING))
     run.cancel()
     await asyncio.sleep(0.5)  # the first cancellation is settling (the release keeps failing)
@@ -180,7 +179,7 @@ async def test_a_failed_background_loop_shuts_the_worker_down_in_order(client, m
     monkeypatch.setattr(client.store, "reap", reap)
     worker = Worker(client, [sleep_task])
     run = await _started(worker)
-    task_id = await client.enqueue(sleep_task, In(sleep_s=60))
+    task_id = await client.enqueue(sleep_task, In(sleep_s=60), retries=1)
     await wait_until(lambda: _state(client, task_id, State.RUNNING))
     with caplog.at_level("CRITICAL", logger="fronta.worker"):
         fail_now.set()
@@ -188,24 +187,20 @@ async def test_a_failed_background_loop_shuts_the_worker_down_in_order(client, m
     assert exit_code == EXIT_LOOP_FAILED
     assert any("background loop reaper died" in r.message for r in caplog.records)
     row = await client.get_task(task_id)
-    assert row.state is State.QUEUED  # the graceful shutdown released it
-    assert row.failures == 0
+    assert (row.state, row.reason) == (State.QUEUED, Reason.SHUTDOWN)
     assert live_worker_tasks() == []
 
 
 @requires_linux
-async def test_cancelling_run_kills_a_running_sandbox_and_releases_its_row(client, conn):
+async def test_cancelling_run_kills_a_running_sandbox_and_ends_its_attempt(client, conn):
     worker = Worker(client, [long_proc])
     run = await _started(worker)
-    task_id = await client.store.enqueue(
-        conn, NewTask("long_proc", "{}", long_proc.policy), notify=False
-    )
+    task_id = await client.store.enqueue(conn, NewTask("long_proc", "{}", retries=1), notify=False)
     await wait_until(lambda: _state(client, task_id, State.RUNNING))
     await wait_until(lambda: _marked(task_id), timeout=10)
     await _cancelled(run, timeout=60)
     row = await client.get_task(task_id)
-    assert row.state is State.QUEUED
-    assert row.failures == 0
+    assert (row.state, row.reason) == (State.QUEUED, Reason.SHUTDOWN)
     assert sandbox.find_marked("FRONTA_TASK_ID", str(task_id)) == []
     assert leftover_sandboxes() == []
     assert live_worker_tasks() == []

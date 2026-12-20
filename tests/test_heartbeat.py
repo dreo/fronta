@@ -8,16 +8,16 @@ import time
 from typing import Any
 from uuid import uuid4
 
-from fronta import Client, Context, Settings, State, Worker, task
+from fronta import Client, Context, Reason, Settings, State, Worker, task
 from fronta.model import NewTask
-from fronta.worker import Attempt, Cause
+from fronta.worker import Attempt
 from tests.conftest import FAST, wait_until
 from tests.workers import In, sleep_task
 
 CANCELLED_AT: list[float] = []
 
 
-@task("pool_hog", input=In, attempt_timeout=30)
+@task("pool_hog", input=In)
 async def pool_hog(ctx: Context[Any], inp: In) -> str:
     """Occupies every ordinary connection of the worker's client for `sleep_s` seconds."""
 
@@ -29,7 +29,7 @@ async def pool_hog(ctx: Context[Any], inp: In) -> str:
     return "hogged"
 
 
-@task("observed", input=In, attempt_timeout=30)
+@task("observed", input=In)
 async def observed(ctx: Context[Any], inp: In) -> None:
     del ctx
     try:
@@ -58,8 +58,7 @@ async def test_healthy_attempts_keep_their_leases_while_the_pool_is_saturated(
         await wait_until(lambda: _state(client, sleeper, State.SUCCEEDED), timeout=30)
     for task_id in (sleeper, hog):
         row = await client.get_task(task_id)
-        assert row.failures == 0, row.error
-        assert row.attempt == 1
+        assert row.attempt == 1, row.error
 
 
 async def test_cancellation_reaches_a_handler_while_the_pool_is_saturated(
@@ -80,9 +79,7 @@ async def test_cancellation_reaches_a_handler_while_the_pool_is_saturated(
         await wait_until(lambda: _state(client, victim, State.CANCELLED), timeout=30)
     assert len(CANCELLED_AT) == 1
     assert CANCELLED_AT[0] - requested < settings.grace_s  # delivered, not queued behind the pool
-    row = await client.get_task(victim)
-    assert row.failures == 0
-    assert (await client.get_task(hog)).failures == 0
+    assert (await client.get_task(hog)).state is State.SUCCEEDED
 
 
 async def test_renewals_use_their_own_connection(client, conn, run_worker):
@@ -96,14 +93,13 @@ async def test_renewals_use_their_own_connection(client, conn, run_worker):
         )
         assert (await cur.fetchone())[0] == 1
         await wait_until(lambda: _state(client, task_id, State.SUCCEEDED))
-    assert (await client.get_task(task_id)).failures == 0
 
 
 async def test_renewal_batches_fence_each_row_and_report_cancellation(client, conn):
 
     await client.store.publish_types(conn, [sleep_task.spec])
     for _ in range(3):
-        await client.store.enqueue(conn, NewTask("sleep", "{}", sleep_task.policy), notify=False)
+        await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
     rows = await client.store.claim(conn, types=["sleep"], worker="batch", lease_s=30, count=3)
     await client.store.request_cancel(conn, rows[1].id)
     result = await client.store.renew(
@@ -120,7 +116,7 @@ async def test_expired_attempt_does_not_consume_healthy_renewal_budget(
 ):
     await client.store.publish_types(conn, [sleep_task.spec])
     for _ in range(2):
-        await client.store.enqueue(conn, NewTask("sleep", "{}", sleep_task.policy), notify=False)
+        await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
     rows = await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=2)
     worker = Worker(client, [sleep_task])
     expired, healthy = [Attempt(worker, row) for row in rows]
@@ -135,7 +131,7 @@ async def test_expired_attempt_does_not_consume_healthy_renewal_budget(
 
     monkeypatch.setattr(client.store, "renew", delayed)
     assert await worker._renew_attempts([expired, healthy])
-    assert expired.cause is Cause.LOST
+    assert expired.cause is Reason.WORKER_LOST
     assert healthy.cause is None
     assert seen == [healthy.row.id]
 
@@ -146,9 +142,7 @@ async def test_renewal_loop_splits_more_than_one_thousand_attempts(
     await client.store.publish_types(conn, [sleep_task.spec])
     async with conn.transaction():
         for _ in range(1001):
-            await client.store.enqueue(
-                conn, NewTask("sleep", "{}", sleep_task.policy), notify=False
-            )
+            await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
     rows = []
     while len(rows) < 1001:
         rows.extend(
@@ -174,8 +168,8 @@ async def test_renewal_loop_splits_more_than_one_thousand_attempts(
     async with slow:
         await asyncio.wait_for(worker._renewals(), 10)
     assert batches == [1000, 1]
-    assert worker.attempts[rows[-1].token].cause is Cause.CANCEL
-    assert all(a.cause is not Cause.LOST for a in worker.attempts.values())
+    assert worker.attempts[rows[-1].token].cause is Reason.CANCELLED
+    assert all(a.cause is not Reason.WORKER_LOST for a in worker.attempts.values())
 
 
 async def test_many_running_tasks_share_renewal_statements(
@@ -193,9 +187,7 @@ async def test_many_running_tasks_share_renewal_statements(
     monkeypatch.setattr(wide.store, "renew", heartbeat)
     await client.store.publish_types(conn, [sleep_task.spec])
     ids = [
-        await client.store.enqueue(
-            conn, NewTask("sleep", '{"sleep_s":1.5}', sleep_task.policy), notify=False
-        )
+        await client.store.enqueue(conn, NewTask("sleep", '{"sleep_s":1.5}'), notify=False)
         for _ in range(120)
     ]
     async with run_worker(Worker(wide, [sleep_task])):
@@ -211,7 +203,7 @@ async def test_many_running_tasks_share_renewal_statements(
     assert sum(observed) > 120
     assert (
         await (
-            await conn.execute("SELECT max(failures), max(attempt) FROM fronta.tasks")
+            await conn.execute("SELECT count(reason), max(attempt) FROM fronta.tasks")
         ).fetchone()
     ) == (0, 1)
 
@@ -219,7 +211,6 @@ async def test_many_running_tasks_share_renewal_statements(
 async def test_unconfirmed_renewals_stop_all_attempts_by_lease_end(
     client, conn, settings, run_worker, monkeypatch
 ):
-
     stopped, began = [], []
 
     @task("lease_cascade", input=In)
@@ -238,7 +229,7 @@ async def test_unconfirmed_renewals_stop_all_attempts_by_lease_end(
     monkeypatch.setattr(wide.store, "renew", stall)
     await client.store.publish_types(conn, [sleeper.spec])
     ids = [
-        await client.store.enqueue(conn, NewTask(sleeper.name, "{}", sleeper.policy), notify=False)
+        await client.store.enqueue(conn, NewTask(sleeper.name, "{}"), notify=False)
         for _ in range(40)
     ]
     started = time.monotonic()

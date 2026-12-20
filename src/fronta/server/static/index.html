@@ -81,7 +81,7 @@
       </div>
       <div class="table-wrap">
         <table data-testid="tasks">
-          <thead><tr><th>id</th><th>type</th><th>state</th><th>prio</th><th>key</th><th>attempt</th><th>fail</th><th>created</th></tr></thead>
+          <thead><tr><th>id</th><th>type</th><th>state</th><th>prio</th><th>key</th><th>attempt</th><th>reason</th><th>created</th></tr></thead>
           <tbody>
             <template x-for="t in tasks" :key="t.id">
               <tr @click="openTask(t.id)">
@@ -89,7 +89,7 @@
                 <td class="wrap" x-text="t.type"></td>
                 <td><span class="state" :class="t.state" x-text="t.state"></span></td>
                 <td x-text="t.priority"></td><td class="wrap" x-text="t.key || ''"></td>
-                <td x-text="t.attempt"></td><td x-text="t.failures"></td>
+                <td x-text="t.attempt + ' / ' + t.max_attempts"></td><td x-text="t.reason || ''"></td>
                 <td class="muted" x-text="when(t.created_at)"></td>
               </tr>
             </template>
@@ -109,7 +109,7 @@
       </div>
       <p class="muted">
         attempt <span x-text="task && task.attempt"></span> of <span x-text="task && task.max_attempts"></span>,
-        failures <span x-text="task && task.failures"></span>,
+        reason <span data-testid="task-reason" x-text="task && (task.reason || '-')"></span>,
         worker <span x-text="task && (task.worker || '-')"></span>,
         run at <span x-text="task && when(task.run_at)"></span>,
         finished <span x-text="task && when(task.finished_at)"></span>
@@ -124,12 +124,12 @@
   <section x-show="tab === 'types'" aria-label="Task types">
     <div class="table-wrap">
       <table data-testid="task-types">
-        <thead><tr><th>name</th><th>executor</th><th>policy</th><th>updated</th></tr></thead>
+        <thead><tr><th>name</th><th>executor</th><th>max concurrency</th><th>per key</th><th>updated</th></tr></thead>
         <tbody>
           <template x-for="t in types" :key="t.name">
             <tr>
               <td class="wrap" x-text="t.name"></td><td x-text="t.executor"></td>
-              <td class="wrap"><code x-text="JSON.stringify(t.policy)"></code></td>
+              <td x-text="t.max_concurrency ?? '-'"></td><td x-text="t.max_concurrency_per_key ?? '-'"></td>
               <td class="muted" x-text="when(t.updated_at)"></td>
             </tr>
           </template>
@@ -145,8 +145,10 @@
         <option value="">select a type</option>
         <template x-for="t in types" :key="t.name"><option :value="t.name" x-text="t.name"></option></template>
       </select>
-      <label for="enqueue-priority" class="sr-only">Priority</label>
-      <input id="enqueue-priority" type="number" placeholder="priority" x-model.number="form.priority" style="width:110px">
+      <label for="enqueue-priority">Priority</label>
+      <input id="enqueue-priority" type="number" x-model.number="form.priority" style="width:110px">
+      <label for="enqueue-retries">Retries</label>
+      <input id="enqueue-retries" type="number" min="0" x-model.number="form.retries" style="width:110px">
       <label for="enqueue-key" class="sr-only">Dedupe key</label>
       <input id="enqueue-key" placeholder="key (dedupe)" x-model="form.key">
       <label for="enqueue-concurrency-key" class="sr-only">Concurrency key</label>
@@ -169,7 +171,7 @@ function dashboard() {
     types: [], tasks: [], next: null, task: null, selectedId: null,
     states: ['queued', 'running', 'succeeded', 'failed', 'cancelled'],
     filters: { type: '', state: '', key: '' },
-    form: { type: '', input: '{}', priority: 0, key: '', concurrency_key: '', run_at: '' },
+    form: { type: '', input: '{}', retries: 0, priority: 0, key: '', concurrency_key: '', run_at: '' },
     enqueued: '', submitting: false,
     // Generation counters: a response that a newer request superseded is discarded, so an
     // out-of-order reply can never show a stale list or detail. One refresh timer, created once.
@@ -263,7 +265,7 @@ function dashboard() {
       this.enqueued = '';
       let input;
       try { input = JSON.parse(this.form.input); } catch (e) { this.error = 'input is not valid JSON'; return; }
-      const body = { type: this.form.type, input, priority: this.form.priority || 0 };
+      const body = { type: this.form.type, input, retries: this.form.retries || 0, priority: this.form.priority || 0 };
       if (this.form.key) body.key = this.form.key;
       if (this.form.concurrency_key) body.concurrency_key = this.form.concurrency_key;
       if (this.form.run_at) body.run_at = this.form.run_at;

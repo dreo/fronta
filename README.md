@@ -34,8 +34,9 @@ workers and clients. The alternatives below have longer production histories.
 - **SQL and APIs.** Query state, progress, results and errors with SQL. Optional REST/MCP server
   and dashboard.
 
-**Limits:** tasks can run more than once; external effects must tolerate retries. No built-in
-cron, rate limiting, workflow replay or task-output streaming. Queue traffic uses your database's
+**Limits:** a task with `retries=0` (the default) starts at most once, so a lost worker can leave its
+work undone; a task with retries can run more than once, so its external effects must tolerate that.
+No built-in cron, rate limiting, workflow replay or task-output streaming. Queue traffic uses your database's
 capacity. [Details](REFERENCE.md).
 
 ## Compare the options
@@ -103,7 +104,7 @@ class Text(BaseModel):
     text: str
 
 
-@fronta.task("word_count", input=Text, max_attempts=5, attempt_timeout=30)
+@fronta.task("word_count", input=Text)
 async def word_count(ctx: fronta.Context, job: Text) -> dict[str, int]:
     await ctx.progress({"stage": "counting"})
     return {"words": len(job.text.split())}
@@ -125,7 +126,7 @@ from tasks import Text, client, word_count
 async def main() -> None:
     async with client:
         task_id = await client.enqueue(
-            word_count, Text(text="hello world"), key="example", priority=5
+            word_count, Text(text="hello world"), retries=4, key="example", priority=5
         )
         print(task_id)
 
@@ -136,6 +137,12 @@ asyncio.run(main())
 Read state, progress and result with `await client.get_task(task_id)`. In a service, open the
 client at startup and close it at shutdown. A client belongs to one database and nothing in it is
 global: use one client for each database. Inputs are Pydantic models; results are JSON.
+
+`retries` belongs to the call, because the place that enqueues knows what a repetition costs. A task
+starts at most `1 + retries` times; the default is 0. The task itself only says which errors are
+final: it raises `fronta.NonRetryableError`. After a failure, `reason` says why the last attempt
+ended (`error`, `timeout`, `worker_lost`, ...) and `await client.requeue(task_id)` starts the task
+once more. [All reasons and retry rules](REFERENCE.md#retries-and-reasons).
 
 Commit application writes and tasks together, or neither:
 
@@ -152,7 +159,8 @@ driver connection.
 
 Use `run_at=` with a timezone-aware datetime for scheduling. A `key`
 deduplicates only while a task with that key is queued or running; it is not permanent
-idempotency. Handlers must honor `asyncio.CancelledError` and be safe to run twice.
+idempotency. Handlers must honor `asyncio.CancelledError` and, if you enqueue with retries, be safe
+to run twice.
 
 ## Sandboxed processes
 
@@ -175,7 +183,7 @@ worker = fronta.Worker(client, [word_count, uppercase])
 
 Enqueue with `await client.enqueue(uppercase, Text(text="hello world"))`. The result contains
 `exit_code`, `stdout`, `stderr` and `truncated`; here stdout is `"HELLO WORLD\n"`. Exit zero
-succeeds; other exits follow the retry policy.
+succeeds; other exits count as errors, which `retries` repeats.
 
 Sandboxes get a private `/work` and `/tmp`, allowlisted read-only host paths, a cleared
 environment and no network. CPU and address-space limits apply per process. Python handlers run
@@ -232,15 +240,16 @@ pause/resume, requeue and statistics. [Endpoints and reverse proxy setup](REFERE
 
 ## Operating
 
-- **Execution is at least once.** Lease loss can cause duplicates: make external effects
-  idempotent.
+- **At most once or at least once: you choose.** With `retries=0` a task never starts twice; if its
+  worker dies, it ends as `failed` with the reason `worker_lost`, which means "perhaps it ran". With
+  retries, a lost worker can cause a duplicate: make external effects idempotent.
 - **Retention.** Finished tasks and unacknowledged events expire after seven days by default.
   Keep transactions short and size retention for your workload.
 - **Deployment.** Run workers under a supervisor that restarts them; configure everything with
   `FRONTA_*` variables. [Settings](REFERENCE.md#configuration) and
   [PostgreSQL configuration](REFERENCE.md#postgresql-configuration).
-- **Upgrades.** No backward compatibility between releases: stop old clients, run
-  `fronta db init`, start the new release. [Procedure](REFERENCE.md#initialization-and-upgrades).
+- **Upgrades.** No backward compatibility between releases and no migration of the schema: let the
+  old workers finish, then start the new release on a new schema. [Procedure](REFERENCE.md#initialization-and-upgrades).
 - **Changing a task's contract.** Workers route by name. For an incompatible change, use a new
   name such as `word_count_v2`, start its workers, switch producers, then drain the old name.
   Dedupe and concurrency limits are scoped by name, so their domains split.

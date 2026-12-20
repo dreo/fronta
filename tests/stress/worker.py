@@ -31,7 +31,6 @@ def definition(config, name="stress"):
     @task(
         name,
         input=Input,
-        max_attempts=config.get("max_attempts", 3),
         max_concurrency=config.get("type_limit"),
         max_concurrency_per_key=config.get("key_limit"),
     )

@@ -7,10 +7,9 @@ from datetime import timedelta
 
 import psycopg
 import pytest
-from psycopg import sql
 
-from fronta import Client, ConfigurationError, State, TaskNotFound, Worker, postgres
-from fronta.model import NewTask, Policy
+from fronta import Client, ConfigurationError, Reason, State, TaskNotFound, Worker, postgres
+from fronta.model import NewTask
 from tests.conftest import settle, wait_until
 from tests.stress.backfill import feed_backfill_soak
 from tests.workers import In, sleep_task
@@ -47,9 +46,9 @@ async def claim(client, conn):
     )[0]
 
 
-async def seed(client, conn):
+async def seed(client, conn, retries=0):
     await client.store.publish_types(conn, [sleep_task.spec])
-    return await client.store.enqueue(conn, NewTask("sleep", "{}", Policy()), notify=False)
+    return await client.store.enqueue(conn, NewTask("sleep", "{}", retries), notify=False)
 
 
 async def backlog(conn, name="workflow"):
@@ -114,7 +113,7 @@ async def test_filters_and_registration_start_with_later_transitions(client, con
         client.subscribe("terminal"),
     ):
         new_id = await seed(client, conn)
-        await client.store.enqueue(conn, NewTask("other", "{}", Policy()), notify=False)
+        await client.store.enqueue(conn, NewTask("other", "{}"), notify=False)
         row = await claim(client, conn)
         assert row.id == old_id
         await settle(client, conn, row, "succeed", "null")
@@ -126,9 +125,7 @@ async def test_filters_and_registration_start_with_later_transitions(client, con
 
 async def test_reaction_enqueue_and_ack_share_a_transaction(client, conn):
     async with client.subscribe("workflow", states=[State.QUEUED], types=["source"]) as feed:
-        source_id = await client.store.enqueue(
-            conn, NewTask("source", "{}", Policy()), notify=False
-        )
+        source_id = await client.store.enqueue(conn, NewTask("source", "{}"), notify=False)
         batch = await pull(feed)
         child = await batch.enqueue(sleep_task, In())
         with pytest.raises(TaskNotFound):
@@ -169,7 +166,7 @@ async def test_delayed_commit_with_lower_sequence_is_never_skipped(client, conn,
         client.subscribe("workflow", states=[State.QUEUED]) as feed,
         await psycopg.AsyncConnection.connect(dsn) as caller,
     ):
-        late = await client.store.enqueue(caller, NewTask("sleep", "{}", Policy()), notify=True)
+        late = await client.store.enqueue(caller, NewTask("sleep", "{}"), notify=True)
         early = await seed(client, conn)
         batch = await pull(feed)
         assert [e.id for e in batch.events] == [early]
@@ -185,38 +182,46 @@ async def test_delayed_commit_with_lower_sequence_is_never_skipped(client, conn,
 @pytest.mark.parametrize("outcome", ["retry", "fail", "queued_cancel", "running_cancel", "reap"])
 async def test_terminal_paths_and_retry_sequences(client, conn, outcome):
     async with client.subscribe("workflow", states=list(State)) as feed:
-        task_id = await seed(client, conn)
+        task_id = await seed(client, conn, retries=1)
         if outcome == "queued_cancel":
             await client.store.request_cancel(conn, task_id)
-            expected = [("queued", 0), ("cancelled", 0)]
+            expected = [("queued", 0, None), ("cancelled", 0, "cancelled")]
         else:
             row = await claim(client, conn)
             if outcome == "running_cancel":
                 await client.store.request_cancel(conn, task_id)
                 await client.store.request_cancel(conn, task_id)
-                await settle(client, conn, row, "cancel")
-                expected = [("queued", 0), ("running", 1), ("cancelled", 1)]
+                await settle(client, conn, row, Reason.CANCELLED)
+                expected = [
+                    ("queued", 0, None),
+                    ("running", 1, None),
+                    ("cancelled", 1, "cancelled"),
+                ]
             elif outcome == "fail":
-                await settle(client, conn, row, "fail_final", "{}")
-                expected = [("queued", 0), ("running", 1), ("failed", 1)]
+                await settle(client, conn, row, Reason.NON_RETRYABLE, "{}")
+                expected = [
+                    ("queued", 0, None),
+                    ("running", 1, None),
+                    ("failed", 1, "non_retryable"),
+                ]
             else:
                 if outcome == "reap":
                     await conn.execute("UPDATE fronta.tasks SET lease_until=now()-interval '1s'")
                     await client.store.reap(conn)
                 else:
-                    await settle(client, conn, row, "fail", "{}")
+                    await settle(client, conn, row, Reason.ERROR, "{}")
                 await conn.execute("UPDATE fronta.tasks SET run_at=now()")
                 row = await claim(client, conn)
                 await settle(client, conn, row, "succeed", "null")
                 expected = [
-                    ("queued", 0),
-                    ("running", 1),
-                    ("queued", 1),
-                    ("running", 2),
-                    ("succeeded", 2),
+                    ("queued", 0, None),
+                    ("running", 1, None),
+                    ("queued", 1, "worker_lost" if outcome == "reap" else "error"),
+                    ("running", 2, None),
+                    ("succeeded", 2, None),
                 ]
         batch = await pull(feed)
-        assert [(e.state.value, e.attempt) for e in batch.events] == expected
+        assert [(e.state.value, e.attempt, e.reason) for e in batch.events] == expected
         await batch.ack()
 
 
@@ -250,7 +255,7 @@ async def test_unsubscribe_waits_for_its_batch_without_blocking_other_subscripti
 
             await wait_until(waiting)
             unrelated = await asyncio.wait_for(
-                client.store.enqueue(conn, NewTask("other", "{}", Policy()), notify=False), 1
+                client.store.enqueue(conn, NewTask("other", "{}"), notify=False), 1
             )
             other_batch = await pull(other)
             assert [event.id for event in other_batch.events] == [unrelated]
@@ -270,7 +275,7 @@ async def test_old_snapshot_cannot_publish_after_subscription_deletion(client, c
         async with await psycopg.AsyncConnection.connect(dsn) as deleting:
             await deleting.execute("DELETE FROM fronta.subscriptions WHERE name='workflow'")
             publishing = asyncio.create_task(
-                client.store.enqueue(conn, NewTask("sleep", "{}", Policy()), notify=False)
+                client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
             )
             try:
 
@@ -320,9 +325,9 @@ async def retained(conn, count=20, *, states=("succeeded",), types=("sleep",)):
     return await (
         await conn.execute(
             "INSERT INTO fronta.tasks (type, state, input, attempt, max_attempts, "
-            "attempt_timeout_s, backoff_base_s, backoff_factor, backoff_cap_s, finished_at) "
+            "finished_at) "
             "SELECT (%s::text[])[1 + ((g-1) / %s) %% %s], "
-            "(%s::text[])[1 + (g-1) %% %s], '{}', g %% 3, 3, 30, 1, 2, 3600, now() "
+            "(%s::text[])[1 + (g-1) %% %s], '{}', g %% 3, 3, now() "
             "FROM generate_series(1, %s) g RETURNING id, type, state, attempt",
             (list(types), len(states), len(types), list(states), len(states), count),
         )
@@ -612,18 +617,15 @@ async def test_backfilled_events_get_fresh_retention(client, conn):
 
 
 @pytest.mark.parametrize("backfill", [None, False, True, 0])
-@pytest.mark.parametrize("column", ["backfill", "generation"])
-async def test_an_old_schema_is_actionable(client, conn, backfill, column):
-    await conn.execute(
-        sql.SQL("ALTER TABLE fronta.subscriptions DROP COLUMN {}").format(sql.Identifier(column))
-    )
-    await conn.execute("UPDATE fronta.meta SET value='1' WHERE key='schema_version'")
+async def test_another_schema_version_is_refused_before_registration(client, conn, backfill):
+    update = "UPDATE fronta.meta SET value=%s WHERE key='schema_version'"
+    await conn.execute(update, ("1",))
     try:
-        with pytest.raises(ConfigurationError, match="fronta db init"):
+        with pytest.raises(ConfigurationError, match=r"version 1.*fronta db init"):
             await register(client, backfill=backfill)
         assert await (await conn.execute("SELECT name FROM fronta.subscriptions")).fetchall() == []
     finally:
-        await postgres.init_schema(conn)
+        await conn.execute(update, (str(postgres.SCHEMA_VERSION),))
     await register(client, states=[State.QUEUED], backfill=backfill)
     task_id = await seed(client, conn)
     assert await backlog(conn) == [(task_id, "queued", 0)]

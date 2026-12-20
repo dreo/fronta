@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from fronta import Client, Settings, State, Worker, task
+from fronta import Client, Reason, Settings, State, Worker, task
 from fronta.model import Hint
 from tests.conftest import FAST, wait_until
 from tests.workers import In, sleep_task
@@ -30,7 +30,7 @@ async def test_running_task_is_stopped_within_the_grace_period_and_cancelled(
 ):
     observed: dict[str, Any] = {}
 
-    @task("observe", input=In, attempt_timeout=30)
+    @task("observe", input=In)
     async def observe(ctx: Any, inp: In) -> None:
         del inp
         try:
@@ -47,8 +47,7 @@ async def test_running_task_is_stopped_within_the_grace_period_and_cancelled(
             lambda: _state(client, task_id, State.CANCELLED), timeout=settings.grace_s + 3
         )
     row = await client.get_task(task_id)
-    assert row.failures == 0
-    assert row.error is None
+    assert (row.reason, row.error, row.attempt) == (Reason.CANCELLED, None, 1)
     assert row.finished_at is not None
     assert row.token is None
     assert observed == {"cancelled_event": True}
@@ -108,7 +107,7 @@ async def test_delayed_cancel_hint_does_not_stop_a_requeued_attempt(client, conn
         finish.set()
         await wait_until(lambda: _state(client, task_id, State.SUCCEEDED))
     row = await client.get_task(task_id)
-    assert (row.attempt, row.failures, row.result) == (2, 0, "done")
+    assert (row.attempt, row.reason, row.result) == (2, None, "done")
 
 
 async def test_cancel_of_a_terminal_task_is_refused(client, conn, run_worker):
@@ -127,7 +126,7 @@ async def test_a_result_produced_after_the_stop_does_not_undo_the_cancel(
 ):
     """Once the worker issued the stop, the recorded cause decides, not a late return value."""
 
-    @task("late", input=In, attempt_timeout=30)
+    @task("late", input=In)
     async def late(ctx: Any, inp: In) -> str:
         del ctx, inp
         try:

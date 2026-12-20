@@ -1,32 +1,33 @@
--- Every input row is independently fenced. A stale token cannot prevent other outcomes.
+-- Ends attempts: the table of stops in REFERENCE.md ("Lifecycle") is the CASE of `locked`.
+-- Each row is fenced on its own, so a stale token cannot prevent other outcomes. Only a running task
+-- has a token; a condition on the state would make the planner read the index of running tasks with
+-- all its dead entries.
 WITH outcomes AS ({outcomes}), locked AS (
-    SELECT t.id, c.token, c.kind, c.data
+    SELECT t.id, c.token, c.kind, c.reason, c.data, CASE
+        WHEN c.kind = 'succeed' THEN 'succeeded'
+        WHEN c.reason IN ('non_retryable', 'invalid_input', 'invalid_result') THEN 'failed'
+        WHEN t.cancel_requested_at IS NOT NULL THEN 'cancelled'
+        WHEN c.kind = 'release' OR t.attempt < t.max_attempts THEN 'queued'
+        ELSE 'failed' END AS state
     FROM fronta.tasks t JOIN outcomes c ON t.id = c.id
-    WHERE t.state = 'running' AND t.token = c.token
+    WHERE t.token = c.token
     ORDER BY t.id FOR UPDATE OF t
 ), applied AS (
 UPDATE fronta.tasks t SET
-    state = CASE c.kind
-        WHEN 'succeed' THEN 'succeeded'
-        WHEN 'fail_final' THEN 'failed'
-        WHEN 'cancel' THEN 'cancelled'
-        WHEN 'release' THEN CASE WHEN t.cancel_requested_at IS NULL THEN 'queued' ELSE 'cancelled' END
-        WHEN 'fail' THEN CASE WHEN t.cancel_requested_at IS NOT NULL THEN 'cancelled'
-            WHEN t.failures + 1 < t.max_attempts THEN 'queued' ELSE 'failed' END END,
+    state = c.state,
+    reason = CASE WHEN c.state = 'cancelled' THEN 'cancelled'
+        WHEN c.kind = 'release' THEN t.reason ELSE c.reason END,
     result = CASE WHEN c.kind = 'succeed' THEN c.data::jsonb ELSE t.result END,
-    error = CASE WHEN c.kind IN ('fail', 'fail_final') THEN c.data::jsonb ELSE t.error END,
-    failures = t.failures + CASE WHEN c.kind IN ('fail', 'fail_final') THEN 1 ELSE 0 END,
-    run_at = CASE WHEN c.kind = 'release' THEN now()
-        WHEN c.kind = 'fail' AND t.cancel_requested_at IS NULL AND t.failures + 1 < t.max_attempts
-        THEN {backoff} ELSE t.run_at END,
-    finished_at = CASE WHEN c.kind IN ('succeed', 'fail_final', 'cancel')
-        OR t.cancel_requested_at IS NOT NULL OR (c.kind = 'fail' AND t.failures + 1 >= t.max_attempts)
-        THEN now() END,
+    error = CASE WHEN c.kind = 'fail' AND c.data IS NOT NULL THEN c.data::jsonb ELSE t.error END,
+    -- A released task never started: it gets its attempt and its place in the queue back.
+    attempt = CASE WHEN c.kind = 'release' THEN t.attempt - 1 ELSE t.attempt END,
+    started_at = CASE WHEN c.kind = 'release' THEN NULL ELSE t.started_at END,
+    run_at = CASE WHEN c.state <> 'queued' OR c.kind = 'release' THEN t.run_at
+        WHEN c.reason IN ('shutdown', 'worker_lost') THEN now()
+        ELSE now() + make_interval(secs => {backoff}) END,
+    finished_at = CASE WHEN c.state <> 'queued' THEN now() END,
     token = NULL, lease_until = NULL
--- The locked CTE already checked state and holds each row through this update. Repeating the
--- state filter here can pick a running-state scan with quadratic joins when stats are stale.
 FROM locked c WHERE t.id = c.id AND t.token = c.token
-    AND (c.kind <> 'cancel' OR t.cancel_requested_at IS NOT NULL)
-RETURNING t.id, t.type, t.state, t.attempt
+RETURNING t.id, t.type, t.state, t.attempt, t.reason
 ), published AS ({published})
 SELECT id, type, state FROM applied

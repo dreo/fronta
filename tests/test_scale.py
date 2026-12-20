@@ -25,11 +25,11 @@ from tests.workers import In, Out, sleep_task
 TOKEN = "stress-token"  # noqa: S105  # test fixture value
 
 BULK = """
-INSERT INTO fronta.tasks (type, state, input, priority, run_at, max_attempts, attempt_timeout_s,
-    backoff_base_s, backoff_factor, backoff_cap_s, finished_at, concurrency_key, token, lease_until)
+INSERT INTO fronta.tasks (type, state, input, priority, run_at, max_attempts, finished_at,
+    concurrency_key, token, lease_until)
 SELECT %(type)s, %(state)s, '{}', (random() * %(priorities)s)::int,
        now() + make_interval(secs => %(offset_s)s + (random() * %(spread_s)s)::int),
-       3, 30, 1, 2, 3600,
+       3,
        CASE WHEN %(state)s IN ('succeeded', 'failed', 'cancelled')
             THEN now() - make_interval(secs => %(age_s)s) END,
        CASE WHEN %(keys)s > 0 THEN 'ck' || (g %% %(keys)s)::text END,
@@ -306,7 +306,7 @@ async def test_two_thousand_quick_tasks_through_a_fleet_exactly_once_without_lea
         await wait_until(lambda: _count_is(conn, "succeeded", 2_000), timeout=180)
     elapsed = time.monotonic() - started
     cur = await conn.execute(
-        "SELECT count(*) FILTER (WHERE attempt = 1 AND failures = 0) FROM fronta.tasks"
+        "SELECT count(*) FILTER (WHERE attempt = 1 AND reason IS NULL) FROM fronta.tasks"
     )
     assert (await cur.fetchone())[0] == 2_000  # exactly once, no retries
     assert 2_000 / elapsed > 40, elapsed  # measured ~110 tasks/s on a laptop Docker Postgres
@@ -342,7 +342,6 @@ async def test_limits_hold_under_a_burst_of_six_hundred_keyed_tasks(client, conn
         "keyed_burst",
         input=In,
         output=Out,
-        attempt_timeout=30,
         max_concurrency=8,
         max_concurrency_per_key=1,
     )
@@ -352,9 +351,8 @@ async def test_limits_hold_under_a_burst_of_six_hundred_keyed_tasks(client, conn
     await client.store.publish_types(conn, [keyed_burst.spec])
     async with conn.cursor() as cur:
         await cur.executemany(
-            "INSERT INTO fronta.tasks (type, state, input, concurrency_key, max_attempts,"
-            " attempt_timeout_s, backoff_base_s, backoff_factor, backoff_cap_s)"
-            " VALUES ('keyed_burst', 'queued', %s, %s, 3, 30, 1, 2, 3600)",
+            "INSERT INTO fronta.tasks (type, state, input, concurrency_key, max_attempts)"
+            " VALUES ('keyed_burst', 'queued', %s, %s, 3)",
             [
                 (f'{{"n": {i}, "sleep_s": 0.02, "key": "k{i % 30}"}}', f"k{i % 30}")
                 for i in range(600)
@@ -441,7 +439,7 @@ async def _own_connections_only(conn):
     return (await cur.fetchone())[0] == 0
 
 
-@task("keyed_scale", input=In, output=Out, attempt_timeout=30, max_concurrency_per_key=1)
+@task("keyed_scale", input=In, output=Out, max_concurrency_per_key=1)
 async def keyed_scale(ctx: Any, inp: In) -> Out:
     return await workers._timed_sleep(ctx, inp)
 

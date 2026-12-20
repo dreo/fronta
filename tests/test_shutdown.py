@@ -13,9 +13,9 @@ from typing import Any
 import psycopg
 import pytest
 
-from fronta import Sandbox, State, Worker, process_task, sandbox, task
+from fronta import Reason, Sandbox, State, Worker, process_task, sandbox, task
 from fronta import worker as worker_module
-from fronta.model import NewTask, Policy
+from fronta.model import NewTask
 from fronta.worker import EXIT_FATAL
 from tests.conftest import leftover_sandboxes, wait_until
 from tests.workers import In, blocker_task, long_proc, sleep_task, stubborn_task
@@ -30,35 +30,35 @@ async def is_running(client, task_id):
 
 
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
-async def test_graceful_signal_finishes_quick_attempts_and_releases_the_rest(
+async def test_graceful_signal_finishes_quick_attempts_and_stops_the_rest(
     client, conn, settings, subprocess_worker, sig
 ):
     await client.store.publish_types(conn, [sleep_task.spec])
     quick = await client.enqueue(sleep_task, In(n=1, sleep_s=0.5))
-    slow = await client.enqueue(sleep_task, In(n=2, sleep_s=60))
+    slow = await client.enqueue(sleep_task, In(n=2, sleep_s=60), retries=1)
+    once = await client.enqueue(sleep_task, In(n=3, sleep_s=60))
     proc = subprocess_worker("tests.subworkers:crash_worker")
     await wait_until(lambda: is_running(client, slow), timeout=20)
-    await wait_until(lambda: is_running(client, quick), timeout=20)
+    await wait_until(lambda: is_running(client, once), timeout=20)
     proc.send_signal(sig)
     assert proc.wait(timeout=settings.grace_s + 20) == 0
     finished = await client.get_task(quick)
     assert finished.state is State.SUCCEEDED
-    released = await client.get_task(slow)
-    assert released.state is State.QUEUED
-    assert released.failures == 0
-    assert released.attempt == 1
-    assert released.token is None
-    assert released.error is None
+    stopped = await client.get_task(slow)
+    assert (stopped.state, stopped.reason, stopped.attempt) == (State.QUEUED, Reason.SHUTDOWN, 1)
+    assert stopped.token is None
+    failed = await client.get_task(once)  # its handler ran: without retries it never starts again
+    assert (failed.state, failed.reason, failed.attempt) == (State.FAILED, Reason.SHUTDOWN, 1)
     cur = await conn.execute("SELECT run_at <= now() FROM fronta.tasks WHERE id = %s", (slow,))
     assert (await cur.fetchone())[0] is True
-    # Nothing was claimed after the signal: the released task stays queued.
+    # Nothing was claimed after the signal: the task stays queued.
     time.sleep(1.0)
     assert (await client.get_task(slow)).state is State.QUEUED
 
 
 async def test_second_signal_skips_the_grace_wait(client, conn, subprocess_worker):
     await client.store.publish_types(conn, [sleep_task.spec])
-    slow = await client.enqueue(sleep_task, In(sleep_s=60))
+    slow = await client.enqueue(sleep_task, In(sleep_s=60), retries=1)
     proc = subprocess_worker("tests.subworkers:crash_worker", FRONTA_GRACE_S="30")
     await wait_until(lambda: is_running(client, slow), timeout=20)
     started = time.monotonic()
@@ -67,36 +67,35 @@ async def test_second_signal_skips_the_grace_wait(client, conn, subprocess_worke
     proc.send_signal(signal.SIGTERM)
     assert proc.wait(timeout=20) == 0
     assert time.monotonic() - started < 15
-    assert (await client.get_task(slow)).state is State.QUEUED
+    assert (await client.get_task(slow)).reason is Reason.SHUTDOWN
 
 
-async def test_in_process_shutdown_releases_running_attempts(client, run_worker):
+async def test_in_process_shutdown_stops_running_attempts(client, run_worker):
     async with run_worker(Worker(client, [sleep_task])):
-        slow = await client.enqueue(sleep_task, In(sleep_s=60))
+        slow = await client.enqueue(sleep_task, In(sleep_s=60), retries=1)
         await wait_until(lambda: is_running(client, slow))
-    released = await client.get_task(slow)
-    assert released.state is State.QUEUED
-    assert released.failures == 0
+    stopped = await client.get_task(slow)
+    assert (stopped.state, stopped.reason) == (State.QUEUED, Reason.SHUTDOWN)
 
 
-async def test_handler_ignoring_cancellation_is_fatal_after_fencing_and_releasing(
+async def test_handler_ignoring_cancellation_is_fatal_after_every_outcome_is_stored(
     client, conn, subprocess_worker
 ):
     await client.store.publish_types(conn, [stubborn_task.spec])
     await client.store.publish_types(conn, [sleep_task.spec])
     stubborn = await client.enqueue(stubborn_task, In())
-    bystander = await client.enqueue(sleep_task, In(sleep_s=60))
-    proc = subprocess_worker("tests.subworkers:fatal_worker")
+    env = {"FRONTA_ATTEMPT_TIMEOUT_S": "4", "FRONTA_KILL_TIMEOUT_S": "0.5"}
+    proc = subprocess_worker("tests.subworkers:fatal_worker", **env)
     await wait_until(lambda: is_running(client, stubborn), timeout=20)
+    await asyncio.sleep(3)  # the worker must exit before the bystander reaches its own timeout
+    bystander = await client.enqueue(sleep_task, In(sleep_s=60), retries=1)
     await wait_until(lambda: is_running(client, bystander), timeout=20)
-    # attempt timeout 1 s + grace 1 s + kill timeout 2 s, then the worker must exit 70.
+    # attempt timeout 4 s + grace 1 s + kill timeout 0.5 s, then the worker must exit 70.
     assert proc.wait(timeout=60) == EXIT_FATAL
     fenced = await client.get_task(stubborn)
-    assert fenced.state is State.FAILED  # max_attempts 1: the timeout was recorded
-    assert fenced.error["type"] == "AttemptTimeout"
-    released = await client.get_task(bystander)
-    assert released.state is State.QUEUED
-    assert released.failures == 0
+    assert (fenced.state, fenced.reason) == (State.FAILED, Reason.TIMEOUT)
+    stopped = await client.get_task(bystander)
+    assert (stopped.state, stopped.reason, stopped.attempt) == (State.QUEUED, Reason.SHUTDOWN, 1)
     stderr = proc.stderr.read().decode()
     assert "ignored cancellation" in stderr
 
@@ -125,7 +124,7 @@ async def test_a_claim_that_lands_after_the_shutdown_signal_is_released_not_star
 ):
     entered: list[int] = []
 
-    @task("entering", input=In, attempt_timeout=30)
+    @task("entering", input=In)
     async def entering(ctx: Any, inp: In) -> None:
         del inp
         entered.append(ctx.task_id)
@@ -148,10 +147,9 @@ async def test_a_claim_that_lands_after_the_shutdown_signal_is_released_not_star
         await wait_until(lambda: _released(client, task_id), timeout=10)
     row = await client.get_task(task_id)
     assert row.state is State.QUEUED
-    assert row.attempt == 1  # it was claimed ...
-    assert row.failures == 0  # ... and given back without a charge
+    assert row.attempt == 0  # given back: the handler never ran, so no attempt was used
     assert row.token is None
-    assert entered == []  # ... and the handler never ran
+    assert entered == []
 
 
 async def test_graceful_shutdown_waits_for_an_unresolved_final_transition(
@@ -234,9 +232,7 @@ async def test_a_failing_scavenger_does_not_stop_the_reaper(
 
     monkeypatch.setattr(sandbox, "scavenge_orphans", broken)
     await client.store.publish_types(conn, [sleep_task.spec])
-    task_id = await client.store.enqueue(
-        conn, NewTask("sleep", "{}", sleep_task.policy), notify=False
-    )
+    task_id = await client.store.enqueue(conn, NewTask("sleep", "{}", retries=1), notify=False)
     stale = (
         await client.store.claim(conn, types=["sleep"], worker="ghost", lease_s=0.1, count=1)
         or [None]
@@ -250,7 +246,7 @@ async def test_a_failing_scavenger_does_not_stop_the_reaper(
 
 async def _released(client, task_id):
     row = await client.get_task(task_id)
-    return row.state is State.QUEUED and row.attempt >= 1
+    return row.state is State.QUEUED and row.worker is not None
 
 
 async def _threads_back_to(count):
@@ -259,7 +255,7 @@ async def _threads_back_to(count):
 
 async def _reaped_and_rerun(client, task_id):
     row = await client.get_task(task_id)
-    return row.failures >= 1 and row.state is State.SUCCEEDED
+    return row.attempt == 2 and row.state is State.SUCCEEDED
 
 
 async def test_a_second_signal_during_phase_two_settles_every_controller_before_exit(
@@ -329,8 +325,7 @@ async def test_the_release_of_an_unstarted_claim_retries_through_an_outage(
         await wait_until(lambda: _released(client, task_id), timeout=15)
     assert outage["left"] == 0
     row = await client.get_task(task_id)
-    assert row.state is State.QUEUED
-    assert row.failures == 0
+    assert (row.state, row.attempt) == (State.QUEUED, 0)
 
 
 @requires_linux
@@ -350,15 +345,12 @@ async def test_a_second_signal_during_phase_two_settles_a_process_runner_and_its
         "hostile_shutdown",
         ["/bin/sh", "-c", "trap '' TERM; setsid sleep 600 & sleep 600"],
         input=In,
-        attempt_timeout=600,
         sandbox=Sandbox(max_pids=20),
     )
     worker = Worker(client, [hostile])
     run = asyncio.create_task(worker.run())
     await asyncio.wait_for(worker.started.wait(), 15)
-    task_id = await client.store.enqueue(
-        conn, NewTask("hostile_shutdown", "{}", hostile.policy), notify=False
-    )
+    task_id = await client.store.enqueue(conn, NewTask("hostile_shutdown", "{}"), notify=False)
     await wait_until(lambda: _state_is(client, task_id, State.RUNNING), timeout=10)
     await wait_until(lambda: _has_task_marker(task_id), timeout=10)
     with caplog.at_level("ERROR", logger="fronta.worker"):
@@ -430,9 +422,7 @@ async def batch_claims(client, conn, count=16, types=None):
 async def batch_seed(client, conn, definition=sleep_task, count=16):
     await client.store.publish_types(conn, [definition.spec])
     return [
-        await client.store.enqueue(
-            conn, NewTask(definition.name, "{}", Policy(max_attempts=2)), notify=False
-        )
+        await client.store.enqueue(conn, NewTask(definition.name, "{}", retries=1), notify=False)
         for _ in range(count)
     ]
 
@@ -482,7 +472,7 @@ async def test_process_batch_settles_sandboxes_before_acknowledging_outcomes(
         await wait_until(started)
         await client.store.request_cancel(conn, ids[0])
         await wait_until(terminal, timeout=30)
-    assert Counter(c.kind for c in written) == {"succeed": 11, "cancel": 1}
+    assert Counter(c.reason for c in written) == {None: 11, Reason.CANCELLED: 1}
     assert (await client.get_task(ids[0])).state is State.CANCELLED
     assert [(await client.get_task(i)).attempt for i in ids] == [1] * len(ids)
 
@@ -501,6 +491,5 @@ async def test_shutdown_releases_every_unstarted_batch_row(client, conn, monkeyp
     assert await worker.run() == 0
     for i in ids:
         row = await client.get_task(i)
-        assert row.state is State.QUEUED
-        assert row.failures == 0
+        assert (row.state, row.attempt) == (State.QUEUED, 0)
         assert row.result is None

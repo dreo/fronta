@@ -72,35 +72,35 @@ class Twisted(BaseModel):
         return f"v={value}"
 
 
-@task("strict_in", input=Strict, attempt_timeout=30)
+@task("strict_in", input=Strict)
 async def strict_in(ctx: Any, inp: Strict) -> dict[str, Any]:
     del ctx
     RECEIVED.append(inp)
     return {"when": inp.when.isoformat(), "ident": str(inp.ident), "count": inp.count}
 
 
-@task("aliased_in", input=Aliased, attempt_timeout=30)
+@task("aliased_in", input=Aliased)
 async def aliased_in(ctx: Any, inp: Aliased) -> dict[str, Any]:
     del ctx
     RECEIVED.append(inp)
     return {"user_id": inp.user_id, "note": inp.note}
 
 
-@task("choices_in", input=Choices, attempt_timeout=30)
+@task("choices_in", input=Choices)
 async def choices_in(ctx: Any, inp: Choices) -> str:
     del ctx
     RECEIVED.append(inp)
     return inp.name
 
 
-@task("wrapped_in", input=Wrapped, attempt_timeout=30)
+@task("wrapped_in", input=Wrapped)
 async def wrapped_in(ctx: Any, inp: Wrapped) -> dict[str, Any]:
     del ctx
     RECEIVED.append(inp)
     return {"raw": inp.raw, "user_id": inp.inner.user_id, "tags": inp.tags}
 
 
-@task("twisted_in", input=Twisted, attempt_timeout=30)
+@task("twisted_in", input=Twisted)
 async def twisted_in(ctx: Any, inp: Twisted) -> int:
     del ctx
     return inp.value
@@ -149,7 +149,7 @@ async def test_a_legacy_row_stored_by_field_name_still_validates(client, conn, r
     RECEIVED.clear()
     async with run_worker(Worker(client, [aliased_in])):
         legacy = await client.store.enqueue(
-            conn, NewTask("aliased_in", '{"user_id": 5}', aliased_in.policy), notify=False
+            conn, NewTask("aliased_in", '{"user_id": 5}'), notify=False
         )
         row = await _settled(client, legacy)
     assert row.state is State.SUCCEEDED, row.error
@@ -181,9 +181,7 @@ async def test_invalid_values_are_still_rejected(client, conn, run_worker):
         )
     async with run_worker(Worker(client, [strict_in])):
         # A row that bypassed enqueue validation fails at claim, without retry, as before.
-        bad = await client.store.enqueue(
-            conn, NewTask("strict_in", '{"when": 1}', strict_in.policy), notify=False
-        )
+        bad = await client.store.enqueue(conn, NewTask("strict_in", '{"when": 1}'), notify=False)
         row = await _settled(client, bad)
     assert row.state is State.FAILED
     assert row.error["type"] == "InputValidationError"

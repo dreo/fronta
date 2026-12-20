@@ -210,9 +210,9 @@ async def verify_loss(conn, expected):
             " count(*) FILTER(WHERE state='succeeded') terminal,"
             " max(attempt) attempts FROM public.receipts GROUP BY task_id)"
             " SELECT count(*) total, count(*) FILTER(WHERE t.id IS NULL OR r.task_id IS NULL"
-            " OR t.state<>'succeeded' OR t.attempt<>1+t.failures OR r.initial<>1"
-            " OR r.claimed<>t.attempt OR r.reaped<>t.failures OR r.terminal<>1"
-            " OR r.attempts<>t.attempt) bad, coalesce(sum(t.failures),0) reaped"
+            " OR t.state<>'succeeded' OR t.attempt<>1+r.reaped OR r.initial<>1"
+            " OR r.claimed<>t.attempt OR r.terminal<>1"
+            " OR r.attempts<>t.attempt) bad, coalesce(sum(r.reaped),0) reaped"
             " FROM fronta.tasks t FULL JOIN r ON t.id=r.task_id",
         )
     )[0]
@@ -230,7 +230,7 @@ async def run(conn, dsn, args, directory, report):
         "lease_s": 10,
         "heartbeat_s": 3,
         "reaper_interval_s": 1,
-        "max_attempts": 100 if loss else 3,
+        "retries": 99 if loss else 2,
         "retention_s": 86400 if loss else 1200,
         "purge_interval_s": 60,
         "producers": 4,

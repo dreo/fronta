@@ -17,7 +17,7 @@ from collections import defaultdict
 import psycopg
 
 from fronta import Client, Worker, postgres
-from fronta.model import NewTask, Policy
+from fronta.model import NewTask
 from tests.conftest import running_all, wait_until
 from tests.stress.__main__ import (
     producer_processes,
@@ -165,7 +165,7 @@ async def contend(conn, client):
             client.settings.dsn, application_name="backfill-blocker"
         ) as holder,
     ):
-        await client.store.enqueue(holder, NewTask("held", "{}", Policy()), notify=True)
+        await client.store.enqueue(holder, NewTask("held", "{}"), notify=True)
         began = time.monotonic()
         client.store._backfill_blockers = timed
         try:
@@ -210,9 +210,8 @@ async def measure(conn, dsn, args, directory):
     )
     fleet = Fleet(dsn, config, directory)
     await conn.execute(
-        "INSERT INTO fronta.tasks (type, state, input, attempt, max_attempts, attempt_timeout_s, "
-        "backoff_base_s, backoff_factor, backoff_cap_s, finished_at) "
-        "SELECT 'history', 'succeeded', '{}', 1, 3, 300, 1, 2, 3600, now()-interval '1h' "
+        "INSERT INTO fronta.tasks (type, state, input, attempt, max_attempts, finished_at) "
+        "SELECT 'history', 'succeeded', '{}', 1, 3, now()-interval '1h' "
         "FROM generate_series(1, %s)",
         (args.history,),
     )
@@ -292,7 +291,7 @@ async def measure(conn, dsn, args, directory):
         bad_tasks = await scalar(
             conn,
             "SELECT count(*) FROM fronta.tasks "
-            "WHERE state<>'succeeded' OR attempt<>1 OR failures<>0",
+            "WHERE state<>'succeeded' OR attempt<>1 OR reason IS NOT NULL",
         )
         # The existing benchmark subscription deliberately keeps these live events so worker
         # publication has the same cost throughout the contention run.

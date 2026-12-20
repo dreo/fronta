@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import PurePosixPath
@@ -20,12 +19,6 @@ if TYPE_CHECKING:
 type JSON = dict[str, Any] | list[Any] | str | int | float | bool | None
 """Any JSON value. `Any` inside containers is the honest type of decoded JSON."""
 
-MAX_DURATION_S = 30 * 86400.0
-"""Upper bound for timeouts and backoff caps (30 days) so SQL interval math never overflows."""
-
-MAX_BACKOFF_FACTOR = 10.0
-"""With the exponent capped at 64 in SQL, factor <= 10 keeps `power()` inside float8 range."""
-
 MAX_NAME_BYTES = 255
 """Task type names travel in NOTIFY payloads and indexes."""
 
@@ -35,6 +28,9 @@ MAX_KEY_BYTES = 1024
 MIN_PRIORITY = -(2**31)
 MAX_PRIORITY = 2**31 - 1
 """`priority` is a 32-bit integer."""
+
+MAX_RETRIES = 2**31 - 2
+"""`max_attempts` (1 + retries) is a 32-bit integer."""
 
 
 def _check_text(value: str, what: str, max_bytes: int) -> None:
@@ -61,13 +57,9 @@ def check_key(value: str | None, what: str) -> None:
         _check_text(value, what, MAX_KEY_BYTES)
 
 
-def check_priority(value: int) -> None:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int)
-        or not (MIN_PRIORITY <= value <= MAX_PRIORITY)
-    ):
-        msg = f"priority must be an integer in [{MIN_PRIORITY}, {MAX_PRIORITY}], got {value!r}"
+def _check_integer(value: int, what: str, low: int, high: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        msg = f"{what} must be an integer in [{low}, {high}], got {value!r}"
         raise InvalidInput(msg)
 
 
@@ -79,21 +71,37 @@ class State(StrEnum):
     CANCELLED = "cancelled"
 
 
+class Reason(StrEnum):
+    """Why an attempt stopped without a result, or why a task is cancelled."""
+
+    ERROR = "error"
+    NON_RETRYABLE = "non_retryable"
+    INVALID_INPUT = "invalid_input"
+    INVALID_RESULT = "invalid_result"
+    TIMEOUT = "timeout"
+    SHUTDOWN = "shutdown"
+    WORKER_LOST = "worker_lost"
+    """The lease ended without an outcome. Nobody can know if the handler ran: perhaps it did."""
+    CANCELLED = "cancelled"
+
+
 class Executor(StrEnum):
     ASYNCIO = "asyncio"
     PROCESS = "process"
 
 
-type CompletionKind = Literal["succeed", "fail", "fail_final", "release", "cancel"]
-
-
 @dataclass(frozen=True, slots=True)
 class Completion:
-    """A fenced attempt outcome, held only until its durable batch commit."""
+    """A fenced attempt outcome, held only until its durable batch commit.
+
+    `fail` has a reason, which decides whether a retry is possible. `release` gives back a task
+    whose handler never started, so it uses no attempt. `data` is JSON: the result or the error.
+    """
 
     id: int
     token: UUID
-    kind: CompletionKind
+    kind: Literal["succeed", "fail", "release"]
+    reason: Reason | None = None
     data: str | None = None
 
 
@@ -124,88 +132,17 @@ class TaskEvent:
     type: str
     state: State
     attempt: int
-
-
-def _check_finite(name: str, value: float, low: float, high: float) -> None:
-    if not (isinstance(value, int | float) and math.isfinite(value) and low <= value <= high):
-        msg = f"{name} must be a finite number in [{low}, {high}], got {value!r}"
-        raise ValueError(msg)
-
-
-@dataclass(frozen=True, slots=True)
-class Backoff:
-    """Retry n waits `min(cap_s, base_s * factor**(n-1))` seconds, jittered to `[d/2, d]`."""
-
-    base_s: float = 1.0
-    factor: float = 2.0
-    cap_s: float = 3600.0
-
-    def __post_init__(self) -> None:
-        _check_finite("backoff.base_s", self.base_s, 0.0, MAX_DURATION_S)
-        _check_finite("backoff.factor", self.factor, 1.0, MAX_BACKOFF_FACTOR)
-        _check_finite("backoff.cap_s", self.cap_s, 0.0, MAX_DURATION_S)
-        if self.base_s > self.cap_s:
-            msg = f"backoff.base_s ({self.base_s}) must not exceed backoff.cap_s ({self.cap_s})"
-            raise ValueError(msg)
-
-    def to_json(self) -> dict[str, float]:
-        return {"base_s": self.base_s, "factor": self.factor, "cap_s": self.cap_s}
-
-    @classmethod
-    def from_json(cls, data: dict[str, Any]) -> Backoff:
-        return cls(
-            base_s=float(data["base_s"]), factor=float(data["factor"]), cap_s=float(data["cap_s"])
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class Policy:
-    """Retry, timeout and concurrency policy of a task type. Snapshotted per task at enqueue."""
-
-    max_attempts: int = 3
-    attempt_timeout_s: float = 3600.0
-    backoff: Backoff = field(default_factory=Backoff)
-    max_concurrency: int | None = None
-    max_concurrency_per_key: int | None = None
-
-    def __post_init__(self) -> None:
-        if not (isinstance(self.max_attempts, int) and self.max_attempts >= 1):
-            msg = f"max_attempts must be an integer >= 1, got {self.max_attempts!r}"
-            raise ValueError(msg)
-        _check_finite("attempt_timeout_s", self.attempt_timeout_s, 0.001, MAX_DURATION_S)
-        for name in ("max_concurrency", "max_concurrency_per_key"):
-            value = getattr(self, name)
-            if value is not None and not (isinstance(value, int) and value >= 1):
-                msg = f"{name} must be None or an integer >= 1, got {value!r}"
-                raise ValueError(msg)
-
-    def to_json(self) -> dict[str, Any]:
-        return {
-            "max_attempts": self.max_attempts,
-            "attempt_timeout_s": self.attempt_timeout_s,
-            "backoff": self.backoff.to_json(),
-            "max_concurrency": self.max_concurrency,
-            "max_concurrency_per_key": self.max_concurrency_per_key,
-        }
-
-    @classmethod
-    def from_json(cls, data: dict[str, Any]) -> Policy:
-        return cls(
-            max_attempts=int(data["max_attempts"]),
-            attempt_timeout_s=float(data["attempt_timeout_s"]),
-            backoff=Backoff.from_json(data["backoff"]),
-            max_concurrency=data.get("max_concurrency"),
-            max_concurrency_per_key=data.get("max_concurrency_per_key"),
-        )
+    reason: Reason | None
 
 
 @dataclass(frozen=True, slots=True)
 class TaskRow:
-    """One row of `fronta.tasks`."""
+    """One row of `fronta.tasks`. `reason` and `error` tell how the last ended attempt stopped."""
 
     id: int
     type: str
     state: State
+    reason: Reason | None
     priority: int
     key: str | None
     concurrency_key: str | None
@@ -214,10 +151,7 @@ class TaskRow:
     error: dict[str, Any] | None
     progress: JSON
     attempt: int
-    failures: int
     max_attempts: int
-    attempt_timeout_s: float
-    backoff: Backoff
     token: UUID | None
     lease_until: datetime | None
     worker: str | None
@@ -231,16 +165,16 @@ class TaskRow:
 
 @dataclass(frozen=True, slots=True)
 class TaskSummary:
-    """List row omitting JSON values, backoff/timeout policy, token and lease."""
+    """List row omitting JSON values, token and lease."""
 
     id: int
     type: str
     state: State
+    reason: Reason | None
     priority: int
     key: str | None
     concurrency_key: str | None
     attempt: int
-    failures: int
     max_attempts: int
     worker: str | None
     cancel_requested_at: datetime | None
@@ -258,7 +192,8 @@ class TaskTypeRow:
     executor: Executor
     input_schema: dict[str, Any]
     output_schema: dict[str, Any] | None
-    policy: Policy
+    max_concurrency: int | None
+    max_concurrency_per_key: int | None
     fingerprint: str
     updated_at: datetime
     paused: bool = False
@@ -272,7 +207,8 @@ class TaskTypeSpec:
     executor: Executor
     input_schema: dict[str, Any]
     output_schema: dict[str, Any] | None
-    policy: Policy
+    max_concurrency: int | None
+    max_concurrency_per_key: int | None
 
     @property
     def fingerprint(self) -> str:
@@ -282,7 +218,8 @@ class TaskTypeSpec:
                 "executor": self.executor.value,
                 "input_schema": self.input_schema,
                 "output_schema": self.output_schema,
-                "policy": self.policy.to_json(),
+                "max_concurrency": self.max_concurrency,
+                "max_concurrency_per_key": self.max_concurrency_per_key,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -296,7 +233,7 @@ class NewTask:
 
     type: str
     input_json: str
-    policy: Policy
+    retries: int = 0
     priority: int = 0
     run_at: datetime | None = None
     key: str | None = None
@@ -307,7 +244,8 @@ class NewTask:
         check_name(self.type)
         check_key(self.key, "key")
         check_key(self.concurrency_key, "concurrency_key")
-        check_priority(self.priority)
+        _check_integer(self.retries, "retries", 0, MAX_RETRIES)
+        _check_integer(self.priority, "priority", MIN_PRIORITY, MAX_PRIORITY)
         if self.run_at is not None and self.run_at.tzinfo is None:
             msg = "run_at must be timezone-aware"
             raise InvalidInput(msg)

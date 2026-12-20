@@ -8,6 +8,7 @@ import pytest
 from fronta import (
     NotRequeueable,
     PayloadTooLarge,
+    Reason,
     State,
     TaskNotFound,
     UnknownTaskType,
@@ -42,7 +43,7 @@ async def test_pause_survives_publish_and_other_types_drain(client, conn, run_wo
 
 
 @pytest.mark.parametrize("terminal", [State.FAILED, State.CANCELLED])
-async def test_requeue_resets_failures_and_emits_a_new_transition(
+async def test_requeue_starts_once_more_and_emits_a_new_transition(
     client, conn, run_worker, terminal
 ):
     await client.store.publish_types(conn, [sleep_task.spec])
@@ -50,21 +51,15 @@ async def test_requeue_resets_failures_and_emits_a_new_transition(
     rows = await client.store.claim(conn, types=["sleep"], worker="operator", lease_s=30, count=1)
     if terminal is State.CANCELLED:
         await client.store.request_cancel(conn, task_id)
-    await settle(
-        client,
-        conn,
-        rows[0],
-        "fail" if terminal is State.CANCELLED else "fail_final",
-        '{"reason":"test"}',
-    )
+    assert await settle(client, conn, rows[0], Reason.ERROR, '{"message":"test"}') is terminal
     async with client.subscribe("requeue", states=[State.QUEUED]) as feed:
         await client.requeue(task_id)
         batch = await asyncio.wait_for(anext(feed), 2)
-        assert [(e.id, e.attempt) for e in batch.events] == [(task_id, 1)]
+        assert [(e.id, e.attempt, e.reason) for e in batch.events] == [(task_id, 1, None)]
         await batch.ack()
     row = await client.get_task(task_id)
-    assert row.failures == 0
-    assert row.error == {"reason": "test"}
+    assert (row.attempt, row.max_attempts, row.reason) == (1, 2, None)
+    assert row.error == {"message": "test"}
     assert row.cancel_requested_at is None
     assert row.metadata == {"trace": "abc"}
     async with run_worker(Worker(client, [sleep_task])):

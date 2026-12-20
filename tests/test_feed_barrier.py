@@ -13,7 +13,7 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from fronta import Client, State, Worker, postgres
-from fronta.model import NewTask, Policy
+from fronta.model import NewTask
 from tests.conftest import MAINT_DSN, wait_until
 from tests.test_feed import (
     backlog,
@@ -108,7 +108,7 @@ async def test_old_snapshot_late_xid_then_idle_transaction(
             await writer.set_isolation_level(psycopg.IsolationLevel[isolation])
             await gate.execute("SELECT pg_advisory_lock(730019)")
             writing = tg.create_task(
-                client.store.enqueue(writer, NewTask("sleep", "{}", Policy()), notify=True)
+                client.store.enqueue(writer, NewTask("sleep", "{}"), notify=True)
             )
 
             async def gated():
@@ -167,7 +167,7 @@ async def test_single_role_read_only_snapshot_then_enqueue(client, conn, plain_c
         creating = tg.create_task(register(plain_client, states=[State.QUEUED], backfill=True))
         await wait_captured(captures)
         assert writer.info.backend_pid in {r[1] for r in captures[0][1]}
-        task_id = await client.store.enqueue(writer, NewTask("sleep", "{}", Policy()), notify=True)
+        task_id = await client.store.enqueue(writer, NewTask("sleep", "{}"), notify=True)
         assert not creating.done()
         assert await backlog(conn) == []
         await writer.commit()
@@ -213,7 +213,7 @@ async def test_cancelled_barrier_resumes_with_independent_fixed_sets(
         await psycopg.AsyncConnection.connect(dsn) as later,
         asyncio.TaskGroup() as tg,
     ):
-        old_id = await client.store.enqueue(old, NewTask("sleep", "{}", Policy()), notify=True)
+        old_id = await client.store.enqueue(old, NewTask("sleep", "{}"), notify=True)
         entered = asyncio.Event()
         original = client.store._backfill_blockers
 
@@ -237,7 +237,7 @@ async def test_cancelled_barrier_resumes_with_independent_fixed_sets(
         await wait_captured(captures, 2)
         assert all(old.info.backend_pid in {r[1] for r in rows} for _, rows in captures)
         assert await pending_marker(conn) == marker
-        later_id = await client.store.enqueue(later, NewTask("sleep", "{}", Policy()), notify=True)
+        later_id = await client.store.enqueue(later, NewTask("sleep", "{}"), notify=True)
         await old.commit()
         await asyncio.gather(*consumers)
         # New transactions do not extend either wait; this one still has an uncommitted event.
@@ -278,7 +278,7 @@ async def test_recreated_name_cannot_use_previous_generations_barrier(
         await entered.wait()
         old_generation = await subscription_generation(conn)
         await client.unsubscribe("workflow")
-        task_id = await client.store.enqueue(writer, NewTask("sleep", "{}", Policy()), notify=True)
+        task_id = await client.store.enqueue(writer, NewTask("sleep", "{}"), notify=True)
         new = tg.create_task(register(client, states=[State.QUEUED], backfill=True))
         await wait_captured(captures, 2)
         new_marker = await pending_marker(conn)
@@ -306,7 +306,7 @@ async def test_open_reaction_batch_does_not_stall_workers_or_other_feeds(
         client.subscribe("other") as other,
         asyncio.TaskGroup() as tg,
     ):
-        await client.store.enqueue(conn, NewTask("source", "{}", Policy()), notify=False)
+        await client.store.enqueue(conn, NewTask("source", "{}"), notify=False)
         held = await pull(feed)
         creating = tg.create_task(register(client, backfill=True))
         await wait_captured(captures)
@@ -345,7 +345,7 @@ async def test_long_blocker_warning_is_diagnostic(
         if hidden:
             await writer.execute("SET track_activities=off")
         await writer.set_autocommit(False)
-        await client.store.enqueue(writer, NewTask("sleep", "{}", Policy()), notify=True)
+        await client.store.enqueue(writer, NewTask("sleep", "{}"), notify=True)
         creating = tg.create_task(register(plain_client if hidden else client, backfill=True))
         await wait_captured(captures)
 
@@ -379,7 +379,7 @@ async def test_other_database_transactions_do_not_delay_backfill(client, conn, c
 async def test_disconnected_blocker_releases_barrier(client, conn, dsn, captures):
     async with asyncio.timeout(10), contextlib.AsyncExitStack() as stack:
         writer = await stack.enter_async_context(await psycopg.AsyncConnection.connect(dsn))
-        await client.store.enqueue(writer, NewTask("sleep", "{}", Policy()), notify=True)
+        await client.store.enqueue(writer, NewTask("sleep", "{}"), notify=True)
         async with asyncio.TaskGroup() as tg:
             creating = tg.create_task(register(client, states=[State.QUEUED], backfill=True))
             await wait_captured(captures)

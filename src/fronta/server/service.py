@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 from jsonschema import Draft202012Validator
@@ -11,7 +11,7 @@ from jsonschema import Draft202012Validator
 from fronta import codec
 from fronta.client import encode_metadata
 from fronta.errors import InvalidInput, PayloadTooLarge, UnknownTaskType
-from fronta.model import JSON, NewTask, Policy
+from fronta.model import JSON, NewTask
 
 _VALIDATOR_CACHE_SIZE = 128
 """Compiled schema validators kept per fingerprint (a republish changes the fingerprint)."""
@@ -20,33 +20,11 @@ if TYPE_CHECKING:
     from datetime import datetime
 
     from fronta.client import Client
-    from fronta.model import State, TaskRow, TaskSummary, TaskTypeRow
+    from fronta.model import State, TaskRow, TaskTypeRow
 
 
 def task_to_dict(row: TaskRow) -> dict[str, Any]:
-    data = asdict(row)
-    data["state"] = row.state.value
-    data["token"] = None  # never expose the execution token
-    return data
-
-
-def summary_to_dict(row: TaskSummary) -> dict[str, Any]:
-    data = asdict(row)
-    data["state"] = row.state.value
-    return data
-
-
-def task_type_to_dict(row: TaskTypeRow) -> dict[str, Any]:
-    return {
-        "name": row.name,
-        "executor": row.executor.value,
-        "input_schema": row.input_schema,
-        "output_schema": row.output_schema,
-        "policy": row.policy.to_json(),
-        "fingerprint": row.fingerprint,
-        "updated_at": row.updated_at,
-        "paused": row.paused,
-    }
+    return {**asdict(row), "token": None}  # never expose the execution token
 
 
 class Service:
@@ -72,15 +50,16 @@ class Service:
     async def stop(self) -> None:
         await self.client.close()
 
-    async def list_task_types(self) -> list[TaskTypeRow]:
+    async def list_task_types(self) -> list[dict[str, Any]]:
         async with self.client.store.short() as tx:
-            return await self.client.store.get_task_types(tx)
+            return [asdict(row) for row in await self.client.store.get_task_types(tx)]
 
     async def enqueue(  # noqa: PLR0913  # the operation's parameters, as specified
         self,
         task_type: str,
         input: dict[str, Any],
         *,
+        retries: int = 0,
         priority: int = 0,
         run_at: datetime | None = None,
         key: str | None = None,
@@ -96,7 +75,7 @@ class Service:
         new = NewTask(
             type=task_type,
             input_json=encoded,
-            policy=Policy(),
+            retries=retries,
             priority=priority,
             run_at=run_at,
             key=key,
@@ -109,7 +88,7 @@ class Service:
             msg = f"unknown task type {task_type!r}"
             raise UnknownTaskType(msg)
         self._validate(row, input)
-        return await self.client._enqueue(replace(new, policy=row.policy))
+        return await self.client._enqueue(new)
 
     def _validate(self, row: TaskTypeRow, input: dict[str, Any]) -> None:
         validator = self._validators.get(row.fingerprint)
@@ -145,6 +124,6 @@ class Service:
             type=type, state=state, key=key, before=before, limit=page
         )
         return {
-            "items": [summary_to_dict(row) for row in items],
+            "items": [asdict(row) for row in items],
             "next": items[-1].id if len(items) == page else None,
         }

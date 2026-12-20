@@ -11,14 +11,13 @@ permanently at claim time.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Protocol
 
 from pydantic import BaseModel, ValidationError
 
 from fronta import codec
 from fronta.errors import InvalidInput, PayloadTooLarge
-from fronta.model import Backoff, Executor, Policy, Sandbox, TaskTypeSpec, check_name
+from fronta.model import Executor, Sandbox, TaskTypeSpec, check_name
 
 if TYPE_CHECKING:
     import asyncio
@@ -47,10 +46,6 @@ class Context[StateT](Protocol):
 type Handler[InputT: BaseModel, OutputT] = Callable[[Context[Any], InputT], Awaitable[OutputT]]
 
 
-def _seconds(value: float | timedelta) -> float:
-    return value.total_seconds() if isinstance(value, timedelta) else float(value)
-
-
 def dump_input(model: BaseModel) -> dict[str, Any]:
     """The stored representation of a validated input (see the module docstring)."""
     value = model.model_dump(mode="json", by_alias=True, round_trip=True)
@@ -66,25 +61,31 @@ def load_input[M: BaseModel](model: type[M], text: str) -> M:
 
 
 class TaskDefinition[InputT: BaseModel, OutputT]:
-    """An asyncio task type: name, models, policy and the handler."""
+    """An asyncio task type: name, models, limits and the handler."""
 
     executor = Executor.ASYNCIO
 
-    def __init__(
+    def __init__(  # noqa: PLR0913  # one keyword per field
         self,
         name: str,
         *,
         input_model: type[InputT],
         output_model: type[BaseModel] | None,
-        policy: Policy,
         handler: Handler[InputT, OutputT] | None,
+        max_concurrency: int | None,
+        max_concurrency_per_key: int | None,
     ) -> None:
         check_name(name)
+        for limit in (max_concurrency, max_concurrency_per_key):
+            if limit is not None and not (isinstance(limit, int) and limit >= 1):
+                msg = f"a concurrency limit must be None or an integer >= 1, got {limit!r}"
+                raise ValueError(msg)
         self.name = name
         self.input_model = input_model
         self.output_model = output_model
-        self.policy = policy
         self.handler = handler
+        self.max_concurrency = max_concurrency
+        self.max_concurrency_per_key = max_concurrency_per_key
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self.name!r}>"
@@ -100,7 +101,8 @@ class TaskDefinition[InputT: BaseModel, OutputT]:
                 if self.output_model is None
                 else self.output_model.model_json_schema(mode="serialization")
             ),
-            policy=self.policy,
+            max_concurrency=self.max_concurrency,
+            max_concurrency_per_key=self.max_concurrency_per_key,
         )
 
     def encode_input(self, input: InputT | Mapping[str, Any], cap: int) -> str:
@@ -136,89 +138,69 @@ class ProcessTaskDefinition[InputT: BaseModel](TaskDefinition[InputT, dict[str, 
 
     executor = Executor.PROCESS
 
-    def __init__(
+    def __init__(  # noqa: PLR0913  # one keyword per field
         self,
         name: str,
         *,
         argv: tuple[str, ...],
         input_model: type[InputT],
-        policy: Policy,
         sandbox: Sandbox,
+        max_concurrency: int | None,
+        max_concurrency_per_key: int | None,
     ) -> None:
         if not argv:
             msg = "argv must not be empty"
             raise ValueError(msg)
         super().__init__(
-            name, input_model=input_model, output_model=None, policy=policy, handler=None
+            name,
+            input_model=input_model,
+            output_model=None,
+            handler=None,
+            max_concurrency=max_concurrency,
+            max_concurrency_per_key=max_concurrency_per_key,
         )
         self.argv = argv
         self.sandbox = sandbox
 
 
-def _policy(
-    max_attempts: int,
-    attempt_timeout: float | timedelta,
-    backoff: Backoff,
-    max_concurrency: int | None,
-    max_concurrency_per_key: int | None,
-) -> Policy:
-    return Policy(
-        max_attempts=max_attempts,
-        attempt_timeout_s=_seconds(attempt_timeout),
-        backoff=backoff,
-        max_concurrency=max_concurrency,
-        max_concurrency_per_key=max_concurrency_per_key,
-    )
-
-
-def task[InputT: BaseModel, OutputT](  # noqa: PLR0913  # one keyword per policy field
+def task[InputT: BaseModel, OutputT](
     name: str,
     *,
     input: type[InputT],
     output: type[BaseModel] | None = None,
-    max_attempts: int = 3,
-    attempt_timeout: float | timedelta = 3600.0,
-    backoff: Backoff | None = None,
     max_concurrency: int | None = None,
     max_concurrency_per_key: int | None = None,
 ) -> Callable[[Handler[InputT, OutputT]], TaskDefinition[InputT, OutputT]]:
     """Declare an asyncio task type. Decorates `async def handler(ctx, input) -> output`."""
-    policy = _policy(
-        max_attempts,
-        attempt_timeout,
-        backoff or Backoff(),
-        max_concurrency,
-        max_concurrency_per_key,
-    )
 
     def decorate(handler: Handler[InputT, OutputT]) -> TaskDefinition[InputT, OutputT]:
         return TaskDefinition(
-            name, input_model=input, output_model=output, policy=policy, handler=handler
+            name,
+            input_model=input,
+            output_model=output,
+            handler=handler,
+            max_concurrency=max_concurrency,
+            max_concurrency_per_key=max_concurrency_per_key,
         )
 
     return decorate
 
 
-def process_task[InputT: BaseModel](  # noqa: PLR0913  # one keyword per policy field
+def process_task[InputT: BaseModel](  # noqa: PLR0913  # one keyword per field
     name: str,
     argv: tuple[str, ...] | list[str],
     *,
     input: type[InputT],
     sandbox: Sandbox | None = None,
-    max_attempts: int = 3,
-    attempt_timeout: float | timedelta = 3600.0,
-    backoff: Backoff | None = None,
     max_concurrency: int | None = None,
     max_concurrency_per_key: int | None = None,
 ) -> ProcessTaskDefinition[InputT]:
     """Declare a sandboxed process task type. `argv[0]` is resolved inside the sandbox."""
-    policy = _policy(
-        max_attempts,
-        attempt_timeout,
-        backoff or Backoff(),
-        max_concurrency,
-        max_concurrency_per_key,
-    )
     return ProcessTaskDefinition(
-        name, argv=tuple(argv), input_model=input, policy=policy, sandbox=sandbox or Sandbox()
+        name,
+        argv=tuple(argv),
+        input_model=input,
+        sandbox=sandbox or Sandbox(),
+        max_concurrency=max_concurrency,
+        max_concurrency_per_key=max_concurrency_per_key,
     )
