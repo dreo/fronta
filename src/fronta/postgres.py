@@ -537,6 +537,20 @@ SELECT t.* FROM (
         state=sql.SQL("s.state"),
     )
 )
+# The same for the tasks of one run.
+_LIST_OF_RUN = sql.SQL("""
+SELECT t.* FROM unnest(%(states)s::text[]) s(state) CROSS JOIN LATERAL (
+    {one_range}
+) t ORDER BY t.id DESC LIMIT %(limit)s
+""").format(
+    one_range=_LIST_STATE.format(
+        cols=_columns(_SUMMARY_COLUMNS),
+        range=sql.SQL("""t.run_id = %(run_id)s
+    AND (%(type)s::text IS NULL OR t.type = %(type)s)
+    AND (%(key)s::text IS NULL OR t.key = %(key)s)"""),
+        state=sql.SQL("s.state"),
+    )
+)
 
 
 def _in_state(state: str) -> sql.SQL:
@@ -1143,7 +1157,10 @@ class PostgresStore(PostgresRuns):
 
     async def list_tasks(self, conn: Conn, flt: TaskFilter) -> list[TaskSummary]:
         params: dict[str, Any] = asdict(flt)
-        if flt.key is not None or (flt.type is None and flt.state is None):
+        params["states"] = list(State) if flt.state is None else [flt.state]
+        if flt.run_id is not None:
+            query: sql.Composed = _LIST_OF_RUN
+        elif flt.key is not None or (flt.type is None and flt.state is None):
             conditions = [sql.SQL("TRUE")] + [
                 sql.SQL(f"{name} = %({name})s")
                 for name in ("type", "state", "key")
@@ -1158,7 +1175,6 @@ class PostgresStore(PostgresRuns):
             query = _LIST_STATE_OF_ALL_TYPES
         else:
             query = _LIST_RANGES
-            params["states"] = list(State) if flt.state is None else [flt.state]
         async with conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(query, params)
             return [_summary(rec) for rec in await cur.fetchall()]

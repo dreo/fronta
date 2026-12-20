@@ -11,7 +11,7 @@ from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row, tuple_row
 
 from fronta.errors import NotRequeueable, TaskNotFound
-from fronta.model import Reason, RunEvent, RunRow, State, WorkflowStats
+from fronta.model import Reason, RunDetail, RunEvent, RunRow, State, WorkflowStats
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -37,6 +37,15 @@ _NEXT = sql.SQL("SELECT {columns} FROM fronta.next_run(%(workflow)s, %(after)s)"
     columns=_COLUMNS
 )
 _LIST = sql.SQL("SELECT {columns} FROM fronta.runs {where} ORDER BY id DESC LIMIT %(limit)s")
+_GET = sql.SQL("""
+SELECT {columns}, (
+    SELECT count(*) FROM fronta.run_events e WHERE e.workflow = r.workflow AND e.run_id = r.id
+) AS events, (
+    SELECT coalesce(jsonb_object_agg(t.state, t.n), '{{}}') FROM (
+        SELECT state, count(*) AS n FROM fronta.tasks WHERE run_id = r.id GROUP BY state) t
+) AS tasks
+FROM fronta.runs r WHERE id = %(id)s
+""").format(columns=_COLUMNS)
 
 
 def _event(record: tuple[Any, ...]) -> RunEvent:
@@ -165,6 +174,14 @@ class PostgresRuns:
         where = sql.SQL("WHERE {}").format(sql.SQL(" AND ").join(conditions))
         query = _LIST.format(columns=_COLUMNS, where=where if conditions else sql.SQL(""))
         return await self._runs(conn, query, params)
+
+    async def get_run(self, conn: Conn, run_id: int) -> RunDetail | None:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            rec = await (await cur.execute(_GET, {"id": run_id})).fetchone()
+        if rec is None:
+            return None
+        tasks, events = rec.pop("tasks"), rec.pop("events")
+        return RunDetail(RunRow(**rec), events, {s: tasks[s] for s in State if s in tasks})
 
     async def workflow_backlog(self, conn: Conn, types: list[str]) -> list[WorkflowStats]:
         cur = await conn.execute("SELECT * FROM fronta.workflow_backlog(%s::text[])", (types,))

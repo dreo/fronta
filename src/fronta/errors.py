@@ -53,6 +53,10 @@ class TaskNotFound(FrontaError):
     """No task with this id."""
 
 
+class RunNotFound(FrontaError):
+    """No run with this `RunRow.id`."""
+
+
 class NotCancellable(FrontaError):
     """The task is already terminal."""
 

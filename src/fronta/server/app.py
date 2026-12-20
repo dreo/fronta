@@ -25,6 +25,7 @@ from fronta.errors import (
     NotCancellable,
     NotRequeueable,
     PayloadTooLarge,
+    RunNotFound,
     TaskNotFound,
     UnknownTaskType,
 )
@@ -48,6 +49,7 @@ NO_MCP = "no MCP endpoint here: the server needs pip install 'fronta[mcp]'"
 _STATUS_BY_ERROR: dict[type[Exception], int] = {
     UnknownTaskType: 404,
     TaskNotFound: 404,
+    RunNotFound: 404,
     NotCancellable: 409,
     NotRequeueable: 409,
     PayloadTooLarge: 413,

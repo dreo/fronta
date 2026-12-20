@@ -104,6 +104,17 @@ BEGIN
 END;
 $fronta$;
 
+-- The open tasks of a run: one range of `tasks_run_idx` for each state. With `state IN (...)` the planner takes the
+-- index of another column and reads all open tasks of the database, if there were few at the last ANALYZE. Only
+-- `tasks_run_idx` has a range of these three columns. `run_id = p_run` must not be added: PostgreSQL then uses it as
+-- the only bound and reads all tasks of the run.
+CREATE OR REPLACE FUNCTION fronta.open_tasks(p_run bigint) RETURNS SETOF bigint LANGUAGE sql STABLE AS $fronta$
+    SELECT t.id FROM unnest(ARRAY['queued', 'running']) s(state) CROSS JOIN LATERAL (
+        SELECT t.id FROM fronta.tasks t WHERE t.run_id IS NOT NULL AND (t.run_id, t.state, t.id) > (p_run, s.state, 0)
+            AND (t.run_id, t.state, t.id) <= (p_run, s.state, 9223372036854775807)
+        ORDER BY t.run_id, t.state, t.id) t
+$fronta$;
+
 -- Closes a run and cancels its open tasks. Returns the running ones: they get a cancel request.
 CREATE OR REPLACE FUNCTION fronta.cancel_run(p_workflow text, p_run bigint) RETURNS SETOF bigint
 LANGUAGE plpgsql VOLATILE SET enable_seqscan = off AS $fronta$
@@ -111,7 +122,9 @@ BEGIN
     UPDATE fronta.runs r SET cancelled_at = now(), error = NULL, failures = 0 WHERE r.id = p_run;
     DELETE FROM fronta.run_events e WHERE e.workflow = p_workflow AND e.run_id = p_run;
     RETURN QUERY WITH open AS (
-        SELECT t.id FROM fronta.tasks t WHERE t.run_id = p_run AND t.state IN ('queued', 'running')
+        SELECT t.id FROM fronta.tasks t
+        WHERE t.id = ANY(ARRAY(SELECT fronta.open_tasks(p_run)))
+            AND t.finished_at IS NULL  -- it can end during the wait for its lock
         ORDER BY t.id FOR UPDATE  -- in the order of completions and renewals
     ), applied AS (
         UPDATE fronta.tasks t SET cancel_requested_at = coalesce(t.cancel_requested_at, now()),
@@ -180,7 +193,7 @@ RETURNS bigint LANGUAGE sql VOLATILE SET enable_seqscan = off AS $fronta$
                         WHERE y.created_at >= now() - make_interval(secs => p_idle) ORDER BY y.id LIMIT 1), 9223372036854775807)
                     -- Both checks are here too, so that runs that stay do not fill the batch each time.
                     AND NOT EXISTS (SELECT 1 FROM fronta.run_events e WHERE e.workflow = i.workflow AND e.run_id = i.id)
-                    AND NOT EXISTS (SELECT 1 FROM fronta.tasks t WHERE t.run_id = i.id AND t.state IN ('queued', 'running'))
+                    AND NOT EXISTS (SELECT 1 FROM fronta.open_tasks(i.id))
                 ORDER BY i.id LIMIT p_batch))
         FOR UPDATE SKIP LOCKED
     ), gone AS (
@@ -189,7 +202,7 @@ RETURNS bigint LANGUAGE sql VOLATILE SET enable_seqscan = off AS $fronta$
         WHERE r.id = old.id AND CASE WHEN r.cancelled_at IS NULL
                 THEN r.updated_at < now() - make_interval(secs => p_idle)
                 ELSE r.cancelled_at < now() - make_interval(secs => p_closed) END
-            AND NOT EXISTS (SELECT 1 FROM fronta.tasks t WHERE t.run_id = r.id AND t.state IN ('queued', 'running'))
+            AND NOT EXISTS (SELECT 1 FROM fronta.open_tasks(r.id))
         RETURNING r.id, r.workflow
     ), news AS (
         DELETE FROM fronta.run_events e USING gone WHERE e.workflow = gone.workflow AND e.run_id = gone.id
@@ -231,7 +244,7 @@ LANGUAGE sql STABLE SET enable_seqscan = off AS $fronta$
             FROM fronta.run_events e JOIN fronta.tasks t ON t.id = e.task_id
             WHERE e.workflow = n.workflow AND e.seq = n.first),
         coalesce(f.runs, 0), (
-            SELECT r.error || jsonb_build_object('run', r.key, 'failures', r.failures) FROM fronta.runs r
+            SELECT r.error || jsonb_build_object('run', r.key, 'run_id', r.id, 'failures', r.failures) FROM fronta.runs r
             WHERE r.workflow = f.workflow AND r.failures > 0 ORDER BY r.updated_at DESC LIMIT 1),
         coalesce(d.n, 0), extract(epoch FROM now() - d.first)
     FROM news n FULL JOIN failing f USING (workflow) FULL JOIN due d USING (workflow)

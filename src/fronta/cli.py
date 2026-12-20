@@ -26,7 +26,7 @@ from fronta.worker import Worker
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 
-    from fronta.model import LimitRow
+    from fronta.model import LimitRow, RunRow
 
 log = logging.getLogger(__name__)
 
@@ -397,6 +397,17 @@ def _print_fields(fields: Mapping[str, object], prefix: str = "") -> None:
             click.echo(f"{label}: {_clean(value)}")
 
 
+_before = click.option("--before", type=integer, help="Only ids below this one: the next page.")
+_limit = click.option(
+    "--limit",
+    type=integer,
+    callback=lambda ctx, param, value: click.IntRange(1, 1000).convert(value, param, ctx),
+    default=50,
+    show_default=True,
+    help="At most this many, up to 1000.",
+)
+
+
 @task.command("get")
 @click.argument("id", type=integer)
 @_dsn
@@ -413,15 +424,9 @@ def task_get(dsn: str, id: int) -> None:
 @click.option("--type", help="Only this task type.")
 @click.option("--state", type=click.Choice([s.value for s in State]), help="Only this state.")
 @click.option("--key", help="Only this key.")
-@click.option("--before", type=integer, help="Only ids below this one: the next page.")
-@click.option(
-    "--limit",
-    type=integer,
-    callback=lambda ctx, param, value: click.IntRange(1, 1000).convert(value, param, ctx),
-    default=50,
-    show_default=True,
-    help="At most this many, up to 1000.",
-)
+@click.option("--run", "run_id", type=integer, help="Only tasks of the run with this id.")
+@_before
+@_limit
 @_dsn
 def task_list(  # noqa: PLR0913  # one parameter for each option
     *,
@@ -429,13 +434,16 @@ def task_list(  # noqa: PLR0913  # one parameter for each option
     type: str | None,
     state: str | None,
     key: str | None,
+    run_id: int | None,
     before: int | None,
     limit: int,
 ) -> None:
     """List tasks, newest first."""
 
     async def operation(client: Client) -> None:
-        tasks = await client.list_tasks(type=type, state=state, key=key, before=before, limit=limit)
+        tasks = await client.list_tasks(
+            type=type, state=state, key=key, run_id=run_id, before=before, limit=limit
+        )
         _table(
             ["id", "type", "state", "reason", "attempt", "key", "limit key", "created"],
             [
@@ -448,3 +456,56 @@ def task_list(  # noqa: PLR0913  # one parameter for each option
             click.echo(f"more: --before {tasks[-1].id}")
 
     _operate(dsn, operation)
+
+
+@main.group()
+def run() -> None:
+    """Look at the runs of workflows."""
+
+
+@run.command("get")
+@click.argument("id", type=integer)
+@_dsn
+def run_get(dsn: str, id: int) -> None:
+    """Show the run ID (a number, see `run list`): its state, errors, events and tasks."""
+
+    async def operation(client: Client) -> None:
+        detail = await client._get_run(id)
+        _print_fields({**asdict(detail.run), "events": detail.events, "tasks": detail.tasks})
+
+    _operate(dsn, operation)
+
+
+@run.command("list")
+@click.option("--workflow", help="Only this workflow.")
+@click.option("--key", help="Only the run that the application gave this name.")
+@_before
+@_limit
+@_dsn
+def run_list(
+    dsn: str, workflow: str | None, key: str | None, before: int | None, limit: int
+) -> None:
+    """List workflow runs, newest first."""
+
+    async def operation(client: Client) -> None:
+        runs = await client.list_runs(workflow=workflow, id=key, before=before, limit=limit)
+        _table(
+            ["id", "workflow", "key", "now", "created", "last change"],
+            [
+                (r.id, r.workflow, r.key, _run_state(r), f"{r.created_at:%Y-%m-%d %H:%M:%S}",
+                 f"{r.updated_at:%Y-%m-%d %H:%M:%S}")
+                for r in runs
+            ],
+        )  # fmt: skip
+        if len(runs) == limit:
+            click.echo(f"more: --before {runs[-1].id}")
+
+    _operate(dsn, operation)
+
+
+def _run_state(run: RunRow) -> str:
+    if run.error is not None:
+        error = f"{run.error.get('type')}: {run.error.get('message')}"
+        times = "once" if run.failures == 1 else f"{run.failures} times"
+        return f"failed {times}: {error}"[:80]
+    return "open" if run.cancelled_at is None else "cancelled"

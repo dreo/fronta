@@ -134,10 +134,12 @@ def make_mcp(service: Service, body_limit: int) -> tuple[MCPServer[Any], ASGIApp
         return task_to_dict(await service.client.get_task(id))
 
     @tool(name="list_tasks", description="Task summaries, newest first; keyset by `before`.")
-    async def list_tasks(
+    async def list_tasks(  # noqa: PLR0913  # the operation's parameters, as specified
+        *,
         type: str | None = None,
         state: str | None = None,
         key: str | None = None,
+        run_id: Integer | None = None,
         before: Integer | None = None,
         limit: Integer | None = None,
     ) -> dict[str, Any]:
@@ -145,7 +147,31 @@ def make_mcp(service: Service, body_limit: int) -> tuple[MCPServer[Any], ASGIApp
             selected = None if state is None else State(state)
         except ValueError as exc:
             raise ToolError(f"invalid state {state!r}") from exc
-        return await service.list_tasks(type, selected, key, before, limit)
+        return await service.list_tasks(
+            type=type, state=selected, key=key, run_id=run_id, before=before, limit=limit
+        )
+
+    @tool(
+        name="list_runs",
+        description="Workflow runs, newest first; keyset by `before`. `key` is the name that the"
+        " application gave the run, `id` the number for get_run and list_tasks(run_id).",
+    )
+    async def list_runs(
+        workflow: str | None = None,
+        key: str | None = None,
+        before: Integer | None = None,
+        limit: Integer | None = None,
+    ) -> dict[str, Any]:
+        return await service.list_runs(workflow, key, before, limit)
+
+    @tool(
+        name="get_run",
+        description="One workflow run: its state, the last error of the workflow code (`failures`"
+        " in a row, next try at `not_before`), its `tasks` by state, and the `events` (finished"
+        " tasks) that wait for the workflow code.",
+    )
+    async def get_run(id: Integer) -> dict[str, Any]:
+        return await service.get_run(id)
 
     @tool(name="cancel", description="Cancel a queued task at once or a running one soon.")
     async def cancel(id: Integer) -> dict[str, Any]:
