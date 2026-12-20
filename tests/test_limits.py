@@ -780,13 +780,38 @@ async def test_an_attempt_that_never_started_gives_its_start_back(client, conn):
     assert await _claim(client, conn) is None  # this one did start
 
 
+@pytest.mark.postgres
+async def test_a_new_limit_returns_no_task_that_a_transaction_cancels(client, conn):
+    """It waited for the second one with the lock of the first: a deadlock with their cancels."""
+    await client.set_limit("service", running_per_key=1)
+    await client.store.publish_types(conn, [limited_task.spec])
+    async with client.run(_Nothing(), "a") as run:
+        ids = [await run.enqueue(limited_task, In(), limit_key="k") for _ in range(4)]
+    assert len(await batch_claims(client, conn, types=["limited"])) == 1  # it parks the others
+    assert [(await client.get_task(i)).waiting for i in ids[1:]] == [Waiting.KEY_LIMIT] * 3
+    async with client.run(_Nothing(), "a") as run:
+        await run.cancel_task(ids[2])
+        await asyncio.wait_for(client.set_limit("service", running_per_key=3), 2)
+        await run.cancel_task(ids[1])
+    states = [(await client.get_task(i)).state for i in ids]
+    assert states == [State.RUNNING, State.CANCELLED, State.CANCELLED, State.QUEUED]
+    await client.set_limit("service", running_per_key=3)
+    assert [row.id for row in await batch_claims(client, conn, types=["limited"])] == [ids[3]]
+
+
+class _Nothing:
+    async def on_events(self, run, events):
+        pass
+
+
 async def _days_pass(conn, days):
     async with conn.transaction():
         for change in (
             "UPDATE fronta.limits SET empty_at = empty_at - %s, updated_at = updated_at - %s",
             "UPDATE fronta.tasks SET started_at = started_at - %s, lease_until = lease_until + %s",
+            "UPDATE fronta.task_types SET updated_at = updated_at - %s",
         ):
-            await conn.execute(change, [timedelta(days=days)] * 2)
+            await conn.execute(change, [timedelta(days=days)] * change.count("%s"))
 
 
 async def _unstarted(client, conn, *, burst):
@@ -825,6 +850,21 @@ async def test_a_start_from_before_set_limit_does_not_come_back(client, conn):
     assert await settle(client, conn, unstarted, "release") is State.QUEUED
     await _days_pass(conn, 1)
     assert await batch_claims(client, conn, types=["limited"]) == []
+
+
+async def test_a_start_from_before_the_type_got_its_limit_gives_nothing_back(client, conn):
+    """It used nothing of the limit. Two tasks started at once under a rate of one per hour."""
+    await client.set_limit("service", rate=1, per=timedelta(hours=1), burst=1)
+    free = replace(limited_task.spec, name="free", limit_name=None)
+    await client.store.publish_types(conn, [limited_task.spec, free])
+    await client.store.enqueue(conn, NewTask("free", "{}"))
+    ((unstarted,), _) = await client.store.claim(conn, ["free"], "w", 30, 1, token=CLAIM_TOKEN)
+    for _ in range(2):
+        await client.enqueue(limited_task, In())
+    assert len(await batch_claims(client, conn, types=["limited"])) == 1
+    await client.store.publish_types(conn, [replace(free, limit_name="service")])
+    assert await settle(client, conn, unstarted, "release") is State.QUEUED
+    assert (await client.limits())[0].next_start_s > 3500
 
 
 @pytest.mark.parametrize(

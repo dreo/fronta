@@ -484,6 +484,23 @@ async def test_a_decided_start_that_waits_for_its_task_stops_no_other(client, co
         assert await asyncio.wait_for(starting, 5) == set()
 
 
+@pytest.mark.postgres
+async def test_a_start_that_comes_too_late_locks_no_task(client, conn):
+    """Its tasks belong to others. With a transaction that cancels them, it made a deadlock."""
+    store, gate = client.store, Gate()
+    await store.publish_types(conn, [job_task.spec])
+    one, two = await add(client, gate, "a", Job(n=1), Job(n=2))
+    await store.claim(conn, ["job"], "w", 30, 2, workflows=["Gate"], token=CLAIM_TOKEN)
+    await conn.execute("UPDATE fronta.tasks SET lease_until = now() - interval '1 s'")
+    assert len(await store.reap(conn)) == 2
+    leases = [(one, CLAIM_TOKEN), (two, CLAIM_TOKEN)]
+    async with client.run(gate, "a") as run:
+        await run.cancel_task(two)
+        assert await asyncio.wait_for(store.mark_started(conn, leases, 30), 2) == set()
+        await run.cancel_task(one)
+    assert [(await client.get_task(i)).state for i in (one, two)] == [State.CANCELLED] * 2
+
+
 async def test_a_shutdown_does_not_wait_for_a_decision(client, run_worker):
     begun = asyncio.Event()
 

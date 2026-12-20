@@ -44,7 +44,7 @@ class Model:
     specs: dict = field(default_factory=dict)
     limits: dict = field(default_factory=dict)  # name -> its numbers
     tokens: dict = field(default_factory=dict)  # one start per day: none comes back during the test
-    changed: dict = field(default_factory=dict)  # name -> the place of the last `set_limit`
+    changed: dict = field(default_factory=dict)  # limit or type -> the place of its last change
     paused: set = field(default_factory=set)
     queued: list = field(default_factory=list)
     running: list = field(default_factory=list)
@@ -116,7 +116,9 @@ class Model:
             name = self.limit(one.type)
             if outcome is Reason.SHUTDOWN:
                 one.place = next(self.place)
-            elif "rate" in self.limits.get(name, ()) and one.started > self.changed[name]:
+            elif "rate" in self.limits.get(name, ()) and one.started > max(
+                self.changed[name], self.changed.get(one.type, 0)
+            ):
                 self.tokens[name] += 1
                 await self.conn.execute(  # a token comes back without the time since its claim
                     "UPDATE fronta.limits SET empty_at = empty_at - interval '1 second'"
@@ -140,6 +142,8 @@ class Model:
     async def move(self):
         name = self.rnd.choice("abc")
         limit = self.rnd.choice(["x", "x", "y", "y", None])
+        if limit != self.limit(name):
+            self.changed[name] = next(self.place)
         self.specs[name] = replace(self.specs[name], limit_name=limit)
         await self.client.store.publish_types(self.conn, [self.specs[name]])
         await self.client._return_parked()  # as the worker does after it

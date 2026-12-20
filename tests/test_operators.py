@@ -1,6 +1,7 @@
 """Pauses, limits by the CLI, requeue, stats and task metadata."""
 
 import asyncio
+import re
 import secrets
 import time
 from dataclasses import replace
@@ -192,6 +193,84 @@ async def test_a_claim_ends_also_if_its_worker_does_not_read(client, conn, dsn):
         other.execute("SELECT fronta.set_paused('task', 'sleep', true)")
     ((row,), _) = await asyncio.wait_for(claiming, 5)
     assert row.input == {"data": data}
+
+
+def _answers(trace: str) -> list[tuple[str, int]]:
+    """What libpq sent and the bytes that came back, for each round trip."""
+    found = []
+    for part in re.split(r"\tReadyForQuery\t.*", trace)[:-1]:
+        found.append((part, sum(map(int, re.findall(r"^[-\d]+ [:.\d]+\tB\t(\d+)\t", part, re.M)))))
+    return found
+
+
+@pytest.mark.postgres
+async def test_no_answer_with_the_lock_of_all_claims_can_grow(client, conn, tmp_path):
+    """The lock lasts until the server has sent the answer. If that is more than the buffers of a
+    connection take and nobody reads it, a pause and all claims would wait."""
+    store, trace = client.store, tmp_path / "trace"
+    many = [replace(sleep_task.spec, name=f"{n:0250}", tags=("many",)) for n in range(1000)]
+    await store.publish_types(conn, [sleep_task.spec])
+    keys = [f"{n:01024}" for n in range(256)]
+    ids = await client.enqueue_many(sleep_task, [In()] * 256, key=keys, limit_key="k" * 1024)
+    cur = await conn.execute(
+        "INSERT INTO fronta.tasks (type, state, input, max_attempts, token, lease_until)"
+        " SELECT 'job', 'running', '{}', 1, %s, now() + interval '1 min'"
+        " FROM generate_series(1, 20000) RETURNING id",
+        (CLAIM_TOKEN,),
+    )
+    leases = [(id, CLAIM_TOKEN) for (id,) in await cur.fetchall()]
+    with trace.open("w") as file:
+        conn.pgconn.trace(file.fileno())
+        found = await store.publish_types(conn, many)
+        paused = await store.set_paused(conn, "tag", "many", paused=True)
+        claim = await store.claim(conn, ["sleep"], "w", 30, 256)
+        started = await store.mark_started(conn, leases, 30)
+        conn.pgconn.untrace()
+    sizes = _answers(trace.read_text())
+    with_lock = {
+        function: max(size for sent, size in sizes if f"fronta.{function}(" in sent)
+        for function in ("publish_types", "set_paused", "claim", "mark_started")
+    }
+    assert {function: size for function, size in with_lock.items() if size > 100_000} == {}
+    assert max(size for _, size in sizes) > 200_000  # the rest came without the lock
+    assert [p.name for p in found] == [s.name for s in many]
+    assert paused == {s.name: True for s in many}
+    assert [(row.id, row.key, row.limit_key) for row in claim.tasks] == [
+        (id, key, "k" * 1024) for id, key in zip(ids, keys, strict=True)
+    ]
+    assert len(started) == 20_000
+
+
+@pytest.mark.postgres
+async def test_two_deployments_at_once_do_not_mix(client, conn, dsn):
+    """Each one saw the types as they were before the other, and wrote only its own difference."""
+    one, two = (replace(sleep_task.spec, name=name) for name in ("one", "two"))
+    tagged = [replace(spec, tags=("hold",)) for spec in (one, two)]
+    for spec in (one, two):
+        await publish(client, spec)
+    await client.pause(tag="hold")
+
+    async def deploy(specs):
+        async with client.store.short() as tx:
+            return await client.store.publish_types(tx, specs)
+
+    async with await psycopg.AsyncConnection.connect(dsn) as claiming:
+        await claiming.execute(
+            "SELECT pg_advisory_xact_lock_shared(hashtextextended('fronta.claim', 0))"
+        )
+        deployments = []
+        for specs in ([tagged[0], two], [one, tagged[1]]):
+            deployments.append(asyncio.create_task(deploy(specs)))
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(deployments[-1]), 0.2)
+    first, second = await asyncio.wait_for(asyncio.gather(*deployments), 5)
+    assert [p.replaced for p in first] == [one.fingerprint, two.fingerprint]
+    assert [p.replaced for p in second] == [tagged[0].fingerprint, two.fingerprint]
+    types = await client.store.get_task_types(conn)
+    assert [(t.name, t.tags, t.paused) for t in types] == [
+        ("one", [], False),
+        ("two", ["hold"], True),
+    ]
 
 
 @pytest.mark.postgres

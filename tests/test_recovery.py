@@ -739,12 +739,12 @@ async def test_a_client_connects_again_soon_after_an_outage(client, maint_dsn):
 
 
 @pytest.mark.postgres
-async def test_all_types_are_published_in_one_round_trip(client):
-    """With one round trip for each type, the start of a worker depends on their number."""
+async def test_all_types_are_published_in_two_round_trips(client):
+    """With round trips for each type, the start of a worker depends on their number."""
     answers = []
 
     async def hold(_request, answer):
-        if b"o_replaced" in answer:  # the columns of publish_types()
+        if b"fingerprint\0" in answer or b"publish_types\0" in answer:  # names of columns
             answers.append(answer)
 
     async def handler(_ctx, _inp):
@@ -755,7 +755,7 @@ async def test_all_types_are_published_in_one_round_trip(client):
         worker = Worker(Client(relayed), definitions)
         worker.request_shutdown()  # after the checks of the start
         assert await worker.run() == 0
-    assert len(answers) == 1
+    assert len(answers) == 2
     async with client.store.short() as conn:
         assert len(await client.store.get_task_types(conn)) == 20
 

@@ -17,6 +17,7 @@ import time
 from dataclasses import asdict
 from datetime import timedelta
 from importlib import resources
+from itertools import batched
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, TypedDict
 from uuid import uuid4
 
@@ -85,8 +86,14 @@ _OTHER_SCHEMA = (
 
 _CLAIM_DEADLINE_S = 1.0
 """Then a claim returns what it has and asks for another look."""
-_CLAIM_BYTES = 64 * KIB
-"""Values of this size come with the claim."""
+_ANSWER_BYTES = 64 * KIB
+"""Nothing starts while a pause, a limit or a deployment waits for the lock of the claims, and each
+holder keeps it until the server has sent the answer. If the answer does not fit into the buffers of
+the connection (200 KB in a Unix socket) and nobody reads it, because the process is stopped or a
+handler blocks the event loop, that has no end. So what can be larger is read in a statement of its
+own, without the lock."""
+_START_IDS = 1_000
+"""Tasks in one answer of `mark_started`."""
 _INSERT_ROWS = 1_000
 _INSERT_BYTES = 4 * MIB
 """Of the inputs in one statement, as JSON in UTF-8; a larger input has its own."""
@@ -109,8 +116,6 @@ _TASK_COLUMNS = (
     "cancel_requested_at", "created_at", "run_at", "started_at", "finished_at", "metadata",
     "run_id", "workflow",
 )  # fmt: skip
-
-_LARGE_COLUMNS = ("input", "error", "metadata")
 
 _SUMMARY_COLUMNS = (
     "id", "type", "state", "reason", "priority", "key", "limit_key", "attempt",
@@ -207,28 +212,19 @@ FROM new LEFT JOIN applied a ON a.id = new.id ORDER BY new.n
 """).format(published=sql.SQL(_PUBLISHED))
 _NEW_IDS = "SELECT nextval('fronta.tasks_id_seq') FROM generate_series(1, %s)"
 
-# The server commits a claim after it has sent the rows. If they do not fit into the buffers of the
-# network and the worker does not read, because its process is stopped or a handler blocks the event
-# loop, the claim stays open, and a pause waits for it. So large values come after the commit.
+# Whole rows, or only their ids if they are too large together.
 _CLAIM = sql.SQL("""
-SELECT {cols}, small FROM (
-    SELECT *, sum(CASE WHEN pg_column_size(input) > {most} THEN {most} + 1
-        ELSE octet_length(concat(input, error, metadata)) END) OVER () <= {most} AS small
+SELECT t.id, whole.* FROM (
+    SELECT c.*, sum(CASE WHEN pg_column_size(c) > {most} THEN {most} + 1
+        ELSE octet_length(record_send(c)) END) OVER () <= {most} AS small
     FROM fronta.claim(%(types)s::text[], %(workflows)s::text[], %(worker)s::text,
-        %(lease_s)s::float8, %(deadline_s)s::float8, %(count)s::integer, %(token)s::uuid)
-) t
-""").format(
-    cols=sql.SQL(", ").join(
-        sql.SQL("CASE WHEN small THEN {0} END AS {0}").format(sql.Identifier(c))
-        if c in _LARGE_COLUMNS
-        else sql.Identifier(c)
-        for c in _TASK_COLUMNS
-    ),
-    most=_CLAIM_BYTES,
-)
-_LARGE_VALUES = sql.SQL("SELECT {cols} FROM fronta.tasks WHERE id = ANY(%s) AND token = %s").format(
-    cols=_columns(("id", *_LARGE_COLUMNS))
-)
+        %(lease_s)s::float8, %(deadline_s)s::float8, %(count)s::integer, %(token)s::uuid) c
+) t LEFT JOIN LATERAL (SELECT {cols}) whole ON t.small
+""").format(cols=_columns(_TASK_COLUMNS[1:], "t."), most=_ANSWER_BYTES)
+_CLAIMED = sql.SQL("""
+SELECT {cols} FROM fronta.tasks WHERE id = ANY(%(ids)s) AND token = %(token)s
+ORDER BY array_position(%(ids)s, id)
+""").format(cols=_columns(_TASK_COLUMNS))
 
 
 def _resource(name: str) -> str:
@@ -462,6 +458,17 @@ SELECT name, l.rate, coalesce(l.per_s, 1), l.burst, l.running, l.running_per_key
         + l.per_s / l.rate - extract(epoch FROM clock_timestamp())::float8) END
 FROM fronta.limits l FULL JOIN named n USING (name) ORDER BY name
 """)
+_PUBLISHED_TYPES = """
+SELECT t.name, ty.fingerprint, ty.name IS NOT NULL AND ty.limit_name IS DISTINCT FROM t.limit_name,
+    t.limit_name IS NOT NULL AND t.limit_name NOT IN (SELECT l.name FROM fronta.limits l)
+FROM unnest(%(names)s::text[], %(limits)s::text[]) WITH ORDINALITY t(name, limit_name, n)
+    LEFT JOIN fronta.task_types ty ON ty.name = t.name
+ORDER BY t.n
+"""
+_PAUSED_TYPES = """
+SELECT name, paused FROM fronta.task_types
+WHERE CASE %(kind)s WHEN 'task' THEN name = %(name)s ELSE %(name)s = ANY(tags) END
+"""
 _PAUSES = """
 SELECT CASE kind WHEN 'task' THEN name END, CASE kind WHEN 'tag' THEN name END, created_at
 FROM fronta.pauses ORDER BY kind, name
@@ -1065,13 +1072,10 @@ class PostgresStore(PostgresRuns):
             again = bool(rows) and rows[-1]["id"] is None
             if again:
                 rows.pop()
-            small = [rec.pop("small") for rec in rows]
-            if not all(small):
-                await cur.execute(
-                    _LARGE_VALUES, ([rec["id"] for rec in rows], params["token"]), binary=True
-                )
-                large = {rec["id"]: rec for rec in await cur.fetchall()}
-                rows = [rec | large[rec["id"]] for rec in rows if rec["id"] in large]
+            if rows and rows[0]["type"] is None:
+                claimed = {"ids": [rec["id"] for rec in rows], "token": params["token"]}
+                await cur.execute(_CLAIMED, claimed, binary=True)
+                rows = await cur.fetchall()
         return Claim([_task(rec) for rec in rows], again)
 
     async def next_wake(
@@ -1125,12 +1129,16 @@ class PostgresStore(PostgresRuns):
     async def mark_started(
         self, conn: Conn, leases: list[tuple[int, UUID]], lease_s: float
     ) -> set[int]:
-        params = {
-            "ids": [i for i, _ in leases],
-            "tokens": [t for _, t in leases],
-            "lease_s": lease_s,
-        }
-        return {row[0] for row in await (await conn.execute(_MARK_STARTED, params)).fetchall()}
+        started: set[int] = set()
+        for some in batched(leases, _START_IDS):
+            params = {
+                "ids": [i for i, _ in some],
+                "tokens": [t for _, t in some],
+                "lease_s": lease_s,
+            }
+            rows = await (await conn.execute(_MARK_STARTED, params)).fetchall()
+            started.update(id for (id,) in rows)
+        return started
 
     async def renew(
         self, conn: Conn, leases: list[tuple[int, UUID]], lease_s: float
@@ -1218,22 +1226,28 @@ class PostgresStore(PostgresRuns):
     # ------------------------------------------------------------------ operation
 
     async def publish_types(self, conn: Conn, specs: list[TaskTypeSpec]) -> list[Published]:
-        types = [
-            {
-                "name": s.name,
-                "executor": s.executor.value,
-                "input_schema": s.input_schema,
-                "output_schema": s.output_schema,
-                "tags": s.tags,
-                "limit_name": s.limit_name,
-                "fingerprint": s.fingerprint,
-            }
-            for s in specs
-        ]
-        cur = await conn.execute(
-            "SELECT * FROM fronta.publish_types(%s::jsonb)", (json.dumps(types),)
-        )
-        return [Published(*rec) for rec in await cur.fetchall()]
+        names = {"names": [s.name for s in specs], "limits": [s.limit_name for s in specs]}
+        while True:  # until no other deployment comes between the look and the change
+            cur = await conn.execute(_PUBLISHED_TYPES, names)
+            found = [Published(*rec) for rec in await cur.fetchall()]
+            if all(p.replaced == s.fingerprint for p, s in zip(found, specs, strict=True)):
+                return found  # a worker that starts again stops no claim
+            types = [
+                {
+                    "name": s.name,
+                    "executor": s.executor.value,
+                    "input_schema": s.input_schema,
+                    "output_schema": s.output_schema,
+                    "tags": s.tags,
+                    "limit_name": s.limit_name,
+                    "fingerprint": s.fingerprint,
+                    "seen": p.replaced,
+                }
+                for p, s in zip(found, specs, strict=True)
+            ]
+            cur = await conn.execute("SELECT fronta.publish_types(%s::jsonb)", (json.dumps(types),))
+            if await cur.fetchone() == (True,):
+                return found
 
     async def get_task_types(self, conn: Conn) -> list[TaskTypeRow]:
         async with conn.cursor(row_factory=dict_row) as cur:
@@ -1249,10 +1263,8 @@ class PostgresStore(PostgresRuns):
     async def set_paused(
         self, conn: Conn, kind: Literal["task", "tag"], name: str, paused: bool
     ) -> dict[str, bool]:
-        # One statement: no claim begins before it commits, so a slow network must not add to it.
-        cur = await conn.execute(
-            "SELECT * FROM fronta.set_paused(%s, %s, %s)", (kind, name, paused)
-        )
+        await conn.execute("SELECT fronta.set_paused(%s, %s, %s)", (kind, name, paused))
+        cur = await conn.execute(_PAUSED_TYPES, {"kind": kind, "name": name})
         return dict(await cur.fetchall())
 
     async def set_limit(self, conn: Conn, limit: NewLimit) -> None:

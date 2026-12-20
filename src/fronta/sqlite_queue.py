@@ -507,7 +507,11 @@ def _after_stop(
         limit = get_limit(db, name)
         if limit is None:
             continue
-        unstarted = [t.unstarted for of, t in ended if of == name and t.unstarted is not None]
+        unstarted = [
+            t.unstarted
+            for of, t in ended
+            if of == name and t.unstarted is not None and t.unstarted > _changed_at(db, t.type)
+        ]
         if unstarted and limit.rate is not None:
             _give_back(db, limit, unstarted, now)
         if 1 <= limit.free_slots(db) <= count:  # all slots were taken until now
@@ -515,11 +519,19 @@ def _after_stop(
     return woken
 
 
+def _changed_at(db: sqlite3.Connection, task_type: str) -> float:
+    (changed_at,) = db.execute(
+        "SELECT updated_at FROM fronta_task_types WHERE name = ?", (task_type,)
+    ).fetchone()
+    return float(changed_at)
+
+
 def _give_back(db: sqlite3.Connection, limit: Limit, claimed: list[float], now: float) -> None:
     """A token is worth one interval of the rate, without the time since its claim.
 
     In this time the bucket would perhaps have been full without the claim, and then it would have
-    lost the time. After `set_limit`, the token had another worth: it gives nothing back.
+    lost the time. After `set_limit`, the token had another worth, and after a change of the type
+    (see `_changed_at`), perhaps another limit: it gives nothing back.
     """
     newest_first = sorted((at for at in claimed if at > limit.updated_at), reverse=True)
     worth = max(
