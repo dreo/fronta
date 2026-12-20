@@ -234,13 +234,14 @@ async def test_a_late_claim_goes_back_when_its_handler_must_not_start(
 
     original = client.store.renew
     worker = Worker(client, [handler])
-    renewals = []
+    renewing = asyncio.Event()
 
     async def renew(*args):
-        renewals.append(args)
+        first = not renewing.is_set()
+        renewing.set()
         if event == "signal":
             worker.request_shutdown()
-        elif len(renewals) == 1:
+        elif first:
             raise psycopg.OperationalError("simulated outage")
         return await original(*args)
 
@@ -248,7 +249,7 @@ async def test_a_late_claim_goes_back_when_its_handler_must_not_start(
     _late_claims(client.store, monkeypatch, 1.2 * settings.lease_s)
     monkeypatch.setattr(client.store, "renew", renew)
     async with run_worker(worker):
-        await wait_until(lambda: _seen(renewals))
+        await asyncio.wait_for(renewing.wait(), 10)
         if event == "outage":
             await wait_until(lambda: _finished(client, task_id))
     row = await client.get_task(task_id)
@@ -256,10 +257,6 @@ async def test_a_late_claim_goes_back_when_its_handler_must_not_start(
         assert (row.state, row.attempt, starts) == (State.QUEUED, 0, [])
     else:  # it went back without a charge, and the next claim started it
         assert (row.state, row.attempt, starts) == (State.SUCCEEDED, 1, [1])
-
-
-async def _seen(items):
-    return bool(items)
 
 
 async def test_a_handler_never_starts_with_an_old_lease_after_the_loop_was_blocked(

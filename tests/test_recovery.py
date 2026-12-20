@@ -316,35 +316,28 @@ async def _started(starts, task_id):
 async def test_a_claim_that_commits_after_its_connection_was_lost_goes_back(
     client, conn, dsn, run_worker, monkeypatch
 ):
-    original, late = client.store.claim, []
+    original, claimed, background = client.store.claim, asyncio.Event(), []
 
-    async def commit_later(args, kwargs):
+    async def commit_later(*args, **kwargs):
         async with await psycopg.AsyncConnection.connect(dsn) as other:
-            rows = await original(other, *args, **kwargs)
-            late.append(rows)
+            assert [r.id for r in await original(other, *args, **kwargs)] == [task_id]
+            claimed.set()
             await asyncio.sleep(0.5)  # the block commits at its end
 
     async def claim(c, *args, **kwargs):
-        if not late:
-            background.append(asyncio.create_task(commit_later(args, kwargs)))
-            await wait_until(lambda: _started(late, late[0] if late else None), interval=0.01)
+        if not background:
+            background.append(asyncio.create_task(commit_later(*args, **kwargs)))
+            await claimed.wait()
             raise psycopg.OperationalError("connection lost during the claim")
         return await original(c, *args, **kwargs)
 
-    background = []
     await client.store.publish_types(conn, [sleep_task.spec])
     task_id = await client.enqueue(sleep_task, In())
     monkeypatch.setattr(client.store, "claim", claim)
     async with run_worker(Worker(client, [sleep_task])):
         await asyncio.gather(*background)
-        await wait_until(lambda: _over(client, task_id))
-    assert [r.id for r in late[0]] == [task_id]
-    row = await client.get_task(task_id)
-    assert (row.state, row.attempt) == (State.SUCCEEDED, 1)
-
-
-async def _over(client, task_id):
-    return (await client.get_task(task_id)).finished_at is not None
+        await wait_until(lambda: _state(client, task_id, State.SUCCEEDED))
+    assert (await client.get_task(task_id)).attempt == 1
 
 
 @contextlib.asynccontextmanager
