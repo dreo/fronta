@@ -38,15 +38,18 @@ class WorkflowCode:
         """Wait for the code; its cancellation is ours.
 
         Code that ignores the cancellation would keep the run and the connection for ever: only the
-        exit of the process frees them.
+        exit of the process frees them. But a database that has fallen silent can also hold it up,
+        until its connection is given up, and that is no reason to exit.
         """
+        settings = self.settings
+        silence_s = settings.connect_timeout_s + settings.statement_timeout_s
         task = asyncio.ensure_future(code)
         try:
             await asyncio.wait({task})
         finally:
             if not task.done():
                 task.cancel()
-                await asyncio.wait({task}, timeout=self.settings.kill_timeout_s)
+                await asyncio.wait({task}, timeout=settings.kill_timeout_s + silence_s)
                 if not task.done():
                     self._on_stuck()
         if task.cancelled():

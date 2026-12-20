@@ -474,6 +474,9 @@ async def _require_transaction(conn: Conn) -> None:
     if conn.info.pipeline_status is not PipelineStatus.OFF:
         async with conn.pipeline():  # waits for the open results and raises their error
             pass
+    if conn.closed:
+        msg = "the connection was lost before the commit"
+        raise psycopg.OperationalError(msg)
     if conn.info.transaction_status is not TransactionStatus.INTRANS:
         msg = (
             "the transaction did not commit: a statement in it failed or ended it. Run a statement"
