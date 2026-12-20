@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from uuid import uuid4
 
 import aiosqlite
 import pytest
@@ -19,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from fronta import Client, ConfigurationError, Settings, State, Worker
 from fronta.sqlite_file import File, Unavailable
+from fronta.sqlite_queue import claim as claim_tasks
 from tests.conftest import FAST, REPO, running, wait_until
 from tests.workers import In, limited_task, sleep_task
 
@@ -287,6 +289,56 @@ async def test_a_full_disk_fails_only_what_does_not_fit(address, monkeypatch):
         await Worker(client, [sleep_task]).run(until_idle=True)
         for task_id in ids:
             assert await _succeeded(client, task_id)
+
+
+@pytest.mark.parametrize("shape", ["paused", "full limit", "due later", "full key"])
+async def test_a_claim_does_not_read_the_tasks_that_cannot_start(address, shape):
+    """Counted in instructions of SQLite: a time would depend on the machine."""
+
+    def claim(db) -> int:
+        tens = 0
+
+        def count() -> int:
+            nonlocal tens
+            tens += 1
+            return 0
+
+        db.set_progress_handler(count, 10)
+        try:
+            rows, _ = claim_tasks(
+                db, ["limited", "sleep"], 1, worker="w", lease_s=30, token=uuid4()
+            )
+        finally:
+            db.set_progress_handler(None, 0)
+        assert [row[1] for row in rows] == ["sleep"]
+        return tens
+
+    insert = """
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+        INSERT INTO fronta_tasks (type, state, priority, input, max_attempts, run_at, limit_key)
+        SELECT 'limited', 'queued', 5, '{}', 1, ?, 'k' FROM n
+    """
+    async with Client(address) as client:
+        await client.set_limit("service", running=1 if shape == "full limit" else 9)
+        async with client.store.short() as tx:
+            await client.store.publish_types(tx, [limited_task.spec, sleep_task.spec])
+            if shape in ("full limit", "full key"):
+                await client.enqueue(limited_task, In(), limit_key="k")
+                await client.store.claim(tx, ["limited"], "w", 30, 1)
+            if shape == "full key":
+                await client.set_limit("service", running=9, running_per_key=1)
+            if shape == "paused":
+                await client.pause(task="limited")
+            later = 3600 if shape == "due later" else -1
+            instructions = []
+            for more in (100, 20_000):
+                await tx.execute(insert, (more, time.time() + later))
+                for _ in range(1 + (more // 500 if shape == "full key" else 0)):
+                    await client.enqueue(sleep_task, In())
+                    await client.store.claim(tx, ["limited"], "w", 30, 1)  # parks a full key
+                await client.enqueue(sleep_task, In())
+                instructions.append(await tx.write(claim))
+        assert instructions[1] < 1.5 * instructions[0] + 20
 
 
 # ---------------------------------------------------------------------- bind

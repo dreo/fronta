@@ -18,6 +18,7 @@ import secrets
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -85,12 +86,20 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
 
 
 @pytest.fixture
+def sqlite_dsn() -> Iterator[str]:
+    """A new file in memory if possible: the leases of the tests are shorter than a slow fsync."""
+    memory = Path("/dev/shm")  # noqa: S108  # a new private directory in it
+    with tempfile.TemporaryDirectory(dir=memory if memory.is_dir() else None) as folder:
+        dsn = f"sqlite:///{folder}/fronta.db"
+        asyncio.run(Client(dsn).init())
+        yield dsn
+
+
+@pytest.fixture
 def dsn(request: pytest.FixtureRequest) -> str:
     """The address of the test database, with empty tables."""
     if request.param == "sqlite":
-        dsn = f"sqlite:///{request.getfixturevalue('tmp_path') / 'fronta.db'}"
-        asyncio.run(Client(dsn).init())
-        return dsn
+        return str(request.getfixturevalue("sqlite_dsn"))
     test_dsn: str = request.getfixturevalue("test_dsn")
     with psycopg.connect(test_dsn, autocommit=True) as conn:
         conn.execute(
