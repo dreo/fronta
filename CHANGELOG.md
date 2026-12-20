@@ -61,6 +61,9 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   nothing more, a call of the client, the begin or the end of a `client.transaction()` block, or the
   consumer of a subscription. After `FRONTA_CONNECT_TIMEOUT_S` plus `FRONTA_STATEMENT_TIMEOUT_S` the
   operation fails like one on a broken connection, also when it was cancelled.
+- After a database outage, clients and workers connect again within seconds. Before, the pause
+  between two tries grew with the outage, up to minutes, so an outage of 20 s could cost a lease of
+  30 s.
 - A worker publishes all its task types with one statement; with hundreds of types and a slow
   connection, its start took too long.
 - A second signal or the cancellation of `Worker.run()` during a claim gives the claimed tasks back;

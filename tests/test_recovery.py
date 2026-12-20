@@ -17,7 +17,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from fronta import Client, Reason, Settings, State, Worker, hints, task
 from fronta.model import NewTask
-from tests.conftest import FAST, REPO, wait_until, worker_env
+from tests.conftest import FAST, MAINT_DSN, REPO, wait_until, worker_env
 from tests.workers import In, sleep_task
 
 
@@ -484,6 +484,31 @@ async def test_a_feed_reports_a_silent_connection(client):
     ):
         with pytest.raises(psycopg.OperationalError, match="no answer"):
             await asyncio.wait_for(consume(remote, links), 10)
+
+
+async def test_a_client_connects_again_soon_after_an_outage(client):
+    """The pause between two tries must not grow with the outage."""
+    dsn = client.settings.dsn
+    name = conninfo_to_dict(dsn)["dbname"]
+
+    async def works():
+        with contextlib.suppress(psycopg.OperationalError):
+            await remote.list_tasks()
+            return True
+
+    async with (
+        Client(settings=Settings(dsn=dsn, connect_timeout_s=1.0)) as remote,
+        await psycopg.AsyncConnection.connect(MAINT_DSN, autocommit=True) as server,
+    ):
+        await server.execute(f'ALTER DATABASE "{name}" ALLOW_CONNECTIONS false')
+        await server.execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s", (name,)
+        )
+        ends = time.monotonic() + 8
+        while time.monotonic() < ends:
+            assert not await works()
+        await server.execute(f'ALTER DATABASE "{name}" ALLOW_CONNECTIONS true')
+        await wait_until(works, timeout=4)
 
 
 async def test_all_types_are_published_in_one_round_trip(client):

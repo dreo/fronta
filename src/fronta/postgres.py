@@ -460,6 +460,9 @@ class PostgresStore:
             max_size=max_size,
             open=False,
             timeout=self.settings.connect_timeout_s,
+            # The pause between two tries doubles until this time is over, then the next user starts
+            # a new series. With the default (5 min), an outage of 20 s ends a lease of 30 s.
+            reconnect_timeout=self.settings.connect_timeout_s,
             kwargs=self._connection_kwargs(name, timeout_s),
         )
 
