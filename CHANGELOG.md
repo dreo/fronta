@@ -49,6 +49,14 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   cgroup (systemd: `Delegate=yes`). The worker logs at its start which limits apply.
 - The error of a process task says what the sandbox refused or stopped, for example
   `exit code 137; it needed more memory than memory=134217728 bytes`.
+- The extras `fronta[mcp]`, `fronta[dashboard]` (the same packages as `fronta[server]`) and
+  `fronta[bubblewrap]`. [What each one is for](REFERENCE.md#server).
+- Limits in REST (`GET` and `POST /api/v1/limits`), MCP (`limits`, `set_limit`) and the dashboard.
+- `limits()` also returns the use of each limit now and the limits that nobody has set.
+- `stats()` also returns all pauses, and for each task type how long the worker of a running task is gone.
+- `fronta stats`, `fronta task list` and `fronta task get`.
+- The first view of the dashboard says if the system is healthy, and if not, what blocks. Each view and each
+  task has its own address.
 
 ### Fixed
 
@@ -60,6 +68,9 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - If an attempt was cut off while its sandbox started, the worker could wait for ever for the start,
   and a `bwrap` process could stay. The program of the task did not run.
 - The log no longer says `heartbeat rejected: lease lost` for an attempt whose outcome is stored.
+- MCP refuses an argument that it does not know, and REST an unknown query parameter. Before, they ignored
+  it: a task with a misspelled `limit_key` started without its limit.
+- A filter of `list_tasks` with a NUL character is an error (422) and no longer a database error (500).
 - An error in the settings does not print their values any more: they include the DSN with its password.
 - A worker that lost a lease and claimed the same task again no longer loses track of the new
   attempt when the old one ends. Before, the new attempt was not renewed or counted: its lease
@@ -114,6 +125,11 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   of `policy`, and the task types of `stats()` have also `tags`, `limit`, `waiting` and `queued_parked`.
 - `pause` and `resume` accept a name that no worker has published yet, with a warning in the log.
 - `POST /api/v1/tasks` refuses unknown fields with 422. Before, it ignored them.
+- `fronta[server]` no longer installs the package `mcp`: `/mcp` needs `fronta[mcp]`.
+- `stats()` returns a `Stats` object in place of a dict: `stats.types[0].running`.
+- `POST /api/v1/pause` and `/resume` with `{task}` or `{tag}` replace
+  `/api/v1/task-types/{type}/pause` and `/resume`. They return `{paused_types}`. The MCP tools `pause` and
+  `resume` take `task` or `tag` in place of `type`.
 - A list by type, or of succeeded tasks, stays fast with a million tasks in other states.
 - `Worker(client, tasks, *, lifespan=None)` and `fronta.server.create_app(client)` take a client in
   place of `settings`. In a handler, `ctx.client` replaces `ctx.enqueue`.

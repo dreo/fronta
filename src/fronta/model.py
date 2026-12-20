@@ -275,7 +275,7 @@ class Published(NamedTuple):
 
 @dataclass(frozen=True, slots=True)
 class LimitRow:
-    """One limit, as `Client.set_limit` describes it. `None` is no restriction."""
+    """One limit, as `Client.set_limit` describes it, and its use now. `None` is no restriction."""
 
     name: str
     rate: float | None
@@ -283,12 +283,79 @@ class LimitRow:
     burst: int | None
     running: int | None
     running_per_key: int | None
-    updated_at: datetime
+    updated_at: datetime | None
+    is_set: bool
+    """False: task types name this limit, but nobody has set it. Their tasks wait."""
+    types: list[str]
+    """The task types that name it."""
+    running_now: int
+    full_keys: int
+    """Keys that have `running_per_key` running tasks now."""
+    next_start_s: float | None
+    """Seconds until the rate permits a start. Below zero, a start has been possible for this time:
+    if tasks are due, no worker takes them. None: the limit has no rate."""
+
+
+@dataclass(frozen=True, slots=True)
+class PauseRow:
+    """One pause, as `Client.pause` made it: of a task type or of a tag, the other one is None."""
+
+    task: str | None
+    tag: str | None
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class TypeStats:
+    """The active tasks of one task type."""
+
+    type: str
+    tags: list[str]
+    limit: str | None
+    waiting: Waiting | None
+    """Why its due tasks cannot start now."""
+    queued_due: int
+    queued_scheduled: int
+    queued_parked: int
+    """The due tasks that wait for others with the same `limit_key`, as far as a worker saw them."""
+    running: int
+    oldest_due_age_s: float | None
+    lease_ended_s: float | None
+    """How long ago the oldest lease of a running task has ended: its worker is gone. Each worker
+    looks for such tasks every `reaper_interval_s`. If this grows, no worker runs at all."""
+
+
+@dataclass(frozen=True, slots=True)
+class SubscriptionStats:
+    """The events that the consumer of one feed has not acknowledged."""
+
+    name: str
+    backlog: int
+    backfill_pending: bool
+    oldest_event_age_s: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class Stats:
+    """What the queue does now, and what holds it."""
+
+    types: list[TypeStats]
+    pauses: list[PauseRow]
+    subscriptions: list[SubscriptionStats]
 
 
 _MAX_STARTS_PER_S = 1e9
 _MAX_FILL_S = 100 * 365 * 86400
 """Every claim calculates with these values. Outside the range of the database, all would fail."""
+
+
+def period(seconds: float) -> timedelta:
+    """`per` of a limit, for interfaces that give it in seconds."""
+    try:
+        return timedelta(seconds=seconds)
+    except (OverflowError, ValueError) as exc:
+        msg = f"per must be a number of seconds, got {seconds!r}"
+        raise InvalidInput(msg) from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,7 +376,7 @@ class NewLimit:
                 _check_integer(getattr(self, what), what, 1, MAX_INTEGER)
         per_s = self.per.total_seconds()
         if per_s <= 0:
-            msg = f"per must be positive, got {self.per!r}"
+            msg = f"per must be positive, got {per_s:g} s"
             raise InvalidInput(msg)
         if self.rate is None:
             if self.burst is not None:
@@ -360,6 +427,11 @@ class TaskFilter:
     key: str | None = None
     before: int | None = None
     limit: int = 50
+
+    def __post_init__(self) -> None:
+        if self.type is not None:
+            check_name(self.type)
+        check_key(self.key, "key")
 
 
 KIB = 1024

@@ -38,7 +38,14 @@ def require_auth(request: Request) -> None:
         )
 
 
-router = APIRouter(prefix="/api/v1", dependencies=[Depends(require_auth)])
+def known_query(request: Request) -> None:
+    """A filter with a wrong name would silently answer another question."""
+    known = {param.alias for param in request.scope["route"].dependant.query_params}
+    if unknown := sorted(set(request.query_params) - known):
+        raise HTTPException(422, f"unknown query parameters: {', '.join(unknown)}")
+
+
+router = APIRouter(prefix="/api/v1", dependencies=[Depends(require_auth), Depends(known_query)])
 
 
 class EnqueueRequest(BaseModel):
@@ -52,6 +59,28 @@ class EnqueueRequest(BaseModel):
     key: str | None = Field(None, min_length=1, max_length=1024)
     limit_key: str | None = Field(None, min_length=1, max_length=1024)
     metadata: JSON = None
+
+
+class SetLimitRequest(BaseModel):
+    """`Client.set_limit`; `per` is in seconds."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    name: str
+    rate: float | None = None
+    per: float = 1.0
+    burst: int | None = None
+    running: int | None = None
+    running_per_key: int | None = None
+
+
+class PauseRequest(BaseModel):
+    """Exactly one of both."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    task: str | None = None
+    tag: str | None = None
 
 
 @router.get("/task-types")
@@ -104,20 +133,6 @@ async def cancel(task_id: int, service: Annotated[Service, Depends(get_service)]
     return {"id": task_id, "state": state.value}
 
 
-@router.post("/task-types/{task_type:path}/pause")
-async def pause(
-    task_type: str, service: Annotated[Service, Depends(get_service)]
-) -> dict[str, bool]:
-    return await service.set_paused(task_type, True)
-
-
-@router.post("/task-types/{task_type:path}/resume")
-async def resume(
-    task_type: str, service: Annotated[Service, Depends(get_service)]
-) -> dict[str, bool]:
-    return await service.set_paused(task_type, False)
-
-
 @router.post("/tasks/{task_id}/requeue")
 async def requeue(
     task_id: int, service: Annotated[Service, Depends(get_service)]
@@ -126,6 +141,32 @@ async def requeue(
     return {"id": task_id, "state": "queued"}
 
 
+@router.post("/pause")
+async def pause(
+    body: PauseRequest, service: Annotated[Service, Depends(get_service)]
+) -> dict[str, list[str]]:
+    return await service.set_paused(task=body.task, tag=body.tag, paused=True)
+
+
+@router.post("/resume")
+async def resume(
+    body: PauseRequest, service: Annotated[Service, Depends(get_service)]
+) -> dict[str, list[str]]:
+    return await service.set_paused(task=body.task, tag=body.tag, paused=False)
+
+
+@router.get("/limits")
+async def limits(service: Annotated[Service, Depends(get_service)]) -> list[dict[str, Any]]:
+    return await service.limits()
+
+
+@router.post("/limits")
+async def set_limit(
+    body: SetLimitRequest, service: Annotated[Service, Depends(get_service)]
+) -> dict[str, Any]:
+    return await service.set_limit(**body.model_dump())
+
+
 @router.get("/stats")
 async def stats(service: Annotated[Service, Depends(get_service)]) -> dict[str, Any]:
-    return await service.client.stats()
+    return await service.stats()

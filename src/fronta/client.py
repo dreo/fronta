@@ -23,7 +23,19 @@ from fronta.errors import (
     PayloadTooLarge,
     TaskNotFound,
 )
-from fronta.model import MIB, Hint, NewLimit, NewTask, State, TaskFilter, check_name
+from fronta.model import (
+    MIB,
+    Hint,
+    NewLimit,
+    NewTask,
+    State,
+    Stats,
+    SubscriptionStats,
+    TaskFilter,
+    TypeStats,
+    Waiting,
+    check_name,
+)
 from fronta.postgres import PostgresStore
 
 if TYPE_CHECKING:
@@ -471,7 +483,10 @@ class Client:
         await self._return_parked()
 
     async def limits(self) -> list[LimitRow]:
-        """All limits, by name."""
+        """All limits by name, with their use now.
+
+        Also those that a task type names and nobody has set (`is_set` is false): its tasks wait.
+        """
         async with self.store.short() as conn:
             return await self.store.limits(conn)
 
@@ -494,10 +509,19 @@ class Client:
             self._wake([Hint("limit", name) for name in limits])
         return returned
 
-    async def stats(self) -> dict[str, Any]:
-        """Queue counts by task type and the backlog of each subscription."""
+    async def stats(self) -> Stats:
+        """The active tasks and the waiting reason of each task type, the pauses and the feeds."""
         async with self.store.short() as conn:
-            return await self.store.stats(conn)
+            counts = await self.store.stats(conn)
+            pauses = await self.store.pauses(conn)
+        return Stats(
+            types=[
+                TypeStats(**{**t, "waiting": t["waiting"] and Waiting(t["waiting"])})
+                for t in counts["types"]
+            ],
+            pauses=pauses,
+            subscriptions=[SubscriptionStats(**s) for s in counts["subscriptions"]],
+        )
 
     # ------------------------------------------------------------------ feeds
 

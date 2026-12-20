@@ -275,9 +275,12 @@ live events can overlap backfill, so real side effects need idempotency.
 ## Server
 
 Install `fronta[server]`, set `FRONTA_SERVER_TOKEN`, and run `uv run fronta server`. It serves
-the dashboard at `/`, REST under `/api/v1` and MCP at `/mcp` on `127.0.0.1:8000`. REST and MCP
-require `Authorization: Bearer <token>` and expose enqueue, lookup, listing, cancellation,
-pause/resume, requeue and statistics. [Endpoints and reverse proxy setup](REFERENCE.md#server).
+the dashboard at `/` and REST under `/api/v1` on `127.0.0.1:8000`; with `fronta[mcp]` also MCP at `/mcp`.
+The dashboard first says if the system is healthy, and if not, what blocks. REST and MCP require
+`Authorization: Bearer <token>` and expose enqueue, lookup, listing, cancellation, limits,
+pause/resume, requeue and statistics. [Endpoints, extras and reverse proxy setup](REFERENCE.md#server).
+
+In a terminal, `fronta stats`, `fronta limit list` and `fronta task get ID` show the same.
 
 ## Operating
 
