@@ -685,7 +685,8 @@ Each batch exposes `events` (`TaskEvent(seq, id, type, state, attempt, reason)`)
 `enqueue_many()`, `run()` and `conn`, and holds row locks. `reason` says why the last attempt ended; events of a start and of a
 success have none. `await batch.ack()` deletes its rows and commits, together with the tasks of
 `batch.enqueue()` and any reaction written on `batch.conn`. Advancing the iterator or leaving the context without ack rolls back for
-redelivery; a stale batch cannot be acknowledged. Keep batch handling short and never commit or
+redelivery; a stale batch cannot be acknowledged. In a batch, first read and do the slow work, then write,
+then call `ack()`: what you write holds locks until the batch ends. Never commit or
 roll back `batch.conn` yourself. Consumer crashes or ambiguous commit responses may cause
 redelivery, while database reactions sharing the acknowledgement transaction stay atomic.
 
@@ -695,6 +696,7 @@ A workflow gets only the events of its own tasks. For tasks that others started,
 ```python
 async with client.subscribe("count-uppercase", types=["uppercase"], states=["succeeded"]) as feed:
     async for batch in feed:
+        # First read and do slow work. From the first write to ack(), others can wait for you.
         tasks = [await client.get_task(event.id) for event in batch.events]
         for task in sorted(tasks, key=lambda task: task.metadata["document"]):
             async with batch.run(Document(), task.metadata["document"]) as run:
@@ -1114,7 +1116,7 @@ has the tables of your application. Workers, the server and the CLI take the sam
 not imported. SQLite 3.37 or later is necessary.
 
 **What is different.** Tasks, limits, pauses, retries, leases and the server work as on PostgreSQL.
-`client.subscribe()`, `client.run()` and a worker with `workflows` raise `ConfigurationError`. All processes must run on one machine, on a local
+`client.run()` and a worker with `workflows` raise `ConfigurationError`. All processes must run on one machine, on a local
 disk. The file is in WAL mode: a backup needs `VACUUM INTO` or the backup call of SQLite, not a copy of
 the file while a process uses it.
 
@@ -1122,12 +1124,25 @@ the file while a process uses it.
 hears of your own commit after `bind`. It starts scheduled tasks, retries and the tasks of a rate exactly on
 time, [as on PostgreSQL](#wake-up).
 
+**Feeds.** `client.subscribe()` keeps the promises of the [event feed](#event-feed). Its batches are different,
+because the only lock is the one for the whole file:
+
+| | PostgreSQL | SQLite |
+|---|---|---|
+| An open batch | locks its events | marks its events for `lease_s` and renews the mark every `heartbeat_s` |
+| The events of a consumer that was killed (`kill -9`, power loss) come again | at once | after at most `lease_s` (30 s); newer events can come before them |
+| From the first `batch.enqueue`, `batch.run` or `batch.conn.execute`, also of a `SELECT`, to the end of the batch | others work on | all other writers of the file wait |
+
+On both, the end of the loop, an error and a cancellation give the events back at once. `client.close()` does
+this on SQLite; on PostgreSQL an open batch can still be acknowledged after it. If a consumer stood still for longer than `lease_s` and another one has its events, the first use of the batch or
+`ack()` raises `RuntimeError`, and nothing of the batch is stored. A backfill waits for no older transactions.
+
 **One writer.** SQLite permits one write transaction at a time for the whole file:
 
 - Keep your own write transactions shorter than a third of the lease. During this time no task starts,
   ends or renews its lease. A `client.transaction()` takes the write lock at its begin.
-- Inside `async with client.transaction() as tx`, use `tx.enqueue`. A `client.enqueue` in the same asyncio
-  task would wait for itself, so it raises `RuntimeError`.
+- Inside `async with client.transaction() as tx`, use `tx.enqueue`, and in a feed batch `batch.enqueue`. A
+  `client.enqueue` in the same asyncio task would wait for itself, so it raises `RuntimeError`.
 - A write that gets no lock within `FRONTA_STATEMENT_TIMEOUT_S` raises `sqlite3.OperationalError` with the
   path and the reason. The same is true for a full disk. Workers go on when the cause has gone.
 - Fronta calls SQLite only from its own threads, never on the event loop. Calls that wait at the same
@@ -1160,7 +1175,8 @@ writes; execute `BEGIN IMMEDIATE` first. Three traps:
 
 **Speed**, on a machine with much other work (fsync 9 ms): 1,100 tasks without work per second with
 `FRONTA_CONCURRENCY=64` and 650 with 20, with four processes not more; 65 enqueues per second one after
-another, 6,000 at the same time; from the enqueue to the start 30 ms. An idle worker writes nothing and
+another, 6,000 at the same time; from the enqueue to the start 30 ms. One consumer gets 70 batches per second,
+that is 14,000 events with `batch_size=256`. An idle worker writes nothing and
 looks at the file every 50 ms (2% of a core).
 
 ### PostgreSQL configuration

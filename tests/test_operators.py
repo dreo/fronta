@@ -264,7 +264,6 @@ async def _is(client, task_id, state):
     return (await client.get_task(task_id)).state is state
 
 
-@pytest.mark.postgres
 @pytest.mark.parametrize("terminal", [State.FAILED, State.CANCELLED])
 async def test_requeue_starts_once_more_and_emits_a_new_transition(
     client, conn, run_worker, terminal
@@ -322,7 +321,6 @@ async def test_requeue_refuses_a_running_task(client, conn):
     assert row.token == rows[0].token
 
 
-@pytest.mark.postgres
 async def test_stats_match_seeded_tasks_and_subscription_backlog(client, conn):
     await client.store.publish_types(conn, [sleep_task.spec])
     async with client.subscribe("stats", states=[State.QUEUED]):

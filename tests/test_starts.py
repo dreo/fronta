@@ -133,24 +133,6 @@ async def stop(how: str, proc: subprocess.Popen[bytes], conn, rng: random.Random
             await asyncio.sleep(0.05)
 
 
-async def record_events(client, conn) -> None:
-    if not isinstance(conn, SqliteConn):
-        async with client.subscribe("all", states=list(State)):
-            return
-    await conn.execute(
-        "CREATE TABLE fronta.events (seq INTEGER PRIMARY KEY, task_id, state, attempt, reason)"
-    )
-    log = (
-        " BEGIN INSERT INTO fronta.events VALUES"
-        " (NULL, new.id, new.state, new.attempt, new.reason); END"
-    )
-    await conn.execute("CREATE TRIGGER new_task AFTER INSERT ON fronta.tasks" + log)
-    await conn.execute(
-        "CREATE TRIGGER move AFTER UPDATE OF state ON fronta.tasks"
-        " WHEN new.state <> old.state" + log
-    )
-
-
 async def check(conn, jobs, starts: Path, requeued: set[int]) -> None:
     """Compare the starts in the file with the rows and with the events."""
     started = defaultdict(list)
@@ -211,7 +193,8 @@ async def test_no_stop_starts_a_task_more_often_than_allowed(client, conn, setti
         )
         return (await cur.fetchone())[0] == 0
 
-    await record_events(client, conn)
+    async with client.subscribe("all", states=list(State)):
+        pass
     common = [k for k in OWN_REASON if k not in FATAL] + ["return"] * 5
     stops = [*STOPS, *STOPS, *STOPS]
     rng.shuffle(stops)

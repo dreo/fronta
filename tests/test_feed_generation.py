@@ -10,14 +10,13 @@ from fronta import State, postgres
 from fronta.model import NewTask
 from tests.test_feed import (
     backlog,
+    feeds,
     pending_marker,
     pull,
     register,
     retained,
     subscription_generation,
 )
-
-pytestmark = pytest.mark.postgres
 
 
 async def replacement(client, conn, mode):
@@ -82,7 +81,7 @@ async def test_replacement_during_startup_never_yields_replacement_events(
     client, conn, monkeypatch, timing, mode
 ):
     await retained(conn, 2, states=("queued",))
-    monkeypatch.setattr(postgres, "_BACKFILL_CHUNK", 1 if timing == "between-chunks" else 10)
+    monkeypatch.setattr(feeds(client), "_BACKFILL_CHUNK", 1 if timing == "between-chunks" else 10)
     entered, release = asyncio.Event(), asyncio.Event()
     original = client.store._backfill_chunk
     paused = False
@@ -123,6 +122,7 @@ async def test_replacement_during_startup_never_yields_replacement_events(
         assert (await pending_marker(conn) is not None) == (mode == "pending")
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("recreate", [False, True])
 async def test_removal_during_barrier_ends_old_feed_before_blocker_finishes(
     client, conn, dsn, monkeypatch, recreate

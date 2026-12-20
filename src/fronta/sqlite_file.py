@@ -50,6 +50,9 @@ _BATCH_HOLD_S = 0.02
 _FREE = 0.2
 """The part of the time that a writer leaves to others. Of a second, it must be more than 100 ms."""
 
+LOOK_S = 0.05
+"""The interval of the looks for commits of other processes. One look costs some microseconds."""
+
 _BUSY_S = 0.5
 """A thread that wrote, or waited for the lock, for a longer part of the last second is busy."""
 
@@ -405,6 +408,21 @@ class Short:
         return await self.write(lambda db: Rows(db.execute(sql, params)))
 
 
+def _check_open(db: sqlite3.Connection) -> None:
+    """Else the next write would commit by itself."""
+    if not db.in_transaction:
+        msg = "the transaction did not commit: a statement in it ended it"
+        raise sqlite3.OperationalError(msg)
+
+
+def commit(db: sqlite3.Connection, run: Run[Any] | None = None) -> None:
+    """Commit a transaction that was open over application code, with `run` as its last write."""
+    _check_open(db)
+    if run is not None:
+        run(db)
+    db.execute("COMMIT")
+
+
 class Open:
     """A transaction that stays open over application code, on a connection of its own."""
 
@@ -412,13 +430,17 @@ class Open:
         self._connection = connection
 
     async def write[T](self, run: Run[T]) -> T:
-        return await self._connection.call(lambda db: in_savepoint(db, run))
+        return await self.read(lambda db: in_savepoint(db, run))
 
     async def read[T](self, run: Run[T]) -> T:
-        return await self._connection.call(run)
+        def in_transaction(db: sqlite3.Connection) -> T:
+            _check_open(db)
+            return run(db)
+
+        return await self._connection.call(in_transaction)
 
     async def execute(self, sql: str, params: Params = ()) -> Rows:
-        return await self._connection.call(lambda db: Rows(db.execute(sql, params)))
+        return await self.read(lambda db: Rows(db.execute(sql, params)))
 
 
 async def _awaited(value: Any) -> Any:  # noqa: ANN401  # sqlite3 answers at once, aiosqlite later
