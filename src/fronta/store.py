@@ -108,6 +108,7 @@ class Store[TxT](Protocol):
         """`enqueue` for many tasks, all or none. Returns the ids in the order of `tasks`.
 
         A task whose type and key belong to a task before it in the list gets the id of that one.
+        The owner of a taken key was active at some moment of the call; it may have ended since.
         Tasks of one type wait in the order of the list. Two calls with the same keys never wait for
         each other in a circle, whatever the order of their tasks. `KeyInUse` as in `enqueue`.
         """

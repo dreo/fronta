@@ -8,7 +8,7 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from ipaddress import IPv4Address, IPv6Address
 from pathlib import PurePosixPath
@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 from fronta.errors import InvalidInput
 
 if TYPE_CHECKING:
-    from datetime import datetime
     from uuid import UUID
 
 type JSON = dict[str, Any] | list[Any] | str | int | float | bool | None
@@ -422,6 +421,12 @@ class NewLimit:
         object.__setattr__(self, "burst", burst)
 
 
+_FIRST_RUN_AT = datetime(1, 1, 2, tzinfo=UTC)
+_LAST_RUN_AT = datetime(9999, 12, 31, tzinfo=UTC)
+"""A database stores more than Python can read. One day less at both ends: PostgreSQL returns a time
+in the time zone of the session, and there it can be another year."""
+
+
 @dataclass(frozen=True, slots=True)
 class NewTask:
     """A checked enqueue request. Input and metadata are already encoded and cap-checked."""
@@ -445,8 +450,13 @@ class NewTask:
         check_key(self.limit_key, "limit_key")
         _check_integer(self.retries, "retries", 0, MAX_RETRIES)
         _check_integer(self.priority, "priority", MIN_PRIORITY, MAX_PRIORITY)
-        if self.run_at is not None and self.run_at.tzinfo is None:
+        if self.run_at is None:
+            return
+        if self.run_at.utcoffset() is None:
             msg = "run_at must be timezone-aware"
+            raise InvalidInput(msg)
+        if not _FIRST_RUN_AT <= self.run_at <= _LAST_RUN_AT:
+            msg = f"run_at must be between {_FIRST_RUN_AT} and {_LAST_RUN_AT}, got {self.run_at}"
             raise InvalidInput(msg)
 
 
