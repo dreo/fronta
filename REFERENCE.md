@@ -254,6 +254,11 @@ heartbeat, progress, a running cancellation request, pause/resume and purge do n
   timeout is fatal: the worker records the attempt, stops its other tasks as at a shutdown and exits
   with status 70 for its supervisor to restart it; a watchdog aborts the process (status 70) when the
   event loop stays blocked for a lease, and then all its tasks end as `worker_lost`.
+- **A lost lease** leaves no grace period to a sandbox: it is SIGKILLed `heartbeat_s / 4` before the
+  lease ends, also when a grace period already runs. An asyncio handler cannot be killed. It gets
+  its cancellation at the same moment; cleanup that takes longer than `heartbeat_s / 4` can overlap
+  with the next attempt, and a handler that ignores the cancellation runs on until the worker exits
+  with status 70, up to the grace period and the kill timeout later.
 - **Cancel** sets `cancel_requested_at`. A queued task becomes `cancelled` in the same
   statement. A running task learns of it by NOTIFY and by the heartbeat response, and stops. A
   completion that commits first wins. While a request is pending, an outcome that would retry, use
@@ -493,7 +498,7 @@ retention expiry, poison batches or bugs.
   inherited. Network: none (isolated loopback only).
 - **Stopping:** SIGTERM to every process of the sandbox, found by its `FRONTA_SANDBOX_ID`
   marker (so `setsid` descendants are reached too) from a thread bounded by the kill timeout,
-  then SIGKILL to the sandbox after the grace period. Every signal goes through a pidfd opened
+  then SIGKILL to the sandbox after the grace period, or at once when the lease is lost. Every signal goes through a pidfd opened
   before the marker is re-verified, so a recycled pid never receives a Fronta signal. Sandboxes
   die with the worker (`--die-with-parent`); one orphaned in bubblewrap's few-millisecond arming
   window is killed by the next worker with process tasks that starts on the host (at start and

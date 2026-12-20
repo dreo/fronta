@@ -49,7 +49,8 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   the exact claim whose answer got lost, also when this claim commits after the connection broke.
 - A worker that cannot renew a lease stops the handler a quarter of a heartbeat interval before the
   lease ends; before, the handler stopped shortly after the end, when another worker could already
-  run the task. A renewal connection that falls silent no longer delays this stop.
+  run the task. A renewal connection that falls silent no longer delays this stop. A sandbox is
+  killed at this moment; before, it kept its grace period after the end of the lease.
 - A handler never starts with an old lease or after a shutdown signal. Before, it could start after
   its task had already failed, when another handler had blocked the event loop.
 - A task whose claim was answered late no longer ends as `worker_lost` without a start.

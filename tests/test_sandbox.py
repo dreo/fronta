@@ -256,6 +256,35 @@ async def test_term_ignoring_tree_is_killed_on_cancel_and_the_task_is_cancelled(
     assert not marked(task_id)
 
 
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_a_sandbox_that_ignores_sigterm_is_dead_before_its_lease_ends(
+    client, settings, run_worker, monkeypatch, cancelled
+):
+    """No renewal succeeds. A grace period, also one that already runs, ends with the lease."""
+    patient = {"lease_s": 2.0, "heartbeat_s": 0.8, "grace_s": 20, "reaper_interval_s": 60}
+    worker = Worker(Client(settings=settings.model_copy(update=patient)), [hostile_proc])
+    original, renewed = worker.client.store.renew, []
+
+    async def renew(*args):
+        if cancelled and not renewed:  # this one brings the cancel request
+            renewed.append(await original(*args))
+            return renewed[0]
+        raise psycopg.OperationalError("simulated outage")
+
+    monkeypatch.setattr(worker.client.store, "renew", renew)
+    async with run_worker(worker):
+        task_id = await client.enqueue(hostile_proc, In())
+        await wait_until(lambda: _marked(task_id), timeout=10)
+        if cancelled:
+            await client.cancel(task_id)
+        lease_until = None
+        while marked(task_id):
+            lease_until = (await client.get_task(task_id)).lease_until or lease_until
+            await asyncio.sleep(0.01)
+        assert time.time() < lease_until.timestamp()
+    assert bool(renewed) is cancelled
+
+
 async def test_cooperative_process_gets_sigterm_and_exits_in_time(
     client, conn, settings, run_worker
 ):

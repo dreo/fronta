@@ -221,8 +221,7 @@ class Attempt:
             stopped = not runner.done()
             if stopped:
                 self.ctx.log.info("stopping attempt: %s", self.cause)
-                await self._stop_execution()
-                await asyncio.wait({runner}, timeout=settings.grace_s)
+                await self._grace(runner)
             if not runner.done():
                 verified = await self._kill_execution()
                 await asyncio.wait({runner}, timeout=settings.kill_timeout_s)
@@ -275,6 +274,22 @@ class Attempt:
                     timeout=min(deadline, self.stop_at) - now,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
+
+    async def _grace(self, runner: asyncio.Task[str]) -> None:
+        """Ask the execution to end and give it time for that.
+
+        A sandbox gets no time beyond its lease: the kill that follows ends it. A handler cannot be
+        killed, only the whole worker can exit, so it keeps the full grace period.
+        """
+        sandboxed = isinstance(self.execution, ProcessExecution)
+        ends = time.monotonic() + self.worker.settings.grace_s
+        if not (sandboxed and self.lost):
+            await self._stop_execution()
+        while not runner.done():
+            left = (min(ends, self.stop_at) if sandboxed else ends) - time.monotonic()
+            if left <= 0:
+                return
+            await asyncio.wait({runner}, timeout=left)
 
     async def _end_runner(self, runner: asyncio.Task[str]) -> None:
         """A controller owns its runner through cleanup, even if cancelled or failed early."""
