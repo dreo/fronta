@@ -112,11 +112,9 @@ class Deliveries:
         row: RunRow | None = None
         seqs: list[int] = []
         in_code = False
+        limit = asyncio.timeout(self.settings.workflow_timeout_s)
         try:
-            async with (
-                client._transaction(workflow=True) as tx,
-                asyncio.timeout(self.settings.workflow_timeout_s) as limit,
-            ):
+            async with client._transaction(workflow=True, limit=limit) as tx, limit:
                 row = await store.next_run(tx.conn, name, self._after[name])
                 if row is None:
                     return False
@@ -247,7 +245,7 @@ class Decisions:
         limit = asyncio.timeout(self.settings.workflow_timeout_s)
         in_code = False
         try:
-            async with self.client._transaction(workflow=True) as tx, limit:
+            async with self.client._transaction(workflow=True, limit=limit) as tx, limit:
                 locked = await store.lock_run(tx.conn, run_id)
                 answers: dict[int, Completion] = {}
                 if locked is None or locked[0].cancelled_at is not None:

@@ -17,6 +17,7 @@ from fronta.errors import KeyInUse, NotRequeueable, TaskNotFound
 from fronta.model import State
 
 if TYPE_CHECKING:
+    import asyncio
     from collections.abc import Callable, Iterable, Sequence
     from contextlib import AbstractAsyncContextManager
     from datetime import datetime
@@ -100,11 +101,14 @@ class Store[TxT](Protocol):
     def reserved(self, limit_s: float) -> AbstractAsyncContextManager[TxT]:
         """For lease renewals: never waits for `short()` or `long()` work, ends at the limit."""
 
-    def long(self, *, workflow: bool = False) -> AbstractAsyncContextManager[TxT]:
+    def long(
+        self, *, workflow: bool = False, limit: asyncio.Timeout | None = None
+    ) -> AbstractAsyncContextManager[TxT]:
         """A transaction that stays open over application code; it never takes a `short()` slot.
 
         `workflow`: for `on_events` and `decide_start` in a worker. Open transactions of the
-        application do not keep them waiting. It can raise `RunChanged`.
+        application do not keep them waiting. It can raise `RunChanged`. `limit` is the time limit
+        of this code: if its first write must wait for other writers, the store stops the clock.
 
         It commits or it raises, also if the application has caught an error of the database.
         """

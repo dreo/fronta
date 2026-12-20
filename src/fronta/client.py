@@ -446,8 +446,10 @@ class Client:
             yield tx
 
     @contextlib.asynccontextmanager
-    async def _transaction(self, *, workflow: bool = False) -> AsyncIterator[Transaction]:
-        async with self.store.long(workflow=workflow) as conn:
+    async def _transaction(
+        self, *, workflow: bool = False, limit: asyncio.Timeout | None = None
+    ) -> AsyncIterator[Transaction]:
+        async with self.store.long(workflow=workflow, limit=limit) as conn:
             tx = Transaction(self, conn, owned=True)
             try:
                 yield tx

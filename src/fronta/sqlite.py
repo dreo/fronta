@@ -308,16 +308,17 @@ class SqliteStore(SqliteRuns):
         return Short(writer, reader, limit_s, urgent=urgent, check=self._refuse_in_transaction)
 
     @contextlib.asynccontextmanager
-    async def long(self, *, workflow: bool = False) -> AsyncIterator[Open]:
+    async def long(
+        self, *, workflow: bool = False, limit: asyncio.Timeout | None = None
+    ) -> AsyncIterator[Open]:
         self._refuse_in_transaction()
         _, reader, long, code, _ = self._connections
         block = _Block(self._file.path, _BLOCK.get())
         _BLOCK.set(block)
         try:
             if workflow:
-                limit_s, hold_s = self.settings.statement_timeout_s, self.settings.lease_s / 3
                 locked = partial(self._locked, code)
-                async with self._code_transaction(reader, limit_s, hold_s, locked) as tx:
+                async with self._code_transaction(self.settings, reader, locked, limit) as tx:
                     yield tx
             else:
                 async with self._locked(long) as connection:

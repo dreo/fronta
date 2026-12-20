@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
     from contextlib import AbstractAsyncContextManager
 
+    from fronta.config import Settings
     from fronta.sqlite_file import Connection, Handle, Params, Run
 
 _VAIN_CALLS = 3
@@ -202,34 +203,43 @@ class SqliteRuns:
     @contextlib.asynccontextmanager
     async def _code_transaction(
         self,
+        settings: Settings,
         reader: Connection,
-        limit_s: float,
-        hold_s: float,
         locked: Callable[[], AbstractAsyncContextManager[Connection]],
+        limit: asyncio.Timeout | None,
     ) -> AsyncIterator[CodeTransaction]:
-        """`hold_s`: the renewals of all leases wait while the code has the write lock."""
-        limit = asyncio.timeout(None)
+        """`limit`: the time of the code alone. The wait for the write lock is not its fault."""
+        hold_s = settings.lease_s / 3  # meanwhile, the renewals of all leases wait
+        hold = asyncio.timeout(None)
         stack = contextlib.AsyncExitStack()
+        clock = asyncio.get_running_loop().time
 
         async def begin() -> Connection:
-            connection = await stack.enter_async_context(locked())
-            limit.reschedule(asyncio.get_running_loop().time() + hold_s)
+            ends, began = None if limit is None else limit.when(), clock()
+            if limit is not None and ends is not None:
+                limit.reschedule(None)
+            try:
+                connection = await stack.enter_async_context(locked())
+            finally:
+                if limit is not None and ends is not None:
+                    limit.reschedule(ends + clock() - began)
+            hold.reschedule(clock() + hold_s)
             return connection
 
-        tx = CodeTransaction(reader, limit_s, begin)
+        tx = CodeTransaction(reader, settings.statement_timeout_s, begin)
         try:
-            async with limit, stack:
+            async with hold, stack:
                 try:
                     yield tx
                 finally:
                     await tx.end()
                 if tx.is_void:  # the code has caught the error
                     raise RunChanged
-                limit.reschedule(None)  # nobody should have to doubt if the commit has happened
+                hold.reschedule(None)  # nobody should have to doubt if the commit has happened
         except Exception as exc:
             if tx.is_void:
                 raise RunChanged from exc
-            if limit.expired():
+            if hold.expired():
                 msg = (
                     f"the workflow code had the write lock of SQLite for over {hold_s:g} s (a third"
                     " of `lease_s`), and everybody else waited: write as late as possible"
