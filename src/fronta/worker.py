@@ -28,8 +28,8 @@ from contextlib import AbstractAsyncContextManager
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
-from fronta import codec, sandbox
-from fronta.cleanup import finish_cleanup
+from fronta import cgroup, codec, sandbox
+from fronta.cleanup import finish_cleanup, in_own_thread
 from fronta.definitions import ProcessTaskDefinition
 from fronta.errors import (
     ConfigurationError,
@@ -43,6 +43,7 @@ from fronta.model import Claim, Completion, Hint, Reason, State
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
+    from pathlib import Path
     from uuid import UUID
 
     from fronta.client import Client
@@ -127,11 +128,13 @@ class Attempt:
         self.started = False  # user code ran, so the attempt counts
         self.lost = False  # the row belongs to the reaper or to a new attempt
         self._stop_event = asyncio.Event()
+        self._storing = False  # the final transition began: it reports a lost lease itself
         self._settled = False  # the final transition is done: heartbeats must end
         # Monotonic time before the claim or renewal was sent: the lease is never older.
         self._renewed_at = time.monotonic() if claimed_at is None else claimed_at
         self._renew_requested = False
         self.ctx = TaskContext(self, worker.state)
+        self.timeout_s = worker.settings.attempt_timeout_s
         self.execution = self._make_execution()
         self.fatal = False
         self.task: asyncio.Task[None] | None = None
@@ -140,6 +143,7 @@ class Attempt:
         definition = self.worker.definitions[self.row.type]
         settings = self.worker.settings
         if isinstance(definition, ProcessTaskDefinition):
+            self.timeout_s = definition.sandbox.max_seconds or self.timeout_s
             return ProcessExecution(
                 definition,
                 self.row,
@@ -148,6 +152,7 @@ class Attempt:
                 result_cap=settings.result_cap,
                 error_cap=settings.error_cap,
                 kill_timeout_s=settings.kill_timeout_s,
+                cgroups=self.worker.cgroups,
             )
         return AsyncioExecution(definition, self.row, self.ctx, settings.result_cap)
 
@@ -203,7 +208,7 @@ class Attempt:
 
     async def _run_execution(self) -> None:  # one settlement protocol
         settings = self.worker.settings
-        deadline = time.monotonic() + settings.attempt_timeout_s
+        deadline = time.monotonic() + self.timeout_s
         runner = asyncio.Task(
             self.execution.run(),
             loop=asyncio.get_running_loop(),
@@ -364,15 +369,19 @@ class Attempt:
 
     async def _finish_stopped(self, runner: asyncio.Task[str]) -> None:
         """A stop was issued: the recorded cause is the outcome; the runner is only logged."""
-        if runner.done() and not runner.cancelled() and runner.exception() is not None:
-            self.ctx.log.info("runner ended after the stop: %r", runner.exception())
+        ended = runner.exception() if runner.done() and not runner.cancelled() else None
+        if ended is not None:
+            self.ctx.log.info("runner ended after the stop: %r", ended)
         error = None
         if self.cause is Reason.WORKER_LOST:
             self.ctx.log.warning("token lost; outcome discarded")
             return
         if self.cause is Reason.TIMEOUT:
-            timeout = self.worker.settings.attempt_timeout_s
-            error = codec.encode({"message": f"attempt exceeded {timeout} s"})
+            message = f"attempt exceeded {self.timeout_s} s"
+            if isinstance(ended, ProcessFailed):
+                message += ended.problems
+            cap = self.worker.settings.error_cap
+            error = codec.encode(codec.truncate({"message": message}, cap))
         elif self.cause is Reason.SHUTDOWN:
             error = codec.encode({"message": "the worker shut down during the attempt"})
         await self._complete("fail", self.cause, error)
@@ -383,6 +392,7 @@ class Attempt:
         reason: Reason | None = None,
         data: str | None = None,
     ) -> None:
+        self._storing = True
         outcome = await self.worker._completions.complete(
             Completion(self.row.id, self.token, kind, reason, data)
         )
@@ -468,6 +478,7 @@ class Worker[StateT]:
         self.lifespan = lifespan
         self.state: StateT = cast("StateT", None)
         self.worker_id = ""  # `run()` sets it: the process can fork after this
+        self.cgroups: Path | None = None  # the parent for those of the sandboxes, if possible
         # Keyed by lease, not by task id: after a lost lease this worker can claim the same task
         # again while the earlier attempt is still winding down.
         self.attempts: dict[tuple[int, UUID], Attempt] = {}
@@ -581,12 +592,15 @@ class Worker[StateT]:
         for definition in self.definitions.values():
             if isinstance(definition, ProcessTaskDefinition):
                 identity = definition.sandbox.identity()
+                if not probed:
+                    self.cgroups = cgroup.find_parent()
                 if identity not in probed:
                     await sandbox.probe(
                         self.settings.bwrap_path,
                         definition.sandbox,
                         self.worker_id,
                         kill_timeout_s=self.settings.kill_timeout_s,
+                        cgroups=self.cgroups,
                     )
                     probed.add(identity)
         if probed:
@@ -594,7 +608,7 @@ class Worker[StateT]:
 
     async def _scavenge(self) -> None:
         try:
-            killed = await sandbox.in_own_thread(sandbox.scavenge_orphans)
+            killed = await in_own_thread(sandbox.scavenge_orphans)
         except OSError as exc:
             log.warning("scavenger failed: %s", exc)
             return
@@ -886,8 +900,9 @@ class Worker[StateT]:
             return
         for attempt in attempts:
             if attempt.lease not in renewed:
-                attempt.ctx.log.warning("heartbeat rejected: lease lost")
-                attempt.stop(Reason.WORKER_LOST)
+                if not attempt._storing:  # else this renewal can have come after the outcome
+                    attempt.ctx.log.warning("heartbeat rejected: lease lost")
+                    attempt.stop(Reason.WORKER_LOST)
             else:
                 attempt._renewed_at = started
                 if renewed[attempt.lease]:

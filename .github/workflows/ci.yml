@@ -68,7 +68,7 @@ jobs:
           python-version: ${{ matrix.python }}
       # The sandbox tests run real bubblewrap sandboxes; the runner allows unprivileged user
       # namespaces once the AppArmor restriction is lifted for this session.
-      - run: sudo apt-get update && sudo apt-get install -y bubblewrap util-linux
+      - run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       # The committed lock must match pyproject.toml (it is a highest-resolution lock, so the
       # check runs in that mode on every leg); `highest` installs exactly the lock.

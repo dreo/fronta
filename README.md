@@ -188,15 +188,14 @@ types with this tag: after the call, no worker starts such a task. `resume` ends
 
 Run an executable in any language. The worker defines the command; callers supply only data.
 The process receives the input as JSON on stdin; other interfaces need a small adapter. This
-example needs a Linux worker with `jq`, `bubblewrap`, `util-linux` and unprivileged user
-namespaces. Add it to `tasks.py`, replacing the final worker declaration:
+example needs a Linux worker with `jq`, `bubblewrap` and unprivileged user namespaces. Add it to `tasks.py`, replacing the final worker declaration:
 
 ```python
 uppercase = fronta.process_task(
     "uppercase",
     ["/usr/bin/jq", "-r", ".text | ascii_upcase"],
     input=Text,
-    sandbox=fronta.Sandbox(memory_bytes=128 << 20, cpu_time_s=10, max_pids=16),
+    sandbox=fronta.Sandbox(memory=128 << 20, max_seconds=10),
 )
 
 worker = fronta.Worker(client, [word_count, uppercase])
@@ -206,10 +205,23 @@ Enqueue with `await client.enqueue(uppercase, Text(text="hello world"))`. The re
 `exit_code`, `stdout`, `stderr` and `truncated`; here stdout is `"HELLO WORLD\n"`. Exit zero
 succeeds; other exits count as errors, which `retries` repeats.
 
-Sandboxes get a private `/work` and `/tmp`, allowlisted read-only host paths, a cleared
-environment and no network. CPU and address-space limits apply per process. Python handlers run
-in the worker's event loop without this isolation, so keep blocking or heavy CPU work out of
-them. [Sandbox contract and limits](REFERENCE.md#sandboxed-processes).
+Without any setting, a process has no network, sees only the system paths that a program needs, can
+write only to a private `/work`, `/tmp` and `/dev/shm`, and has limits for memory (2 GiB), CPU time
+(one hour), processes (256), disk and output. Open single hosts by name:
+
+```python
+sandbox = fronta.Sandbox(network=["api.example.com:443", "*.example.org:443"])
+```
+
+The worker runs an HTTP proxy for the sandbox, and `HTTPS_PROXY` points to it. All other hosts are
+closed, also private addresses behind a listed name. The error of the task then says why:
+`exit code 1; example.net:443 is not on the network list`.
+
+If systemd or the container gives the worker its own cgroup, the limits count for all processes of a
+sandbox together; otherwise memory and CPU time count for each process. A sandbox shares the kernel
+with the host: [what it does not protect against](REFERENCE.md#what-the-sandbox-does-not-do). Python
+handlers run in the worker's event loop without this isolation, so keep blocking or heavy CPU work
+out of them. [Sandbox contract and limits](REFERENCE.md#sandboxed-processes).
 
 ## Event feed and workflows
 

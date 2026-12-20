@@ -38,9 +38,25 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   `invalid_result`, `timeout`, `shutdown`, `worker_lost` or `cancelled`. It is in `get_task`,
   `list_tasks`, events, REST, MCP, the dashboard and the column `fronta.tasks.reason`.
 - The settings `FRONTA_ATTEMPT_TIMEOUT_S` (3600) and `FRONTA_BACKOFF_S` (1) of the worker.
+- `Sandbox(network=["api.example.com:443", "*.example.org:443"])` opens single hosts for a process,
+  through a proxy in the worker. It refuses all others, and private addresses that are not on the
+  list. [Network list](REFERENCE.md#network-list).
+- `Sandbox(max_seconds=)` replaces the attempt timeout for one process task.
+- The limits for memory, CPU time and processes count for the whole sandbox if the worker has its own
+  cgroup (systemd: `Delegate=yes`). The worker logs at its start which limits apply.
+- The error of a process task says what the sandbox refused or stopped, for example
+  `exit code 137; it needed more memory than memory=134217728 bytes`.
 
 ### Fixed
 
+- Holes in the sandbox of a process task. Without any network, a program could connect to services of
+  the host and to the hypervisor through `AF_VSOCK`, and read keys from the session keyring of the
+  worker. It could fill half of the memory of the host with files in `/`, `/dev` and `/dev/shm`. It
+  could read the `PATH` of the worker, and each user of the host could read the values of
+  `Sandbox.env` in the process list.
+- If an attempt was cut off while its sandbox started, the worker could wait for ever for the start,
+  and a `bwrap` process could stay. The program of the task did not run.
+- The log no longer says `heartbeat rejected: lease lost` for an attempt whose outcome is stored.
 - An error in the settings does not print their values any more: they include the DSN with its password.
 - A worker that lost a lease and claimed the same task again no longer loses track of the new
   attempt when the old one ends. Before, the new attempt was not renewed or counted: its lease
@@ -100,6 +116,14 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   place of `settings`. In a handler, `ctx.client` replaces `ctx.enqueue`.
 - `application_name` is `fronta-client` in place of `fronta-worker`, `fronta-server` and `fronta-sdk`.
   Connections of `client.transaction()` are `fronta-transaction`.
+- A process task has limits without any setting: 2 GiB of memory, one hour of CPU time, 256 processes
+  and threads. `None` takes a limit away. Before, only disk and output had a limit.
+- Where `memory` counts for each process, it counts the private memory of the process
+  (`RLIMIT_DATA`), not its address space: programs with many threads reserve much more than they use.
+- The fields of `Sandbox` have new names: `memory` (`memory_bytes`), `cpu_seconds` (`cpu_time_s`),
+  `disk` (`tmpfs_bytes`), `max_output` (`max_output_bytes`) and `files` (`ro_binds`).
+- The program of a process task starts only when all limits are set, and never after a stop that came
+  before its start. The command `prlimit` (util-linux) is not needed any more.
 
 ### Removed
 
