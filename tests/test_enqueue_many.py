@@ -37,6 +37,19 @@ async def blocked(conn, count):
     await wait_until(check)
 
 
+def caller_with_hook(dsn, after_insert):
+    """A connection of an application; it awaits `after_insert(inputs)` after each insert."""
+
+    class Cursor(psycopg.AsyncCursor):
+        async def execute(self, query, params=None, **options):
+            await super().execute(query, params, **options)
+            if params and "inputs" in params:
+                await after_insert(params["inputs"])
+            return self
+
+    return psycopg.AsyncConnection.connect(dsn, cursor_factory=Cursor)
+
+
 async def test_each_input_becomes_a_task_with_the_options_of_enqueue(client):
     ids = await client.enqueue_many(
         sleep_task,
@@ -109,6 +122,59 @@ async def test_a_key_that_another_transaction_is_adding_waits_for_its_end(client
     assert len(set(ids)) == 3
 
 
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_a_key_that_becomes_free_during_the_call_gives_its_active_task(
+    client, conn, dsn, replaced
+):
+    old = await client.enqueue(sleep_task, In(), key="b")
+    async with await psycopg.AsyncConnection.connect(dsn) as other:
+        await client.bind(other).enqueue(sleep_task, In(), key="a")
+        inputs = [In(n=n) for n in range(3)]
+        call = asyncio.create_task(client.enqueue_many(sleep_task, inputs, key=["a", "b", "b"]))
+        await blocked(conn, 1)  # at key `a`: the statement has its snapshot
+        await client.cancel(old)
+        if replaced:
+            await client.enqueue(sleep_task, In(), key="b")
+        await other.rollback()
+        ids = await asyncio.wait_for(call, 10)
+    active = dict(await rows(conn, "SELECT key, id FROM fronta.tasks WHERE state = 'queued'"))
+    assert ids == [active["a"], active["b"], active["b"]]
+
+
+async def test_a_key_at_the_border_of_two_statements_gives_one_id(client, dsn):
+    old = await client.enqueue(sleep_task, In(), key="b")
+    keys = [*(f"a{n:03}" for n in range(999)), "b", "b"]
+
+    async def end_the_owner(_):
+        await client.cancel(old)
+
+    async with await caller_with_hook(dsn, end_the_owner) as caller:
+        ids = await client.bind(caller).enqueue_many(sleep_task, [In()] * len(keys), key=keys)
+    assert ids[-2:] == [old, old]
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+async def test_a_task_that_ends_after_the_insert_met_its_key(client, conn, dsn, deleted):
+    old = await client.enqueue(sleep_task, In(), key="a")
+    async with await psycopg.AsyncConnection.connect(dsn) as other:
+        await client.bind(other).enqueue(sleep_task, In(), key="b")
+        call = asyncio.create_task(
+            client.enqueue_many(sleep_task, [In(), In(), In()], key=["a", "b", None])
+        )
+        await blocked(conn, 1)  # at key `b`: the insert has passed key `a`
+        await client.cancel(old)
+        if deleted:
+            await conn.execute("DELETE FROM fronta.tasks")
+        await other.rollback()
+        if deleted:  # the search for the task fails, and takes the insert with it
+            with pytest.raises(psycopg.errors.NoDataFound):
+                await asyncio.wait_for(call, 10)
+            assert await stored(conn) == 0
+        else:
+            assert (await asyncio.wait_for(call, 10))[0] == old
+            assert await stored(conn) == 3
+
+
 async def test_calls_with_the_same_keys_in_opposite_order_do_not_deadlock(client, conn, dsn):
     keys = [f"{n:05}" for n in range(STATEMENTS)]
     async with await psycopg.AsyncConnection.connect(dsn) as other:
@@ -144,14 +210,28 @@ async def test_a_wrong_input_adds_nothing_and_the_error_names_it(client, conn):
     assert await stored(conn) == 0
 
 
-async def test_one_call_has_a_limit_for_all_its_inputs(client, conn, monkeypatch):
-    monkeypatch.setattr("fronta.client._MAX_CALL_CHARS", 2**20)
-    large = [In(key="x" * 2**18)] * 3
-    with pytest.raises(PayloadTooLarge, match=r"inputs\[3\]: one call takes at most 1 MiB"):
+@pytest.mark.parametrize(("char", "refused"), [("x", 3), ("例", 1)])  # 1 byte and 3 bytes
+async def test_one_call_has_a_limit_for_all_its_inputs(client, conn, monkeypatch, char, refused):
+    monkeypatch.setattr("fronta.client._MAX_CALL_BYTES", 2**20)
+    large = [In(key=char * 2**18)] * refused
+    message = rf"inputs\[{refused}\]: one call takes at most 1 MiB"
+    with pytest.raises(PayloadTooLarge, match=message):
         await client.enqueue_many(sleep_task, [*large, *large])
     async with client.transaction() as tx:
         ids = [*await tx.enqueue_many(sleep_task, large), *await tx.enqueue_many(sleep_task, large)]
-    assert await stored(conn) == len(set(ids)) == 6
+    assert await stored(conn) == len(set(ids)) == 2 * refused
+
+
+async def test_the_limit_of_a_statement_counts_bytes(client, dsn):
+    sizes = []
+
+    async def measure(inputs):
+        sizes.append(len(inputs.encode()))
+
+    async with await caller_with_hook(dsn, measure) as caller:
+        await client.bind(caller).enqueue_many(sleep_task, [In(key="例" * 2**16)] * 50)
+    assert len(sizes) == 3
+    assert max(sizes) <= 4 * 2**20
 
 
 async def test_a_call_that_stops_in_its_middle_leaves_the_transaction_as_it_was(client, conn, dsn):

@@ -57,8 +57,8 @@ _UNPARK_KEYS = 500
 _ENCODE_SLICE_S = 0.005
 """`enqueue_many` gives the event loop back this often while it checks its inputs."""
 
-_MAX_CALL_CHARS = 256 * MIB
-"""JSON of all inputs of one `enqueue_many`, which the client holds in memory."""
+_MAX_CALL_BYTES = 256 * MIB
+"""JSON of all inputs of one `enqueue_many` in UTF-8; the client holds it in memory."""
 
 
 class Transaction:
@@ -621,10 +621,10 @@ async def _new_tasks[I: BaseModel](  # noqa: PLR0913  # the public enqueue signa
     for n, input in enumerate(inputs):
         try:
             text = task.encode_input(input, settings.payload_cap)
-            size += len(text)
-            if size > _MAX_CALL_CHARS:
+            size += codec.utf8_len(text)
+            if size > _MAX_CALL_BYTES:
                 msg = (
-                    f"one call takes at most {_MAX_CALL_CHARS // MIB} MiB of inputs; use several"
+                    f"one call takes at most {_MAX_CALL_BYTES // MIB} MiB of inputs; use several"
                     " calls, in one `client.transaction()` if they belong together"
                 )
                 raise PayloadTooLarge(msg)
