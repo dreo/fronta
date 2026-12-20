@@ -7,6 +7,7 @@ import contextlib
 import logging
 import random
 import time
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from fronta import codec
@@ -198,6 +199,12 @@ class Decisions:
         for _ in range(self.settings.concurrency):
             self._places.release()
 
+    def cancel(self) -> None:
+        """Roll back the open questions; their tasks go back when the code has ended."""
+        for asking in self.tasks:
+            if not asking.cancelling():  # a second one would cut the cleanup short
+                asking.cancel()
+
     def ask(self, question: Question) -> None:
         """It joins the next transaction of its run: more of them would only wait for each other."""
         run_id = question.task.run_id
@@ -234,19 +241,19 @@ class Decisions:
         name, run_id = tasks[0].workflow, tasks[0].run_id
         assert name is not None and run_id is not None  # noqa: S101, PT018  # a gate needs a run
         limit = asyncio.timeout(self.settings.workflow_timeout_s)
-        row: RunRow | None = None
         in_code = False
         try:
             async with self.client._transaction(workflow=True) as tx, limit:
-                row = await store.lock_run(tx.conn, run_id)
+                locked = await store.lock_run(tx.conn, run_id)
                 answers: dict[int, Completion] = {}
-                if row is None or row.cancelled_at is not None:
+                if locked is None or locked[0].cancelled_at is not None:
                     answers = {t.id: self._stop(t, "the run is cancelled") for t in tasks}
                 else:
+                    ahead = max(timedelta(0), datetime.now(UTC) - locked[1])
                     in_code = True
-                    async with Run(tx, row, self.workflows[name])._block() as run:
+                    async with Run(tx, locked[0], self.workflows[name])._block() as run:
                         for task in tasks:
-                            answer = await self._answer(run, task)
+                            answer = await self._answer(run, task, ahead)
                             if answer is not None:
                                 answers[task.id] = answer
                     in_code = False
@@ -295,7 +302,8 @@ class Decisions:
         questions[0].decide(Decision("postpone", error=error))
         return True
 
-    async def _answer(self, run: Run, task: TaskRow) -> Completion | None:
+    async def _answer(self, run: Run, task: TaskRow, ahead: timedelta) -> Completion | None:
+        """None: the task starts. `ahead`: how far the clock here is ahead of the database."""
         if run.cancelled:  # by an answer before; its commit cancels all tasks
             return None
         answer = await self.code.call(decide_start(self.workflows[run._row.workflow])(run, task))
@@ -304,6 +312,10 @@ class Decisions:
         if isinstance(answer, Stop):
             return self._stop(task, answer.reason)
         if isinstance(answer, RunAt):
+            # The time must have passed on both clocks. `now + 1 s` of a clock that is behind has
+            # passed for the database only.
+            if answer.time <= datetime.now(UTC) - ahead:
+                return None
             return Completion(*_lease(task), "postpone", run_at=answer.time)
         msg = f"decide_start must return None, RunAt or Stop, got {answer!r}"
         raise TypeError(msg)

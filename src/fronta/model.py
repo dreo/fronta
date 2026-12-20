@@ -488,6 +488,7 @@ class RunEvent:
     state: State
     reason: Reason | None
     attempt: int
+    finished_at: datetime
     input: dict[str, Any]
     result: JSON
     error: dict[str, Any] | None

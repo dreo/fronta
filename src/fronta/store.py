@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
     from contextlib import AbstractAsyncContextManager
+    from datetime import datetime
     from uuid import UUID
 
     from fronta.model import (
@@ -249,8 +250,11 @@ class Store[TxT](Protocol):
     async def open_run(self, tx: TxT, workflow: str, key: str) -> RunRow:
         """Lock the run, or create it. Waits for its holder and returns what that one committed."""
 
-    async def lock_run(self, tx: TxT, run_id: int) -> RunRow | None:
-        """The same for a run that must exist, known by its `RunRow.id`. None: there is none."""
+    async def lock_run(self, tx: TxT, run_id: int) -> tuple[RunRow, datetime] | None:
+        """The same for a run that must exist, known by its `RunRow.id`. None: there is none.
+
+        With the time of the database after the wait.
+        """
 
     async def next_run(self, tx: TxT, workflow: str, after: int) -> RunRow | None:
         """Lock the next run with undelivered events, in a cycle over the ids after `after`.
@@ -283,12 +287,18 @@ class Store[TxT](Protocol):
         """
 
     async def retry(
-        self, tx: TxT, run: RunRow, task_id: int, *, attempt: int | None, delay_s: float
+        self,
+        tx: TxT,
+        run: RunRow,
+        task_id: int,
+        *,
+        finished_at: datetime | None,
+        delay_s: float,
     ) -> str | None:
         """Queue a failed or cancelled task of this run for one more start; returns its type.
 
-        None: the task is active, or its last attempt is not `attempt`. Without `attempt`, also
-        drop the undelivered event of the task. `TaskNotFound`: the run has no such task.
+        Its undelivered event is dropped. None: the task is active, or it has finished again since
+        `finished_at`; such a task gets no lock. `TaskNotFound`: the run has no such task.
         `NotRequeueable`: it has succeeded, or an active task has its key.
         """
 
@@ -299,7 +309,7 @@ class Store[TxT](Protocol):
         """
 
     async def list_runs(
-        self, tx: TxT, workflow: str | None, before: int | None, limit: int
+        self, tx: TxT, workflow: str | None, key: str | None, before: int | None, limit: int
     ) -> list[RunRow]:
         """Newest first, keyset by id."""
 

@@ -16,6 +16,8 @@ from fronta import Context, NonRetryableError, Sandbox, Worker, process_task, ta
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
+    from fronta import Run, RunEvent
+
 
 class In(BaseModel):
     n: int = 0
@@ -147,6 +149,22 @@ limited_program = process_task(
     input=Program,
     sandbox=Sandbox(memory=128 << 20, max_pids=20, cpu_seconds=2),
 )
+
+
+class Ledger:
+    """A workflow that writes each event into a table of the application."""
+
+    def __init__(self, *, pause_s: float = 0.0, errors: int = 0) -> None:
+        self.pause_s, self.errors = pause_s, errors  # both after the write
+
+    async def on_events(self, run: Run, events: list[RunEvent]) -> None:
+        for event in events:
+            await run.conn.execute("INSERT INTO ledger VALUES (%s, %s)", (run.id, event.id))
+        run.state["seen"] = run.state.get("seen", 0) + len(events)
+        await asyncio.sleep(self.pause_s)
+        if self.errors:
+            self.errors -= 1
+            raise RuntimeError("after the write")
 
 
 @contextlib.asynccontextmanager

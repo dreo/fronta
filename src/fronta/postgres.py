@@ -137,8 +137,8 @@ FROM applied a CROSS JOIN LATERAL (
 
 # The same for the run of a finished task.
 _TOLD = """
-INSERT INTO fronta.run_events (workflow, run_id, task_id, attempt, state, reason)
-SELECT a.workflow, a.run_id, a.id, a.attempt, a.state, a.reason FROM applied a
+INSERT INTO fronta.run_events (workflow, run_id, task_id)
+SELECT a.workflow, a.run_id, a.id FROM applied a
 WHERE a.run_id IS NOT NULL AND a.state IN ('succeeded', 'failed', 'cancelled') ORDER BY a.id
 """
 

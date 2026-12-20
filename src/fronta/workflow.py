@@ -28,7 +28,10 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class RunAt:
-    """Answer of `decide_start`: not before this time. Then it is asked again."""
+    """Answer of `decide_start`: not before this time. Then it is asked again.
+
+    A time that has passed permits the start.
+    """
 
     time: datetime
 
@@ -114,6 +117,15 @@ class Run:
         self._stored_state = codec.encode(row.state)
         self._ended = False
 
+    @property
+    def conn(self) -> Any:  # noqa: ANN401  # as `Transaction.conn`
+        """The connection of this transaction, for your own SQL: it commits with the run, or not.
+
+        Do not commit or roll back yourself. An error in your SQL undoes the whole call.
+        """
+        self._check_active()
+        return self._tx.conn
+
     async def enqueue[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
         self,
         task: TaskDefinition[I, Any],
@@ -184,9 +196,11 @@ class Run:
         if not 0 <= delay_s <= _MAX_DELAY_S:
             msg = f"delay must be between 0 and 10 years, got {delay!r}"
             raise InvalidInput(msg)
-        task_id, attempt = (task, None) if isinstance(task, int) else (task.id, task.attempt)
+        task_id, finished_at = (
+            (task, None) if isinstance(task, int) else (task.id, task.finished_at)
+        )
         task_type = await self._tx._client.store.retry(
-            self._tx.conn, self._row, task_id, attempt=attempt, delay_s=delay_s
+            self._tx.conn, self._row, task_id, finished_at=finished_at, delay_s=delay_s
         )
         if task_type is None:
             return False

@@ -15,6 +15,7 @@ from fronta.model import Reason, RunEvent, RunRow, State, WorkflowStats
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from datetime import datetime
 
     import psycopg
 
@@ -28,9 +29,10 @@ _OPEN = sql.SQL("""
 INSERT INTO fronta.runs (workflow, key) VALUES (%(workflow)s, %(key)s)
 ON CONFLICT (workflow, key) DO UPDATE SET updated_at = now() RETURNING {columns}
 """).format(columns=_COLUMNS)
-_LOCK = sql.SQL("SELECT {columns} FROM fronta.runs WHERE id = %(id)s FOR UPDATE").format(
-    columns=_COLUMNS
-)
+_LOCK = sql.SQL("""
+WITH locked AS (SELECT {columns} FROM fronta.runs WHERE id = %(id)s FOR UPDATE)
+SELECT *, clock_timestamp() AS now FROM locked  -- the time after the wait
+""").format(columns=_COLUMNS)
 _NEXT = sql.SQL("SELECT {columns} FROM fronta.next_run(%(workflow)s, %(after)s)").format(
     columns=_COLUMNS
 )
@@ -38,10 +40,10 @@ _LIST = sql.SQL("SELECT {columns} FROM fronta.runs {where} ORDER BY id DESC LIMI
 
 
 def _event(record: tuple[Any, ...]) -> RunEvent:
-    id, type, state, reason, attempt, *values = record
+    id, type, state, reason, attempt, finished_at, *values = record
     input, result, error = (json.loads(text or "null") for text in values)
     known = None if reason is None else Reason(reason)
-    return RunEvent(id, type, State(state), known, attempt, input, result, error)
+    return RunEvent(id, type, State(state), known, attempt, finished_at, input, result, error)
 
 
 class PostgresRuns:
@@ -60,9 +62,13 @@ class PostgresRuns:
         (run,) = await self._runs(conn, _OPEN, {"workflow": workflow, "key": key})
         return run
 
-    async def lock_run(self, conn: Conn, run_id: int) -> RunRow | None:
-        runs = await self._runs(conn, _LOCK, {"id": run_id})
-        return runs[0] if runs else None
+    async def lock_run(self, conn: Conn, run_id: int) -> tuple[RunRow, datetime] | None:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            rec = await (await cur.execute(_LOCK, {"id": run_id})).fetchone()
+        if rec is None:
+            return None
+        now = rec.pop("now")
+        return RunRow(**rec), now
 
     async def next_run(self, conn: Conn, workflow: str, after: int) -> RunRow | None:
         runs = await self._runs(conn, _NEXT, {"workflow": workflow, "after": after})
@@ -113,7 +119,7 @@ class PostgresRuns:
         run: RunRow,
         task_id: int,
         *,
-        attempt: int | None,
+        finished_at: datetime | None,
         delay_s: float,
     ) -> str | None:
         duplicate = f"task {task_id} has an active duplicate"
@@ -121,7 +127,7 @@ class PostgresRuns:
             try:
                 await cur.execute(
                     "SELECT * FROM fronta.retry(%s, %s, %s, %s, %s)",
-                    (run.workflow, run.id, task_id, attempt, delay_s),
+                    (run.workflow, run.id, task_id, finished_at, delay_s),
                 )
             except errors.UniqueViolation as exc:  # it came in this moment; nothing commits
                 raise NotRequeueable(duplicate) from exc
@@ -142,13 +148,18 @@ class PostgresRuns:
         self,
         conn: Conn,
         workflow: str | None,
+        key: str | None,
         before: int | None,
         limit: int,
     ) -> list[RunRow]:
-        params = {"workflow": workflow, "before": before, "limit": limit}
+        params = {"workflow": workflow, "key": key, "before": before, "limit": limit}
         conditions = [
             sql.SQL(text)
-            for text, value in (("workflow = %(workflow)s", workflow), ("id < %(before)s", before))
+            for text, value in (
+                ("workflow = %(workflow)s", workflow),
+                ("key = %(key)s", key),
+                ("id < %(before)s", before),
+            )
             if value is not None
         ]
         where = sql.SQL("WHERE {}").format(sql.SQL(" AND ").join(conditions))

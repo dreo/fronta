@@ -589,11 +589,20 @@ class Client:
         return returned
 
     async def list_runs(
-        self, *, workflow: str | None = None, before: int | None = None, limit: int = 50
+        self,
+        *,
+        workflow: str | None = None,
+        id: str | None = None,
+        before: int | None = None,
+        limit: int = 50,
     ) -> list[RunRow]:
-        """Newest first. `workflow`: its stored name. `before`: the last `id` of the page before."""
+        """Newest first. It locks nothing and creates nothing.
+
+        `workflow`: its stored name. `id`: the one of `run`, so there is at most one run for each
+        workflow. `before`: the last `RunRow.id` of the page before.
+        """
         async with self.store.short() as conn:
-            return await self.store.list_runs(conn, workflow, before, limit)
+            return await self.store.list_runs(conn, workflow, id, before, limit)
 
     async def stats(self) -> Stats:
         """The active tasks and the waiting reason of each task type, and what else may wait."""
