@@ -233,8 +233,6 @@ class SqliteRuns:
                     yield tx
                 finally:
                     await tx.end()
-                if tx.is_void:  # the code has caught the error
-                    raise RunChanged
                 hold.reschedule(None)  # nobody should have to doubt if the commit has happened
         except Exception as exc:
             if tx.is_void:

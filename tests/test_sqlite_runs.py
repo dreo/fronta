@@ -252,16 +252,22 @@ async def test_code_that_keeps_the_write_lock_is_stopped(client):
 
 async def test_the_wait_for_the_lock_is_not_the_time_of_the_code(client):
     """A transaction of the application is open for longer than `workflow_timeout_s`."""
-    workflow = Seen()
-    quick = Client(settings=client.settings.model_copy(update={"workflow_timeout_s": 0.3}))
-    await _add(client, workflow, "a", In())
-    async with running(Worker(client, [sleep_task])):
-        await wait_until(lambda: _ended(client))
-    async with running(Worker(quick, [], workflows=[workflow])):
-        async with client.transaction() as tx:
-            await tx.enqueue(sleep_task, In())
-            await asyncio.sleep(1.5)
+    inside, locked = asyncio.Event(), asyncio.Event()
+
+    async def work(_run, _call):
+        inside.set()
+        await locked.wait()
+
+    workflow = Seen(work)
+    quick = Client(settings=client.settings.model_copy(update={"workflow_timeout_s": 1.0}))
+    async with running(Worker(quick, [sleep_task], workflows=[workflow])):
+        await _add(client, workflow, "a", In())
+        await inside.wait()
+        async with client.transaction():
+            locked.set()
+            await asyncio.sleep(2)
         await _seen(client, 1)
+    assert len(workflow.calls) == 1
     assert (await client.list_runs())[0].failures == 0
 
 
