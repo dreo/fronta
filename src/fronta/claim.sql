@@ -113,7 +113,7 @@ BEGIN
         UPDATE fronta.tasks t SET state = 'running', attempt = attempt + 1,
             token = gen_random_uuid(), lease_until = clock_timestamp() + make_interval(secs => p_lease),
             started_at = now(), worker = p_worker, progress = NULL
-        WHERE t.id = ANY(v_ids) AND t.state = 'queued' RETURNING t.*
+        WHERE t.id = ANY(v_ids) RETURNING t.*
     ), published AS ({published})
     SELECT applied.* FROM applied ORDER BY array_position(v_ids, applied.id);
 END;
