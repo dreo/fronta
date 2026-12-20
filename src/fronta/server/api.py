@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import re
+from dataclasses import asdict
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 from fronta.model import JSON, MAX_PRIORITY, MAX_RETRIES, MIN_PRIORITY, State
-from fronta.server.service import Service, parse_run_at, task_to_dict
+from fronta.server.service import Service, parse_run_at
 
 
 def _digits(value: object) -> object:
@@ -108,7 +109,7 @@ async def enqueue(
 async def get_task(
     task_id: Integer, service: Annotated[Service, Depends(get_service)]
 ) -> dict[str, Any]:
-    return task_to_dict(await service.client.get_task(task_id))
+    return asdict(await service.client.get_task(task_id))
 
 
 @router.get("/tasks")

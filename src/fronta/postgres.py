@@ -22,6 +22,7 @@ from uuid import uuid4
 
 import psycopg
 from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict
 from psycopg.pq import PipelineStatus, TransactionStatus
 from psycopg.rows import dict_row, tuple_row
 from psycopg_pool import AsyncConnectionPool
@@ -101,7 +102,7 @@ class Backfill(TypedDict):
 
 _TASK_COLUMNS = (
     "id", "type", "state", "reason", "priority", "key", "limit_key", "input", "result",
-    "error", "progress", "attempt", "max_attempts", "token", "lease_until", "worker",
+    "error", "progress", "attempt", "max_attempts", "lease_until", "worker",
     "cancel_requested_at", "created_at", "run_at", "started_at", "finished_at", "metadata",
     "run_id", "workflow",
 )  # fmt: skip
@@ -704,6 +705,12 @@ class PostgresStore(PostgresRuns):
         psycopg.OperationalError,
         psycopg.InterfaceError,
     )
+    NOT_FOUND_ERRORS: ClassVar[tuple[type[Exception], ...]] = (
+        psycopg.errors.InvalidSchemaName,
+        psycopg.errors.UndefinedTable,
+        psycopg.errors.UndefinedFunction,
+        psycopg.errors.UndefinedColumn,
+    )
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -717,6 +724,15 @@ class PostgresStore(PostgresRuns):
         if not self.settings.dsn:  # libpq takes its own defaults for an empty one
             msg = "FRONTA_DSN is required to open a database connection"
             raise ConfigurationError(msg)
+        try:
+            conninfo_to_dict(self.settings.dsn)
+        except psycopg.ProgrammingError:  # its text can show the password
+            msg = (
+                "FRONTA_DSN is no valid address or has an unknown option: use"
+                " `postgresql://user:password@host/database`, with %XX for special characters,"
+                " or `sqlite:///file`"
+            )
+            raise ConfigurationError(msg) from None
         return self.settings.dsn
 
     def _connection_kwargs(self, name: str, timeout_s: float | None = None) -> dict[str, Any]:

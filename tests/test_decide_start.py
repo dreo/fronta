@@ -8,6 +8,7 @@ import re
 import time
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from pydantic import BaseModel
@@ -22,7 +23,7 @@ from fronta import (
     Worker,
     task,
 )
-from tests.conftest import running, wait_until
+from tests.conftest import CLAIM_TOKEN, running, wait_until
 from tests.test_operators import run_cli
 
 
@@ -389,24 +390,30 @@ async def test_a_claim_without_an_answer_uses_no_attempt(client, conn):
     await store.publish_types(conn, [job_task.spec])
     (task_id,) = await add(client, Gate(), "a", Job())
 
-    async def claim(workflow: str = "Gate") -> Any:
+    async def claim(workflow: str = "Gate", token=CLAIM_TOKEN) -> Any:
         return (
             await store.claim(
-                conn, types=["job"], worker="w", lease_s=30, count=1, workflows=[workflow]
+                conn,
+                types=["job"],
+                worker="w",
+                lease_s=30,
+                count=1,
+                workflows=[workflow],
+                token=token,
             )
         ).tasks
 
     assert await claim("Other") == []
     (row,) = await claim()
     assert (row.state, row.attempt, row.started_at) == (State.RUNNING, 0, None)
-    lease = (row.id, row.token)
+    lease = (row.id, CLAIM_TOKEN)
     assert await store.renew(conn, [lease], 30) == {lease: False}
     await conn.execute("UPDATE fronta.tasks SET lease_until = now() - interval '1 s'")
     (reaped,) = await store.reap(conn)
     assert (reaped.id, reaped.state) == (task_id, State.QUEUED)
     assert await store.mark_started(conn, [lease], 30) == set()  # the old worker comes too late
-    (row,) = await claim()
-    lease = (row.id, row.token)
+    (row,) = await claim(token=(new := uuid4()))
+    lease = (row.id, new)
     assert await store.mark_started(conn, [lease], 30) == {task_id}
     assert await store.mark_started(conn, [lease], 30) == set()
     started = await client.get_task(task_id)

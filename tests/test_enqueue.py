@@ -23,7 +23,7 @@ from fronta import (
     task,
 )
 from fronta.model import NewTask
-from tests.conftest import FAST, settle, wait_until
+from tests.conftest import CLAIM_TOKEN, FAST, settle, wait_until
 from tests.workers import In, sleep_task
 
 
@@ -51,7 +51,6 @@ async def test_enqueue_stores_the_json_input_and_the_options(client, conn):
     assert row.priority == 3
     assert row.limit_key == "ck"
     assert (row.attempt, row.max_attempts, row.reason) == (0, 5, None)
-    assert row.token is None
 
 
 async def test_a_task_has_no_retries_unless_the_caller_asks(client, conn):
@@ -193,7 +192,11 @@ async def test_dedupe_returns_the_existing_id_while_active_and_a_new_one_after_t
     first = await client.enqueue(sleep_task, In(n=1), key="k")
     assert await client.enqueue(sleep_task, In(n=2), key="k") == first
     row = (
-        (await client.store.claim(conn, types=["sleep"], worker="w", lease_s=30, count=1)).tasks
+        (
+            await client.store.claim(
+                conn, types=["sleep"], worker="w", lease_s=30, count=1, token=CLAIM_TOKEN
+            )
+        ).tasks
         or [None]
     )[0]
     assert row is not None

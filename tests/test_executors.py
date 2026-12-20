@@ -7,7 +7,6 @@ import logging
 import sys
 import time
 from datetime import UTC, datetime
-from uuid import uuid4
 
 import pytest
 
@@ -49,7 +48,6 @@ def _row() -> TaskRow:
         progress=None,
         attempt=1,
         max_attempts=3,
-        token=uuid4(),
         lease_until=now,
         worker="w",
         cancel_requested_at=None,

@@ -17,7 +17,7 @@ import pytest
 
 from fronta import Reason, State, task
 from fronta.model import NewTask
-from tests.conftest import settle
+from tests.conftest import CLAIM_TOKEN, settle
 from tests.workers import In
 
 
@@ -95,7 +95,9 @@ class Model:
         expected = self.start(types, count)
         rows, again = [], True
         while again and len(rows) < count:  # it locks at most `count` limits at once
-            claim = await self.client.store.claim(self.conn, types, "w", 60, count - len(rows))
+            claim = await self.client.store.claim(
+                self.conn, types, "w", 60, count - len(rows), token=CLAIM_TOKEN
+            )
             rows, again = rows + claim.tasks, claim.again
         assert [row.id for row in rows] == [one.id for one in expected]
         for one, row in zip(expected, rows, strict=True):

@@ -169,7 +169,7 @@ async def test_enqueue_get_and_cancel_through_rest(client, api):
     assert body["key"] == "k"
     assert body["limit_key"] == "c"
     assert (body["attempt"], body["max_attempts"], body["reason"]) == (0, 3, None)
-    assert body["token"] is None
+    assert "token" not in body
     assert body["result"] is None
     duplicate = await api.post("/tasks", json={"type": "sleep", "input": {"n": 6}, "key": "k"})
     assert duplicate.status_code == 201

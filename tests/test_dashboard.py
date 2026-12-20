@@ -20,7 +20,7 @@ import uvicorn
 from fronta import Client, Reason, Settings, Worker, task
 from fronta.model import Completion
 from fronta.server import create_app
-from tests.conftest import FAST, free_port, wait_until
+from tests.conftest import CLAIM_TOKEN, FAST, free_port, wait_until
 from tests.workers import In, progress_task, sleep_task
 
 if TYPE_CHECKING:
@@ -242,8 +242,10 @@ async def test_the_headline_follows_the_worst_state(dash, client, conn):
 async def test_a_missing_workflow_class_is_named_with_its_events(dash, client, conn):
     async with client.run(Gate(), "a") as run:
         child = await run.enqueue(sleep_task, In())
-    (row,) = (await client.store.claim(conn, ["sleep"], "w", 60, 1, workflows=["Gate"])).tasks
-    await client.store.complete(conn, [Completion(row.id, row.token, "stop", Reason.STOPPED)])
+    (row,) = (
+        await client.store.claim(conn, ["sleep"], "w", 60, 1, workflows=["Gate"], token=CLAIM_TOKEN)
+    ).tasks
+    await client.store.complete(conn, [Completion(row.id, CLAIM_TOKEN, "stop", Reason.STOPPED)])
     await conn.execute(
         "UPDATE fronta.tasks SET finished_at = now() - interval '5 minutes' WHERE id = %s", (child,)
     )
@@ -261,8 +263,10 @@ async def test_the_way_from_a_failing_workflow_to_its_run_and_tasks(dash, client
     async with client.run(Gate(), attack) as run:
         run.state[attack] = attack
         await run.enqueue(sleep_task, In())
-    (row,) = (await client.store.claim(conn, ["sleep"], "w", 60, 1, workflows=["Gate"])).tasks
-    await client.store.complete(conn, [Completion(row.id, row.token, "stop", Reason.STOPPED)])
+    (row,) = (
+        await client.store.claim(conn, ["sleep"], "w", 60, 1, workflows=["Gate"], token=CLAIM_TOKEN)
+    ).tasks
+    await client.store.complete(conn, [Completion(row.id, CLAIM_TOKEN, "stop", Reason.STOPPED)])
     await conn.execute("UPDATE fronta.tasks SET finished_at = now() - interval '5 minutes'")
     (stored,) = await client.list_runs()
     error = {"type": "KeyError", "message": attack, "traceback": attack}
@@ -369,12 +373,12 @@ async def test_a_task_of_a_run_says_what_its_workflow_does(dash, client, conn):
     await page.goto(f"{dash.base}/#/tasks?task={ids[0]}")
     await _text(page, DETAIL, "its workflow must permit the start")
     store = client.store
-    claim = await store.claim(conn, ["sleep"], "w", 600, 1, workflows=["Gate"])
+    claim = await store.claim(conn, ["sleep"], "w", 600, 1, workflows=["Gate"], token=CLAIM_TOKEN)
     assert [row.id for row in claim.tasks] == ids[:1]
     await page.reload()
     await _text(page, DETAIL, "Its workflow decides now if it may start.")
     (row,) = claim.tasks
-    await store.complete(conn, [Completion(row.id, row.token, "stop", Reason.STOPPED)])
+    await store.complete(conn, [Completion(row.id, CLAIM_TOKEN, "stop", Reason.STOPPED)])
     await page.reload()
     await _text(page, DETAIL, "Its workflow decided that it must not start.")
 

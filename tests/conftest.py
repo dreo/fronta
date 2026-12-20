@@ -25,6 +25,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import httpx
 import psycopg
@@ -168,11 +169,15 @@ async def conn(dsn: str) -> AsyncIterator[Any]:
         yield c
 
 
-def completion(row, outcome, data=None) -> Completion:
+CLAIM_TOKEN = uuid4()
+"""For `store.claim(token=CLAIM_TOKEN)`, if the test also ends the attempts."""
+
+
+def completion(row, outcome, data=None, *, token=CLAIM_TOKEN) -> Completion:
     """What a worker reports for `row`: `outcome` is "succeed", "release" or a `Reason`."""
     if isinstance(outcome, Reason):
-        return Completion(row.id, row.token, "fail", outcome, data)
-    return Completion(row.id, row.token, outcome, data=data)
+        return Completion(row.id, token, "fail", outcome, data)
+    return Completion(row.id, token, outcome, data=data)
 
 
 async def settle(client, conn, row, outcome, data=None) -> State | None:
@@ -236,15 +241,14 @@ async def running_all(workers: list[Worker[Any]]) -> AsyncIterator[list[Worker[A
         yield workers
 
 
-def leftover_sandboxes() -> list[int]:
-    """Pids of every process still carrying a sandbox marker in its environment."""
-    return [pid for pid, environ in sandbox._proc_environs() if b"FRONTA_SANDBOX_ID=" in environ]
+def own_sandboxes(task_id: int | None = None, *, worker_pid: int | None = None) -> list[int]:
+    """The sandboxed processes of one worker process, by default this one: of a task, or all.
 
-
-def own_sandboxes() -> list[int]:
-    """Only those of the workers in this process: other workers on the host do not disturb."""
-    own = f"FRONTA_WORKER_ID={socket.gethostname()}:{os.getpid()}:".encode()
-    return [pid for pid, environ in sandbox._proc_environs() if own in environ]
+    Other test runs on this host have sandboxes too, also for a task with the same id.
+    """
+    own = f"{sandbox.WORKER_ENV}={socket.gethostname()}:{worker_pid or os.getpid()}:".encode()
+    task = b"" if task_id is None else f"FRONTA_TASK_ID={task_id}\0".encode()
+    return [pid for pid, env in sandbox._proc_environs() if own in env and task in env]
 
 
 async def wait_until(

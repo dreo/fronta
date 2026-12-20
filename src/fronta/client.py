@@ -18,6 +18,7 @@ from pydantic import TypeAdapter
 from fronta import codec
 from fronta.cleanup import finish_cleanup
 from fronta.config import Settings
+from fronta.definitions import check_definition
 from fronta.errors import (
     FrontaError,
     InvalidInput,
@@ -123,7 +124,12 @@ class Transaction:
 
         The run stays locked until the transaction ends.
         """
-        async with self._client.store.atomic(self.conn), self._run(workflow, id) as run:
+        client = self._client
+        async with (
+            client._advised(),
+            client.store.atomic(self.conn),
+            self._run(workflow, id) as run,
+        ):
             self._open_runs += 1
             try:
                 yield run
@@ -172,7 +178,8 @@ class Transaction:
         new = _new_task(self._client.settings, task, input, **options)
         if run is not None:
             new = _of_run(new, run)
-        task_id = await self._client.store.enqueue(self.conn, new)
+        async with self._client._advised():
+            task_id = await self._client.store.enqueue(self.conn, new)
         self._wake_at_the_end(_queued(task.name))
         return task_id
 
@@ -213,7 +220,8 @@ class Transaction:
         if run is not None:
             run._check_open()
             new = [_of_run(one, run) for one in new]
-        ids = await self._client.store.enqueue_many(self.conn, new)
+        async with self._client._advised():
+            ids = await self._client.store.enqueue_many(self.conn, new)
         self._wake_at_the_end(_queued(task.name))
         return ids
 
@@ -386,6 +394,29 @@ class Client:
         """Create the database schema, like `fronta db init`. Safe to repeat."""
         await self.store.init()
 
+    @contextlib.asynccontextmanager
+    async def _advised(self) -> AsyncIterator[None]:
+        """If a statement does not find a table, look if the schema of this release is there.
+
+        Not for the worker: it has checked the schema at its start, and a database that somebody
+        restores while it runs is an outage for it.
+        """
+        store = self.store
+        try:
+            yield
+        except store.NOT_FOUND_ERRORS as exc:
+            if not isinstance(exc, store.TEMPORARY_ERRORS):
+                with contextlib.suppress(*store.ERRORS):  # the first error says more
+                    async with store.short() as conn:
+                        await store.check_schema(conn)
+            raise
+
+    @contextlib.asynccontextmanager
+    async def _short(self) -> AsyncIterator[Any]:
+        """One operation for the application, which must hear if the schema is missing."""
+        async with self._advised(), self.store.short() as conn:
+            yield conn
+
     # ------------------------------------------------------------------ enqueue
 
     async def enqueue[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
@@ -420,7 +451,7 @@ class Client:
         )
 
     async def _enqueue(self, new: NewTask) -> int:
-        async with self.store.short() as conn:
+        async with self._short() as conn:
             task_id = await self.store.enqueue(conn, new)
         self._wake(_queued(new.type))
         return task_id
@@ -456,7 +487,7 @@ class Client:
             limit_key=limit_key,
             metadata=metadata,
         )
-        async with self.store.short() as conn:
+        async with self._short() as conn:
             ids = await self.store.enqueue_many(conn, new)
         self._wake(_queued(task.name))
         return ids
@@ -464,7 +495,7 @@ class Client:
     @contextlib.asynccontextmanager
     async def transaction(self) -> AsyncIterator[Transaction]:
         """Commit tasks and your own writes together at the end of the block, or nothing."""
-        async with self._transaction() as tx:
+        async with self._advised(), self._transaction() as tx:
             yield tx
 
     @contextlib.asynccontextmanager
@@ -543,7 +574,7 @@ class Client:
 
     async def get_task(self, id: int) -> TaskRow:
         """The latest state of a task; raises `TaskNotFound` when it is absent or purged."""
-        async with self.store.short() as conn:
+        async with self._short() as conn:
             row = await self.store.get_task(conn, id)
         if row is None:
             msg = f"no task {id}"
@@ -563,12 +594,12 @@ class Client:
         """Newest first. `run_id`: a `RunRow.id`. `before`: the last id of the previous page."""
         known = None if state is None else State(state)
         flt = TaskFilter(type, known, key, before, limit, run_id)
-        async with self.store.short() as conn:
+        async with self._short() as conn:
             return await self.store.list_tasks(conn, flt)
 
     async def cancel(self, id: int) -> State:
         """Cancel a queued task at once, or ask a running one to stop. Returns its state."""
-        async with self.store.short() as conn:
+        async with self._short() as conn:
             state = await self.store.request_cancel(conn, id)
         if state is None:
             row = await self.get_task(id)
@@ -584,7 +615,7 @@ class Client:
 
         Not for the task of a run: only its workflow decides, with `run.retry`.
         """
-        async with self.store.short() as conn:
+        async with self._short() as conn:
             task_type = await self.store.requeue(conn, id)
         self._wake(_queued(task_type))
 
@@ -609,7 +640,7 @@ class Client:
             raise TypeError(msg)
         check_name(name, "tag" if task is None else "task type name")
         kind: Literal["task", "tag"] = "tag" if task is None else "task"
-        async with self.store.short() as conn:
+        async with self._short() as conn:
             types = await self.store.set_paused(conn, kind, name, paused)
         if not types:
             log.warning("no worker has published a task type with the %s %r yet", kind, name)
@@ -635,7 +666,7 @@ class Client:
         application it would overwrite a value that an operator has changed.
         """
         limit = NewLimit(name, rate, per, burst, running, running_per_key)
-        async with self.store.short() as conn:
+        async with self._short() as conn:
             await self.store.set_limit(conn, limit)
         self._wake([Hint("limit", name)])
         await self._return_parked()
@@ -645,7 +676,7 @@ class Client:
 
         Also those that a task type names and nobody has set (`is_set` is false): its tasks wait.
         """
-        async with self.store.short() as conn:
+        async with self._short() as conn:
             return await self.store.limits(conn)
 
     async def _return_parked(self) -> int:
@@ -684,7 +715,7 @@ class Client:
             check_name(workflow, "workflow name")
         if id is not None:
             check_run_id(id)
-        async with self.store.short() as conn:
+        async with self._short() as conn:
             return await self.store.list_runs(conn, workflow, id, before, limit)
 
     async def cancel_run(self, id: int) -> None:
@@ -703,7 +734,7 @@ class Client:
 
     async def _get_run(self, id: int) -> RunDetail:
         """For the server and the CLI: the run with this `RunRow.id`, without a lock."""
-        async with self.store.short() as conn:
+        async with self._short() as conn:
             run = await self.store.get_run(conn, id)
         if run is None:
             msg = f"no run {id}"
@@ -712,7 +743,7 @@ class Client:
 
     async def stats(self) -> Stats:
         """The active tasks of each type, why they wait, and what else may need an operator."""
-        async with self.store.short() as conn:
+        async with self._short() as conn:
             return _STATS.validate_python(await self.store.stats(conn))
 
     # ------------------------------------------------------------------ feeds
@@ -762,7 +793,7 @@ class Client:
     async def unsubscribe(self, name: str) -> None:
         """Remove a subscription and its backlog; coordinate with transitions already in flight."""
         check_name(name)
-        async with self.store.short() as conn:
+        async with self._short() as conn:
             await self.store.unregister(conn, name)
 
 
@@ -778,6 +809,7 @@ def _new_task[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
     limit_key: str | None,
     metadata: JSON,
 ) -> NewTask:
+    check_definition(task)
     return NewTask(
         type=task.name,
         input_json=task.encode_input(input, settings.payload_cap),
@@ -806,6 +838,7 @@ async def _new_tasks[I: BaseModel](  # noqa: PLR0913  # the public enqueue signa
     limit_key: str | Sequence[str | None] | None,
     metadata: JSON,
 ) -> list[NewTask]:
+    check_definition(task)
     common = NewTask(
         type=task.name,
         input_json="",

@@ -12,7 +12,7 @@ import pytest
 from fronta import Client, Reason, Settings, State, Worker, codec
 from fronta.model import NewTask
 from tests import workers
-from tests.conftest import FAST, running_all, settle, wait_until
+from tests.conftest import CLAIM_TOKEN, FAST, running_all, settle, wait_until
 from tests.workers import In, fail_task, limited_task, sleep_task
 
 
@@ -21,9 +21,13 @@ async def publish(client, conn, *definitions):
         await client.store.publish_types(conn, [definition.spec])
 
 
-async def claim(client, conn, *types):
+async def claim(client, conn, *types, token=CLAIM_TOKEN):
     return (
-        (await client.store.claim(conn, types=list(types), worker="w", lease_s=30, count=1)).tasks
+        (
+            await client.store.claim(
+                conn, types=list(types), worker="w", lease_s=30, count=1, token=token
+            )
+        ).tasks
         or [None]
     )[0]
 
@@ -60,19 +64,17 @@ async def test_only_published_types_are_claimed(client, conn):
     assert (await claim(client, conn, "unpublished", "sleep")).type == "sleep"
 
 
-async def test_claim_issues_a_fresh_token_and_increments_attempt(client, conn):
+async def test_a_claim_increments_the_attempt(client, conn):
     await publish(client, conn, sleep_task)
     await client.enqueue(sleep_task, In(), retries=1)
     first = await claim(client, conn, "sleep")
     assert first.state is State.RUNNING
     assert first.attempt == 1
-    assert first.token is not None
     assert first.lease_until is not None
     assert first.worker == "w"
     assert await settle(client, conn, first, Reason.SHUTDOWN) is State.QUEUED
     second = await claim(client, conn, "sleep")
     assert second.attempt == 2
-    assert second.token != first.token
 
 
 async def test_a_released_task_gets_its_attempt_and_its_place_back(client, conn):
@@ -98,7 +100,6 @@ async def test_a_rolled_back_claim_leaves_no_trace(client, conn, dsn):
     fresh = await client.get_task(task_id)
     assert fresh.state is State.QUEUED
     assert fresh.attempt == 0
-    assert fresh.token is None
 
 
 @pytest.mark.postgres
