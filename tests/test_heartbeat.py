@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
@@ -208,10 +209,10 @@ async def test_many_running_tasks_share_renewal_statements(
     ) == (0, 1)
 
 
-async def test_unconfirmed_renewals_stop_all_attempts_by_lease_end(
+async def test_unconfirmed_renewals_stop_all_attempts_before_their_lease_ends(
     client, conn, settings, run_worker, monkeypatch
 ):
-    stopped, began = [], []
+    stopped, began = {}, []
 
     @task("lease_cascade", input=In)
     async def sleeper(ctx, inp):
@@ -220,26 +221,27 @@ async def test_unconfirmed_renewals_stop_all_attempts_by_lease_end(
         try:
             await asyncio.sleep(60)
         finally:
-            stopped.append(ctx.task_id)
+            stopped[ctx.task_id] = datetime.now(UTC)
 
     async def stall(*_args):
         await asyncio.sleep(60)
 
-    wide = Client(settings=settings.model_copy(update={"concurrency": 40, "reaper_interval_s": 60}))
+    slow = {"concurrency": 40, "reaper_interval_s": 60, "lease_s": 3.0, "heartbeat_s": 1.5}
+    wide = Client(settings=settings.model_copy(update=slow))
     monkeypatch.setattr(wide.store, "renew", stall)
     await client.store.publish_types(conn, [sleeper.spec])
     ids = [
         await client.store.enqueue(conn, NewTask(sleeper.name, "{}"), notify=False)
         for _ in range(40)
     ]
-    started = time.monotonic()
     worker = Worker(wide, [sleeper])
     async with run_worker(worker):
 
         async def done():
             return len(stopped) == len(ids)
 
-        await wait_until(done, timeout=3)
-        assert time.monotonic() - started < settings.lease_s + settings.heartbeat_s + 0.5
+        await wait_until(done, timeout=10)
         assert sorted(stopped) == sorted(began) == ids
+        for row in await client.list_tasks():
+            assert stopped[row.id] < (await client.get_task(row.id)).lease_until
     assert not worker.attempts

@@ -197,9 +197,10 @@ tasks have retries must be safe to run twice.
 
 One worker loop runs every `heartbeat_s / 2` and renews due attempts in chunks of 1,000
 through a reserved connection. Each renewal statement's end-to-end budget is
-`min(statement timeout, (lease - heartbeat) / 2)`, further bounded by the earliest local lease
-deadline. A missing fenced row stops its attempt as lost; a returned cancellation flag stops it
-as cancelled. No confirmed renewal within `lease_s` stops an attempt as lost;
+`min(statement timeout, (lease - heartbeat) / 2)`, further bounded by the earliest local stop time.
+A missing fenced row stops its attempt as lost; a returned cancellation flag stops it as cancelled.
+Without a confirmed renewal, the worker stops an attempt as lost `heartbeat_s / 2` before its lease
+ends, so a handler that honors cancellation has ended before another worker can start the task.
 `heartbeat_s` must be at most `lease_s / 2`.
 
 ### Lifecycle
@@ -679,8 +680,8 @@ on the same device, and a host that swaps heavily cannot certify performance.
 - A claim never starts with a consumed lease: lease timestamps are taken when the row is written,
   a claim skips busy type rows, and claimed rows dispatch as soon as the batch returns. A row that
   reaches the worker late renews its lease first and steps aside when the lease is gone. Renewals
-  use a reserved connection and bounded statements; a worker stops an attempt it cannot confirm
-  within its lease. Database outages can still cause lease loss.
+  use a reserved connection and bounded statements; a worker that cannot confirm a renewal stops
+  the attempt before its lease ends. A database outage can still cause lease loss.
 - Every attempt belongs to its worker until settled, including when `Worker.run()` is cancelled
   or a background loop dies.
 - Concurrency limits bound valid leases, not live processes.

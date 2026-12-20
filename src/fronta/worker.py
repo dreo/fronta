@@ -147,6 +147,12 @@ class Attempt:
             )
         return AsyncioExecution(definition, self.row, self.ctx, settings.result_cap)
 
+    @property
+    def stop_at(self) -> float:
+        """Without another confirmed renewal, the handler must stop now to end before its lease."""
+        settings = self.worker.settings
+        return self._renewed_at + settings.lease_s - settings.heartbeat_s / 2
+
     def stop(self, cause: Reason) -> None:
         """Record the cause (first one wins) and ask the attempt to end.
 
@@ -794,7 +800,7 @@ class Worker[StateT]:
         started = time.monotonic()
         live = []
         for attempt in attempts:
-            if started - attempt._renewed_at >= settings.lease_s:
+            if started >= attempt.stop_at:
                 attempt.ctx.log.warning("lease lost: no confirmed renewal before the deadline")
                 attempt.stop(Reason.WORKER_LOST)
             elif not attempt._settled and attempt.cause is not Reason.WORKER_LOST:
@@ -802,7 +808,7 @@ class Worker[StateT]:
         attempts = live
         if not attempts:
             return False
-        remaining = min(a._renewed_at + settings.lease_s - started for a in attempts)
+        remaining = min(a.stop_at for a in attempts) - started
         budget = min(settings.renew_timeout_s, max(0.001, remaining))
         store = self.client.store
         unconfirmed: tuple[type[Exception], ...] = (TimeoutError, *store.TEMPORARY_ERRORS)
@@ -842,7 +848,7 @@ class Worker[StateT]:
             for offset in range(0, len(due), 1000):
                 await self._renew_attempts(due[offset : offset + 1000])
                 for attempt in self.attempts.values():
-                    if time.monotonic() - attempt._renewed_at >= self.settings.lease_s:
+                    if time.monotonic() >= attempt.stop_at:
                         attempt.stop(Reason.WORKER_LOST)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(
