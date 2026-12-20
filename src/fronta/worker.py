@@ -850,9 +850,12 @@ class Worker[StateT]:
                 for attempt in self.attempts.values():
                     if time.monotonic() >= attempt.stop_at:
                         attempt.stop(Reason.WORKER_LOST)
+            # The leases began at different times, so a stop can be due before the next tick.
+            now = time.monotonic()
+            ticks = [started + interval, *(a.stop_at for a in self.attempts.values())]
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(
-                    self._renew_now.wait(), max(0, interval - (time.monotonic() - started))
+                    self._renew_now.wait(), min((t - now for t in ticks if t > now), default=0)
                 )
 
     async def _reaper(self) -> None:
