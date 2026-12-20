@@ -377,7 +377,8 @@ class Attempt:
             message = f"attempt exceeded {self.timeout_s} s"
             if isinstance(ended, ProcessFailed):
                 message += ended.problems
-            error = codec.encode({"message": message})
+            cap = self.worker.settings.error_cap
+            error = codec.encode(codec.truncate({"message": message}, cap))
         elif self.cause is Reason.SHUTDOWN:
             error = codec.encode({"message": "the worker shut down during the attempt"})
         await self._complete("fail", self.cause, error)

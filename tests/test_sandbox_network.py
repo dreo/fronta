@@ -7,6 +7,7 @@ real: the worker, the sandbox, the proxy and the servers.
 from __future__ import annotations
 
 import asyncio
+import json
 import socket
 import sys
 import threading
@@ -16,8 +17,8 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 
-from fronta import Reason, Sandbox, State, Worker, process_task, proxy, sandbox
-from tests.conftest import own_sandboxes, wait_until
+from fronta import Client, Reason, Sandbox, Settings, State, Worker, process_task, proxy, sandbox
+from tests.conftest import FAST, own_sandboxes, wait_until
 from tests.workers import In
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="process tasks require Linux")
@@ -207,6 +208,27 @@ async def test_the_error_of_the_task_names_the_refused_host(client, run_worker, 
     assert (row.state, row.reason) == (State.FAILED, Reason.ERROR)
     assert row.error["message"] == f"exit code 1; {other.address} is not on the network list"
     assert "HTTP Error 403" in row.error["stderr"]
+
+
+async def test_the_error_after_a_timeout_has_a_limit_too(dsn, run_worker):
+    client = Client(settings=Settings(dsn=dsn, **{**FAST, "error_cap": 1024}))
+    code = f"""{ASK}
+for number in range(8):
+    status(f"CONNECT {{number}}.{"x" * 50}.{"y" * 50}.{"z" * 50}.test:1 HTTP/1.1\\r\\n\\r\\n")
+import time; time.sleep(60)
+"""
+    task = program(code, ["a.test:1"], max_seconds=1)
+    async with client:
+        async with run_worker(Worker(client, [task])):
+            task_id = await client.enqueue(task, In())
+
+            async def ended():
+                return (await client.get_task(task_id)).finished_at is not None
+
+            await wait_until(ended)
+        row = await client.get_task(task_id)
+    assert row.error["message"].startswith("attempt exceeded 1 s; 0.xxx")
+    assert len(json.dumps(row.error)) <= 1024
 
 
 async def test_a_redirect_opens_no_other_host(client, run_worker, web, other):
