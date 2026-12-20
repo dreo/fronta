@@ -16,7 +16,7 @@ from pydantic import BaseModel, ValidationError
 from fronta import codec
 from fronta.definitions import dump_input, load_input
 from fronta.errors import InputValidationError, ResultSerializationError, SandboxError
-from fronta.sandbox import SandboxProcess, command_env
+from fronta.sandbox import SandboxProcess, command_env, in_own_thread
 
 if TYPE_CHECKING:
     from fronta.definitions import Context, ProcessTaskDefinition, TaskDefinition
@@ -185,9 +185,8 @@ class ProcessExecution:
     async def stop(self) -> None:
         """SIGTERM the sandbox's processes from a thread, within the kill timeout.
 
-        The discovery walks `/proc`, whose cost grows with the host's process count, so it must
-        not run on the event loop. A signal the thread delivers after the bound is harmless
-        (pidfd plus marker recheck), and the hard kill remains the backstop.
+        A signal the thread delivers after the bound is harmless (pidfd plus marker recheck), and
+        the hard kill remains the backstop.
         """
         self._stopped = True
         proc = self._proc
@@ -195,7 +194,7 @@ class ProcessExecution:
             return
         try:
             async with asyncio.timeout(self.kill_timeout_s):
-                await asyncio.to_thread(proc.terminate)
+                await in_own_thread(proc.terminate)
         except TimeoutError:
             log.warning("graceful stop of sandbox %s is slow; the kill backstops", proc.sandbox_id)
         except OSError as exc:  # best effort: /proc or pidfd trouble

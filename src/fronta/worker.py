@@ -278,18 +278,25 @@ class Attempt:
     async def _grace(self, runner: asyncio.Task[str]) -> None:
         """Ask the execution to end and give it time for that.
 
-        A sandbox gets no time beyond its lease: the kill that follows ends it. A handler cannot be
-        killed, only the whole worker can exit, so it keeps the full grace period.
+        A sandbox gets no time beyond its lease: the kill that follows ends it, also while the
+        request to end is still on its way. A handler cannot be killed, only the whole worker can
+        exit, so it keeps the full grace period.
         """
         sandboxed = isinstance(self.execution, ProcessExecution)
+        if sandboxed and self.lost:
+            return
         ends = time.monotonic() + self.worker.settings.grace_s
-        if not (sandboxed and self.lost):
-            await self._stop_execution()
-        while not runner.done():
-            left = (min(ends, self.stop_at) if sandboxed else ends) - time.monotonic()
-            if left <= 0:
-                return
-            await asyncio.wait({runner}, timeout=left)
+        asking = asyncio.Task(  # eager: a handler is cancelled also without any grace period
+            self._stop_execution(), loop=asyncio.get_running_loop(), eager_start=True
+        )
+        try:
+            while not runner.done():
+                left = (min(ends, self.stop_at) if sandboxed else ends) - time.monotonic()
+                if left <= 0:
+                    return
+                await asyncio.wait({runner}, timeout=left)
+        finally:
+            asking.cancel()
 
     async def _end_runner(self, runner: asyncio.Task[str]) -> None:
         """A controller owns its runner through cleanup, even if cancelled or failed early."""
@@ -581,7 +588,7 @@ class Worker[StateT]:
 
     async def _scavenge(self) -> None:
         try:
-            killed = await asyncio.to_thread(sandbox.scavenge_orphans)
+            killed = await sandbox.in_own_thread(sandbox.scavenge_orphans)
         except OSError as exc:
             log.warning("scavenger failed: %s", exc)
             return

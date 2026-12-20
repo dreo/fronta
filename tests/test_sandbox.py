@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import psycopg
 import pytest
@@ -36,6 +39,19 @@ pytestmark = pytest.mark.skipif(
 
 def script(name, body, **kwargs):
     return process_task(name, [SH, "-c", body], input=In, **kwargs)
+
+
+@contextlib.contextmanager
+def no_free_thread():
+    """The application keeps every thread of the default executor busy."""
+    done = threading.Event()
+    executor = ThreadPoolExecutor(1)
+    asyncio.get_running_loop().set_default_executor(executor)
+    executor.submit(done.wait)
+    try:
+        yield
+    finally:
+        done.set()
 
 
 def impatient(dsn, **overrides):
@@ -256,12 +272,14 @@ async def test_term_ignoring_tree_is_killed_on_cancel_and_the_task_is_cancelled(
     assert not marked(task_id)
 
 
-@pytest.mark.parametrize("cancelled", [False, True])
+@pytest.mark.parametrize("case", ["no cancel", "cancel", "cancel, slow SIGTERM"])
 async def test_a_sandbox_that_ignores_sigterm_is_dead_before_its_lease_ends(
-    client, settings, run_worker, monkeypatch, cancelled
+    client, settings, run_worker, monkeypatch, case
 ):
     """No renewal succeeds. A grace period, also one that already runs, ends with the lease."""
+    cancelled = case != "no cancel"
     patient = {"lease_s": 2.0, "heartbeat_s": 0.8, "grace_s": 20, "reaper_interval_s": 60}
+    patient["kill_timeout_s"] = 5
     worker = Worker(Client(settings=settings.model_copy(update=patient)), [hostile_proc])
     original, renewed = worker.client.store.renew, []
 
@@ -272,6 +290,8 @@ async def test_a_sandbox_that_ignores_sigterm_is_dead_before_its_lease_ends(
         raise psycopg.OperationalError("simulated outage")
 
     monkeypatch.setattr(worker.client.store, "renew", renew)
+    if case == "cancel, slow SIGTERM":  # the walk over `/proc` on a host with many processes
+        monkeypatch.setattr(sandbox, "signal_marked", lambda *_args, **_kwargs: time.sleep(4))
     async with run_worker(worker):
         task_id = await client.enqueue(hostile_proc, In())
         await wait_until(lambda: _marked(task_id), timeout=10)
@@ -285,17 +305,19 @@ async def test_a_sandbox_that_ignores_sigterm_is_dead_before_its_lease_ends(
     assert bool(renewed) is cancelled
 
 
+@pytest.mark.parametrize("threads", [contextlib.nullcontext, no_free_thread])
 async def test_cooperative_process_gets_sigterm_and_exits_in_time(
-    client, conn, settings, run_worker
+    client, conn, settings, run_worker, threads
 ):
     polite = script("polite", "trap 'echo bye; exit 0' TERM; sleep 600 & wait")
     async with run_worker(Worker(client, [polite])):
         task_id = await client.store.enqueue(conn, _new_task(polite, In()), notify=False)
         await wait_until(lambda: _state(client, task_id, State.RUNNING))
         await wait_until(lambda: _marked(task_id), timeout=10)
-        started = time.monotonic()
-        await client.store.request_cancel(conn, task_id)
-        await wait_until(lambda: _state(client, task_id, State.CANCELLED), timeout=10)
+        with threads():
+            started = time.monotonic()
+            await client.store.request_cancel(conn, task_id)
+            await wait_until(lambda: _state(client, task_id, State.CANCELLED), timeout=10)
         assert time.monotonic() - started < settings.grace_s  # cooperative: no kill needed
     assert not marked(task_id)
 
@@ -454,7 +476,8 @@ async def _marked(task_id):
     return bool(marked(task_id))
 
 
-async def test_cancelling_a_spawn_kills_what_it_started(tmp_path):
+@pytest.mark.parametrize("threads", [contextlib.nullcontext, no_free_thread])
+async def test_cancelling_a_spawn_kills_what_it_started(tmp_path, threads):
     wrapper = tmp_path / "slow-bwrap"
     wrapper.write_text('#!/bin/sh\nsleep 600\nexec bwrap "$@"\n')
     wrapper.chmod(0o755)
@@ -472,8 +495,8 @@ async def test_cancelling_a_spawn_kills_what_it_started(tmp_path):
 
     await wait_until(wrapper_and_child_started, timeout=5)
     spawning.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await spawning
+    with threads(), pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(spawning, 15)
     assert sandbox.find_marked(sandbox.SANDBOX_ENV, env[sandbox.SANDBOX_ENV]) == []
 
 
