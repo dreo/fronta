@@ -113,6 +113,7 @@ class Run:
         self._tx, self._row = tx, row
         self._gate = row.workflow if hasattr(workflow, "decide_start") else None
         self._stored_state = codec.encode(row.state)
+        self._to_cancel: set[int] = set()  # tasks that were active when the code cancelled them
         self._ended = False
 
     @property
@@ -205,6 +206,28 @@ class Run:
         self._tx._wake_at_the_end({Hint("task", task_type), Hint("feed", State.QUEUED)})
         return True
 
+    async def cancel_task(self, task: RunEvent | int) -> bool:
+        """Cancel one task of this run, like `client.cancel`, but together with the run.
+
+        A queued task ends, and its key is free for a new one. A running one gets a request when
+        this block ends, so it can still succeed. Both ends are events of the run, as any other.
+        False: the task has already ended. `TaskNotFound`: it is not of this run, or was deleted.
+        """
+        self._check_open()
+        task_id = task if isinstance(task, int) else task.id
+        state = await self._tx._client.store.cancel_queued(self._tx.conn, self._row, task_id)
+        if state is State.RUNNING:
+            self._to_cancel.add(task_id)
+        else:
+            self._tell_cancelled(task_id, state)
+        return state is not None
+
+    def _tell_cancelled(self, task_id: int, state: State | None) -> None:
+        if state is State.RUNNING:
+            self._tx._wake_at_the_end({Hint("cancel", str(task_id))})
+        elif state is State.CANCELLED:
+            self._tx._wake_at_the_end({Hint("feed", state), Hint("run", self._row.workflow)})
+
     async def cancel(self) -> None:
         """Cancel all open tasks and close the run for good: no more events, no new tasks.
 
@@ -241,9 +264,13 @@ class Run:
         if state != self._stored_state or seqs:
             changed = state if state != self._stored_state else None
             await store.save_run(conn, self._row, changed, list(seqs))
+        # Last, because it locks running tasks until the commit, and their ends and those of other
+        # tasks wait for it. In the order of the ids, like completions.
         if self.cancelled:
-            # Last, because it locks running tasks until the commit.
             await self._tx._cancel_run(self._row)
+            return
+        for task_id in sorted(self._to_cancel):
+            self._tell_cancelled(task_id, await store.request_cancel(conn, task_id))
 
     def _encode_state(self) -> str:
         what = f"the state of run {self.id!r}"

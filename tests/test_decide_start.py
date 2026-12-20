@@ -313,6 +313,31 @@ async def test_cancel_run_inside_decide_start(client, run_worker):
     assert STARTED == []
 
 
+async def test_decide_start_can_cancel_tasks(client, run_worker):
+    """The one that it decides about, and another one that waits."""
+
+    async def cancel(run) -> None:
+        for task_id in run.state["both"]:
+            assert await run.cancel_task(task_id)
+
+    gate = Gate({1: [cancel]})
+    async with client.run(gate, "a") as run:
+        ids = [await run.enqueue(job_task, Job(n=1)), await run.enqueue(job_task, Job(n=2))]
+        run.state["both"] = ids
+        await run.enqueue(job_task, Job(n=3))
+    async with run_worker(Worker(client, [job_task], workflows=[gate])):
+
+        async def heard() -> bool:
+            return len(gate.events) == 3
+
+        await wait_until(heard)
+    assert sorted(e[:4] for e in gate.events) == [
+        (1, "cancelled", "cancelled", 0),
+        (2, "cancelled", "cancelled", 0),
+        (3, "succeeded", None, 1),
+    ]
+
+
 async def test_cancel_and_shutdown_while_it_decides(client, run_worker):
     begun = asyncio.Event()
 

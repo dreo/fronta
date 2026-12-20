@@ -138,6 +138,28 @@ BEGIN
 END;
 $fronta$;
 
+-- Cancels a task of a run if it is queued: no claim can start it, also before the commit. Returns `cancelled`
+-- then, and else `running` for an active one, `ended`, or NULL if the run has no such task.
+CREATE OR REPLACE FUNCTION fronta.cancel_queued(p_run bigint, p_task bigint) RETURNS text
+LANGUAGE plpgsql VOLATILE SET enable_seqscan = off AS $fronta$
+DECLARE
+    v_outcome text;
+BEGIN
+    WITH applied AS (
+        UPDATE fronta.tasks t SET state = 'cancelled', reason = 'cancelled', cancel_requested_at = clock_timestamp(),
+            finished_at = clock_timestamp()
+        WHERE t.id = p_task AND t.run_id = p_run AND t.state = 'queued'
+        RETURNING t.id, t.type, t.state, t.attempt, t.reason, t.run_id, t.workflow
+    ), published AS ({published}), told AS ({told})
+    SELECT applied.state INTO v_outcome FROM applied;
+    IF NOT FOUND THEN
+        SELECT CASE WHEN t.finished_at IS NULL THEN 'running' ELSE 'ended' END INTO v_outcome
+        FROM fronta.tasks t WHERE t.id = p_task AND t.run_id = p_run;
+    END IF;
+    RETURN v_outcome;
+END;
+$fronta$;
+
 -- Queues a failed or cancelled task of a run for one more start, and its undelivered event is no news any
 -- more. `p_finished` is the end that the caller knows; NULL: any. Returns `queued` and the type, or what is
 -- in the way: `missing`, `duplicate` (of its key), or the state of the task.

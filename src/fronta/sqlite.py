@@ -310,7 +310,7 @@ class SqliteStore(SqliteFeeds, SqliteRuns):
             msg = (
                 "SQLite has one writer: this call would wait for the open transaction of its own"
                 " code. Use the transaction object (in a feed batch: `batch.enqueue`, in a"
-                " workflow: `run.enqueue`), or call it after the block"
+                " workflow: `run.enqueue`, `run.cancel_task`), or call it after the block"
             )
             raise RuntimeError(msg)
 
@@ -551,21 +551,20 @@ class SqliteStore(SqliteFeeds, SqliteRuns):
         update = "UPDATE fronta_tasks SET progress = ? WHERE id = ? AND token = ?"
         return await tx.write(lambda db: db.execute(update, values).rowcount == 1)
 
-    async def request_cancel(self, tx: Handle, task_id: int) -> State | None:
-        row = await tx.write(
-            lambda db: db.execute(
-                """
-                UPDATE fronta_tasks SET
-                    cancel_requested_at = coalesce(cancel_requested_at, :now),
-                    state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END,
-                    reason = CASE WHEN state = 'queued' THEN 'cancelled' ELSE reason END,
-                    finished_at = CASE WHEN state = 'queued' THEN :now ELSE finished_at END
-                WHERE id = :id AND state IN ('queued', 'running') RETURNING state
-                """,
-                {"id": row_id(task_id), "now": time.time()},
-            ).fetchone()
+    async def request_cancel(self, tx: Handle | Bound, task_id: int) -> State | None:
+        rows = await tx.rows(
+            """
+            UPDATE fronta_tasks SET
+                cancel_requested_at = coalesce(cancel_requested_at, :now),
+                state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END,
+                reason = CASE WHEN state = 'queued' THEN 'cancelled' ELSE reason END,
+                finished_at = CASE WHEN state = 'queued' THEN :now ELSE finished_at END
+            WHERE id = :id AND state IN ('queued', 'running')
+            RETURNING finished_at IS NULL  -- the application can have its own type for a text
+            """,
+            {"id": row_id(task_id), "now": time.time()},
         )
-        return None if row is None else State(row[0])
+        return (State.RUNNING if rows[0][0] else State.CANCELLED) if rows else None
 
     async def requeue(self, tx: Handle, task_id: int) -> str:
         try:

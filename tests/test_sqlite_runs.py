@@ -308,13 +308,14 @@ async def _ended(client):
 
 
 @pytest.mark.parametrize("first", ["nothing", "a write"])
-async def test_a_client_call_in_workflow_code_says_what_to_use(client, first):
+@pytest.mark.parametrize("call", ["enqueue", "cancel"])
+async def test_a_client_call_in_workflow_code_says_what_to_use(client, first, call):
     """It would wait for its own transaction, so it is refused before the first write too."""
 
     async def work(run, _call):
         if first == "a write":
             await run.enqueue(sleep_task, In())
-        await client.enqueue(sleep_task, In())
+        await (client.enqueue(sleep_task, In()) if call == "enqueue" else client.cancel(1))
 
     workflow = Seen(work)
     async with running(Worker(client, [sleep_task], workflows=[workflow])):
@@ -325,7 +326,7 @@ async def test_a_client_call_in_workflow_code_says_what_to_use(client, first):
 
         await wait_until(failed)
         (row,) = await client.list_runs()
-    assert "in a workflow: `run.enqueue`" in row.error["message"]
+    assert "in a workflow: `run.enqueue`, `run.cancel_task`" in row.error["message"]
     assert len(await client.list_tasks()) == 1
 
 
@@ -417,6 +418,8 @@ async def test_a_run_in_a_transaction_of_the_application(client, connect, option
             assert run.state == {}
             run.state["x"] = "é"
             assert await run.retry(old)
+            assert await run.cancel_task(old)
+            assert not await run.cancel_task(old)
         async with bound.run(workflow, "b") as run:
             closed = await run.enqueue(sleep_task, In(n=1))
             await run.cancel()

@@ -169,8 +169,17 @@ async def test_reference(names, dsn, client):
         if test := names.pop("test_page_is_fetched_again", None):
             await test()
     await engine.dispose()
-    await Worker(client, [names["word_count"]], workflows=[names["Report"]()]).run(until_idle=True)
-    words = {run.key: run.state["words"] for run in await client.list_runs()}
+    order = names["Order"](id="7")
+    await names["ask"](order)
+    assert [await names["answer"](order, text) for text in ("yes", "no")] == [True, False]
+    # It does not wait for the time limit of 3 days.
+    tasks, workflows = (
+        [names["word_count"], names["deadline"]],
+        [names["Report"](), names["Approval"]()],
+    )
+    await Worker(client, tasks, workflows=workflows).run(until_idle=True)
+    assert [run.state["answer"] for run in await client.list_runs(workflow="Approval")] == ["yes"]
+    words = {run.key: run.state["words"] for run in await client.list_runs(workflow="Report")}
     assert words == {"monday": 2, "1": 2, "2": 2, "3": 2}
 
 

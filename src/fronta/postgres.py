@@ -670,6 +670,7 @@ def schema_sql() -> str:
         "{advice}": _OTHER_SCHEMA,
         "{priorities}": _PRIORITIES,
         "{published}": _PUBLISHED,
+        "{told}": _TOLD,
     }
     ddl = "\n".join(
         _resource(name) for name in ("schema.sql", "limits.sql", "runs.sql", "claim.sql")

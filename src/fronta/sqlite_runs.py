@@ -25,7 +25,7 @@ from fronta import sqlite_queue as queue
 from fronta.cleanup import finish_cleanup
 from fronta.model import Reason, RunDetail, RunEvent, RunRow, State, WorkflowStats
 from fronta.sqlite_file import Bound, Open, row_id
-from fronta.store import RunChanged, retried
+from fronta.store import RunChanged, not_of_run, retried
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
@@ -79,6 +79,11 @@ UPDATE fronta_tasks SET cancel_requested_at = coalesce(cancel_requested_at, :now
     finished_at = iif(state = 'queued', :now, NULL)
 WHERE run_id = :run AND state IN ('queued', 'running') RETURNING id, finished_at IS NULL
 """
+_CANCEL_QUEUED = """
+UPDATE fronta_tasks SET state = 'cancelled', reason = 'cancelled', cancel_requested_at = :now,
+    finished_at = :now
+WHERE id = :id AND run_id = :run AND state = 'queued' RETURNING id
+"""
 _NO_OPEN_TASKS = """
 NOT EXISTS (SELECT 1 FROM fronta_tasks t WHERE t.run_id = r.id AND t.state IN ('queued', 'running'))
 """
@@ -96,6 +101,13 @@ SELECT r.id FROM fronta_runs r WHERE r.cancelled_at IS NULL AND r.updated_at < :
     AND {_NO_OPEN_TASKS}
 ORDER BY r.id LIMIT :batch
 """  # noqa: S608  # constant text
+
+
+async def _write_time(tx: Open | Bound) -> float:
+    """Now, after the wait for the lock."""
+    if isinstance(tx, CodeTransaction):
+        await tx.begin()
+    return time.time()
 
 
 def _time(value: float | None) -> Any:  # noqa: ANN401  # None only if the column permits it
@@ -377,9 +389,7 @@ class SqliteRuns:
         return pause if await tx.write(lambda db: db.execute(_FAIL, values).rowcount) else 0
 
     async def cancel_run(self, tx: Open | Bound, run: RunRow) -> list[int]:
-        if isinstance(tx, CodeTransaction):
-            await tx.begin()  # it can wait for the lock: not between the time and the write
-        values = {"run": run.id, "workflow": run.workflow, "now": time.time()}
+        values = {"run": run.id, "workflow": run.workflow, "now": await _write_time(tx)}
         tasks = await tx.rows(_CANCEL_TASKS, values)
         await tx.rows(
             "UPDATE fronta_runs SET cancelled_at = :now, error = NULL, failures = 0"
@@ -390,6 +400,17 @@ class SqliteRuns:
             "DELETE FROM fronta_run_events WHERE workflow = :workflow AND run_id = :run", values
         )
         return [task_id for task_id, is_running in tasks if is_running]
+
+    async def cancel_queued(self, tx: Open | Bound, run: RunRow, task_id: int) -> State | None:
+        values = {"id": task_id, "run": run.id, "now": await _write_time(tx)}
+        if await tx.rows(_CANCEL_QUEUED, values):
+            return State.CANCELLED
+        found = await tx.rows(
+            "SELECT finished_at IS NULL FROM fronta_tasks WHERE id = :id AND run_id = :run", values
+        )
+        if not found:
+            raise not_of_run(run, task_id)
+        return State.RUNNING if found[0][0] else None
 
     async def retry(
         self,

@@ -61,14 +61,17 @@ def key_in_use(owner_id: int, task: NewTask) -> KeyInUse:
     )
 
 
+def not_of_run(run: RunRow, task_id: int) -> TaskNotFound:
+    return TaskNotFound(f"run {run.key!r} has no task {task_id}, or it was purged")
+
+
 def retried(run: RunRow, task_id: int, outcome: str, task_type: str | None) -> str | None:
     """The answer of `Store.retry`. `outcome`: `missing`, `duplicate` or the state of the task."""
     if outcome == "duplicate":
         msg = f"task {task_id} has an active duplicate"
         raise NotRequeueable(msg)
     if outcome == "missing":
-        msg = f"run {run.key!r} has no task {task_id}, or it was purged"
-        raise TaskNotFound(msg)
+        raise not_of_run(run, task_id)
     if outcome == State.SUCCEEDED:
         msg = f"task {task_id} has succeeded; only failed or cancelled tasks can run again"
         raise NotRequeueable(msg)
@@ -353,6 +356,14 @@ class Store[TxT](Protocol):
         Its undelivered event is dropped. None: the task is active, or it has finished again since
         `finished_at`; such a task gets no lock. `TaskNotFound`: the run has no such task.
         `NotRequeueable`: it has succeeded, or an active task has its key.
+        """
+
+    async def cancel_queued(self, tx: TxT, run: RunRow, task_id: int) -> State | None:
+        """Cancel a task of this run if it is queued; its end is an event of the run.
+
+        `RUNNING`: the task is active. It gets no lock, because its completion would wait until the
+        commit: call `request_cancel` at the end of the transaction. None: the task has ended.
+        `TaskNotFound`: the run has no such task.
         """
 
     async def cancel_run(self, tx: TxT, run: RunRow) -> list[int]:
