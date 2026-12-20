@@ -3,6 +3,8 @@
 import asyncio
 import contextlib
 import gc
+import os
+import socket
 import threading
 
 import psycopg
@@ -50,6 +52,20 @@ def _without_looks(monkeypatch):
 # ---------------------------------------------------------------------- the sender
 
 
+async def test_a_hint_leaves_before_the_enqueue_returns(client, dsn):
+    """Code that blocks the event loop after it, here the listener, does not delay the worker."""
+    with psycopg.connect(dsn, autocommit=True) as listener:
+        listener.execute("LISTEN fronta_wake")
+        async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as auto:
+            await client.enqueue(sleep_task, In())
+            for enqueue in (client.enqueue, client.bind(auto).enqueue):
+                await asyncio.sleep(0.5)  # the sender has its connection and its last answer
+                assert len(list(listener.notifies(timeout=0.1))) == 1
+                await enqueue(sleep_task, In())
+                assert len(list(listener.notifies(timeout=5, stop_after=1))) == 1
+                await client.enqueue(sleep_task, In())
+
+
 async def test_many_hints_coalesce_on_one_connection(client, conn, dsn):
     async with _listening(dsn) as heard:
         for _ in range(1000):
@@ -62,8 +78,12 @@ async def test_many_hints_coalesce_on_one_connection(client, conn, dsn):
 
 async def test_thousands_of_different_hints_all_arrive(client, dsn):
     """More than one statement, and more than the socket takes at once."""
-    sent = [Hint("cancel", f"{i}-{'x' * 200}") for i in range(3000)]
+    sent = [Hint("cancel", f"{i}-{'x' * 1000}") for i in range(3000)]
     async with _listening(dsn) as heard:
+        client.store.wake([Hint("task", "first")])
+        assert await heard(5, 1) == ["task:first"]
+        with socket.socket(fileno=os.dup(client.store._open.hints._conn.fileno())) as sender:
+            sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
         client.store.wake(sent)
         assert len(set(await heard(20, len(sent)))) == len(sent)
 

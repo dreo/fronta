@@ -793,10 +793,10 @@ class Worker[StateT]:
             log.warning("batch claim failed: %s", exc)
             await asyncio.sleep(_TRANSITION_RETRY_S)
             return Claim([])
-        if attempts:
-            self.client._wake([Hint("feed", State.RUNNING)])
         for attempt in attempts:
             self._start_attempt(attempt)
+        if attempts:
+            self.client._wake([Hint("feed", State.RUNNING)])
         return claim
 
     async def _release_claim(self, token: UUID) -> None:
@@ -850,6 +850,8 @@ class Worker[StateT]:
         attempt.task.add_done_callback(lambda _: self._attempt_done(attempt))
 
     def _attempt_done(self, attempt: Attempt) -> None:
+        if len(self.attempts) >= self.settings.concurrency:
+            self._wake.set()  # it did not look for tasks
         self.attempts.pop(attempt.lease, None)
         task = attempt.task
         if task is not None and not task.cancelled() and task.exception() is not None:
@@ -859,7 +861,6 @@ class Worker[StateT]:
             self._exit_code = EXIT_FATAL
             if not self._stopping.is_set():
                 self.request_shutdown()
-        self._wake.set()
 
     def _loop_ended(self, task: asyncio.Task[None]) -> None:
         """A background loop must only end by cancellation; anything else is a worker bug.

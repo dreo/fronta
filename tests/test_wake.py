@@ -80,6 +80,16 @@ async def test_a_new_rate_reaches_workers_that_sleep(client, run_worker):
         await wait_until(lambda: _succeeded(client, ids))
 
 
+@pytest.mark.usefixtures("no_looks")
+async def test_a_full_worker_looks_for_the_next_task_when_one_ends(client, run_worker):
+    worker = Worker(
+        Client(settings=client.settings.model_copy(update={"concurrency": 1})), [sleep_task]
+    )
+    ids = [await client.enqueue(sleep_task, In(sleep_s=0.1)) for _ in range(3)]
+    async with run_worker(worker):
+        await wait_until(lambda: _succeeded(client, ids))
+
+
 async def test_the_next_wake_names_the_first_task_that_can_start(client, conn):
     store = client.store
 
@@ -104,8 +114,9 @@ async def test_the_next_wake_names_the_first_task_that_can_start(client, conn):
     await add("limited", -1)
     assert await wake() == about(100)  # a token is there: the claim of this moment takes the task
     assert len((await store.claim(conn, ["limited"], "w", 30, 1)).tasks) == 1
-    await add("limited", -1)
+    await client.set_limit("service", running=1)
     assert await wake() == about(200)  # no free slot: the end of the running task gives a hint
+    await add("limited", -1)
     await client.set_limit("service", rate=1, per=timedelta(seconds=150))
     assert await wake() == about(150)  # the next token; the task in 100 s waits for it too
     await client.pause(task="sleep")

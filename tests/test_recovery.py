@@ -15,7 +15,7 @@ import psycopg
 import pytest
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-from fronta import Client, Reason, Settings, State, Worker, hints, task
+from fronta import Client, Reason, Settings, State, Worker, hints, postgres, task
 from fronta.model import NewTask
 from tests.conftest import FAST, MAINT_DSN, REPO, wait_until, worker_env
 from tests.workers import In, sleep_task
@@ -544,6 +544,26 @@ async def test_hints_come_again_after_their_connection_fell_silent(client, conn,
             await remote.enqueue(sleep_task, In())
             await asyncio.sleep(0.02)
         assert [n.payload async for n in conn.notifies(timeout=10, stop_after=1)] == ["task:sleep"]
+
+
+async def test_a_listener_finds_out_that_its_connection_fell_silent(client, monkeypatch):
+    monkeypatch.setattr(postgres, "_LISTEN_CHECK_S", 0.2)
+    heard = []
+
+    async def times(count):
+        return len(heard) == count
+
+    async with _relay(client.settings.dsn) as (relayed, links):
+        settings = client.settings.model_copy(update={"dsn": relayed, "connect_timeout_s": 1.0})
+        async with Client(settings=settings) as remote:
+            listening = asyncio.create_task(remote.store.listen(heard.append))
+            await wait_until(lambda: times(1))
+            for passes in links.values():
+                passes.clear()
+            await client.enqueue(sleep_task, In())  # this hint gets lost
+            await wait_until(lambda: times(2))
+            assert [hint.kind for hint in heard] == ["missed", "missed"]
+            listening.cancel()
 
 
 async def test_workers_forked_from_one_application_have_their_own_identity(client, conn, settings):

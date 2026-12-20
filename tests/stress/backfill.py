@@ -17,6 +17,7 @@ from collections import defaultdict
 import psycopg
 
 from fronta import Client, Worker, postgres
+from fronta.client import LOOK_S
 from fronta.model import NewTask
 from tests.conftest import running_all, wait_until
 from tests.stress.__main__ import (
@@ -66,10 +67,11 @@ async def feed_backfill_soak(conn, settings, seed_value, *, seconds=6):
         await asyncio.sleep(random.Random(seed_value).uniform(1, 4))  # noqa: S311  # seeded timing
         async with current.subscribe("fanin", backfill=True) as feed:
             while True:
+                last = complete.is_set()  # then longer than one look: a hint can come too early
                 try:
-                    batch = await asyncio.wait_for(anext(feed), 0.5)
+                    batch = await asyncio.wait_for(anext(feed), 2 * LOOK_S if last else 0.5)
                 except TimeoutError:
-                    if complete.is_set():
+                    if last:
                         break
                     continue
                 delivered.extend(batch.events)
