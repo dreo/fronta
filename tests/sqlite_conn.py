@@ -20,6 +20,7 @@ _DIALECT = {
     r"\bfronta\.": "fronta_",
     r" ?= ?ANY\((%s|%\(\w+\)s)\)": r" IN (SELECT value FROM json_each(\1))",
     r"interval '(\d+) s\w*'": r"\1",
+    r"interval '(\d+) minutes'": r"\1 * 60",
     r"interval '(\d+) hour'": r"\1 * 3600",
     r"extract\(epoch FROM": "(",
     r"make_interval\(secs => ": "(",

@@ -309,11 +309,11 @@ async def test_the_text_of_a_task_is_shown_and_never_interpreted(dash, client, c
     await client.store.publish_types(conn, [hostile.spec])
     queued = await dash.enqueue("hostile", {"key": attack}, key=attack, metadata={attack: attack})
     failed = await dash.enqueue("hostile", {})
+    error = json.dumps({"type": attack, "message": attack, "traceback": attack, attack: 1})
     await conn.execute(
         "UPDATE fronta.tasks SET state = 'failed', reason = 'error', finished_at = now(),"
-        " attempt = 1, error = jsonb_build_object('type', %(x)s::text, 'message', %(x)s::text,"
-        " 'traceback', %(x)s::text, %(x)s::text, 1) WHERE id = %(id)s",
-        {"x": attack, "id": failed},
+        " attempt = 1, error = %s WHERE id = %s",
+        (error, failed),
     )
     page = await dash.page()
     await _sign_in(page, dash.base)
