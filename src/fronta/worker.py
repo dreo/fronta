@@ -39,7 +39,7 @@ from fronta.errors import (
     ResultSerializationError,
 )
 from fronta.executors import AsyncioExecution, Execution, ProcessExecution, ProcessFailed
-from fronta.model import Claim, Completion, Hint, Reason, State
+from fronta.model import Claim, Completion, Hint, Reason, State, Waiting
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -481,6 +481,7 @@ class Worker[StateT]:
         self._last_tick = time.monotonic()
         self._background_stop = threading.Event()
         self._signals = 0
+        self._until_idle = False
 
     @property
     def settings(self) -> Settings:
@@ -497,7 +498,13 @@ class Worker[StateT]:
         self._stopping.set()
         self._wake.set()
 
-    async def run(self) -> int:
+    async def run(self, *, until_idle: bool = False) -> int:
+        """Work until SIGTERM, SIGINT or `request_shutdown()`, and return the exit code.
+
+        `until_idle`: return as soon as no task of this worker is open, also none that is scheduled.
+        It raises `ConfigurationError` if tasks remain that nothing can start. For tests.
+        """
+        self._until_idle = until_idle
         self.worker_id = sandbox.worker_id()
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -728,21 +735,57 @@ class Worker[StateT]:
         delay = initial
         while not self._stopping.is_set():
             self._wake.clear()
+            looked = time.monotonic()
             free = self.settings.concurrency - len(self.attempts)
             claim = await self._claim_and_dispatch(types, free) if free > 0 else Claim([])
             if claim.tasks:
                 delay = initial
                 continue
-            if self._stopping.is_set():
+            if self._stopping.is_set() or (self._until_idle and await self._is_idle()):
                 return
             pause = _BUSY_RETRY_S if claim.again else delay
             timeout = min(ceiling, pause * random.uniform(0.8, 1.2))  # noqa: S311  # poll jitter
+            if free > 0 and (due := await self._next_wake(types, looked)) is not None:
+                timeout = min(timeout, due)
             try:
                 await asyncio.wait_for(self._wake.wait(), timeout)
                 delay = initial
             except TimeoutError:
                 if not claim.again:
                     delay = min(ceiling, delay * 2)
+
+    async def _next_wake(self, types: list[str], looked: float) -> float | None:
+        store = self.client.store
+        try:
+            async with store.short() as tx:
+                return await store.next_wake(tx, types, time.monotonic() - looked)
+        except store.ERRORS as exc:
+            log.warning("the time of the next task is unknown: %s", exc)
+            return None
+
+    async def _is_idle(self) -> bool:
+        """No task of this worker is open. Raises if only such remain that nothing can start."""
+        if self.attempts:
+            return False
+        try:
+            types = (await self.client.stats())["types"]
+        except self.client.store.TEMPORARY_ERRORS:
+            return False
+        stuck = []
+        for one in types:
+            queued = one["queued_due"] + one["queued_scheduled"]
+            if one["type"] not in self.definitions or not (queued or one["running"]):
+                continue
+            if one["running"] or one["waiting"] not in (Waiting.PAUSED, Waiting.LIMIT_NOT_SET):
+                return False
+            why = (
+                "is paused" if one["waiting"] == Waiting.PAUSED else f"has no {one['limit']!r} set"
+            )
+            stuck.append(f"{queued} of {one['type']!r}: the type {why}")
+        if stuck:
+            msg = f"these tasks can never start: {'; '.join(stuck)}"
+            raise ConfigurationError(msg)
+        return True
 
     async def _claim_and_dispatch(self, types: list[str], count: int) -> Claim:
         token, claimed_at = uuid4(), time.monotonic()

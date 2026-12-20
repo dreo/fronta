@@ -747,6 +747,11 @@ class PostgresStore:
         again = bool(rows) and rows[-1]["id"] is None
         return Claim([_task(rec) for rec in (rows[:-1] if again else rows)], again)
 
+    async def next_wake(self, conn: Conn, types: list[str], since_s: float) -> float | None:
+        """Not known yet: the branch of step 6 has it. The worker looks every second."""
+        del conn, types, since_s
+        return None
+
     async def complete(self, conn: Conn, completions: list[Completion]) -> list[Applied]:
         if len(completions) > 256 or len({c.id for c in completions}) != len(completions):  # noqa: PLR2004
             msg = "completion batches require at most 256 distinct task ids"

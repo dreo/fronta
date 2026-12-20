@@ -16,7 +16,6 @@ from fronta.cleanup import finish_cleanup
 from fronta.config import Settings
 from fronta.errors import InvalidInput, NotCancellable, PayloadTooLarge, TaskNotFound
 from fronta.model import Hint, NewLimit, NewTask, State, TaskFilter, check_name
-from fronta.postgres import PostgresStore
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
@@ -153,6 +152,9 @@ class Feed:
 class Client:
     """One database. Create it once, open it once and share it in the whole application.
 
+    `dsn` is a PostgreSQL connection string, `sqlite:///app.db` for a file (four slashes for an
+    absolute path) or `sqlite://` for a private temporary file, for tests.
+
     Every `open()` needs its `close()`: a client stays open until the last of its users has closed
     it, so a `Worker` and the application can share one. Without `settings`, they come from the
     `FRONTA_*` environment variables when the client is first used; `dsn` replaces their DSN.
@@ -174,7 +176,16 @@ class Client:
 
     @cached_property
     def store(self) -> Store[Any]:
-        """The database behind this client. Internal: use the methods of the client."""
+        """The database behind this client. Internal: use the methods of the client.
+
+        Only the module of this database is loaded: a program with SQLite does not import psycopg.
+        """
+        if (self.settings.dsn or "").startswith("sqlite:"):
+            from fronta.sqlite import SqliteStore  # noqa: PLC0415
+
+            return SqliteStore(self.settings)
+        from fronta.postgres import PostgresStore  # noqa: PLC0415
+
         return PostgresStore(self.settings)
 
     # ------------------------------------------------------------------ lifecycle
@@ -272,7 +283,8 @@ class Client:
     def bind(self, conn: Any) -> Transaction:  # noqa: ANN401  # the driver connection
         """Join a transaction of the application, which commits it.
 
-        `conn` is the psycopg `AsyncConnection` to the database of this client.
+        `conn` is the connection to the database of this client: the `AsyncConnection` of psycopg,
+        or for SQLite the one of `aiosqlite` or `sqlite3`.
         """
         return Transaction(self, self.store.join(conn), owned=False)
 

@@ -108,6 +108,13 @@ class Store[TxT](Protocol):
         it can give the tasks back if the answer gets lost.
         """
 
+    async def next_wake(self, tx: TxT, types: list[str], since_s: float) -> float | None:
+        """Seconds until the next task of these types can start; None: no time is known.
+
+        Counts scheduled tasks, retries and the next token of a rate, also a time up to `since_s`
+        ago: a claim that began before it cannot have seen it.
+        """
+
     async def complete(self, tx: TxT, completions: list[Completion]) -> list[Applied]:
         """Settle at most 256 different attempts together.
 
