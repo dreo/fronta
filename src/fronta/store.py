@@ -14,8 +14,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Sequence
     from contextlib import AbstractAsyncContextManager
+    from datetime import datetime
     from uuid import UUID
 
     from fronta.model import (
@@ -28,6 +29,8 @@ if TYPE_CHECKING:
         NewTask,
         PauseRow,
         Published,
+        RunEvent,
+        RunRow,
         State,
         TaskEvent,
         TaskFilter,
@@ -35,6 +38,7 @@ if TYPE_CHECKING:
         TaskSummary,
         TaskTypeRow,
         TaskTypeSpec,
+        WorkflowStats,
     )
 
 
@@ -65,8 +69,11 @@ class Store[TxT](Protocol):
     def reserved(self, limit_s: float) -> AbstractAsyncContextManager[TxT]:
         """For lease renewals: never waits for `short()` or `long()` work, ends at the limit."""
 
-    def long(self) -> AbstractAsyncContextManager[TxT]:
+    def long(self, *, workflow: bool = False) -> AbstractAsyncContextManager[TxT]:
         """A transaction that stays open over application code; it never takes a `short()` slot.
+
+        `workflow`: for `on_events` and `decide_start` in a worker. Open transactions of the
+        application do not keep them waiting.
 
         It commits or it raises, also if the application has caught an error of the database.
         """
@@ -74,29 +81,41 @@ class Store[TxT](Protocol):
     def join(self, conn: Any) -> TxT:  # noqa: ANN401  # the driver connection of the application
         """The handle of a connection of the application, which owns the commit."""
 
+    def atomic(self, tx: TxT) -> AbstractAsyncContextManager[None]:
+        """After an error, nothing of this block stays, but the transaction around it can go on.
+
+        If the connection commits each statement by itself, the block is one transaction.
+        """
+
+    def in_transaction(self, tx: TxT) -> bool:
+        """Whether a transaction is open on a handle of `join()`. Asks only local values."""
+
     # ------------------------------------------------------------------ hints
 
     def wake(self, hints: Iterable[Hint]) -> None:
         """Tell the other processes after a commit. Never blocks and never fails."""
 
     async def listen(self, on_hint: Callable[[Hint], None]) -> None:
-        """Pass on the hints of all processes, except `feed`, until cancelled; survive outages."""
+        """Pass on the hints of all processes, except `feed`, until cancelled; survive outages.
+
+        A hint of the kind `missed` comes whenever it starts to hear them.
+        """
 
     # ------------------------------------------------------------------ tasks
 
-    async def enqueue(self, tx: TxT, task: NewTask, *, notify: bool) -> int:
+    async def enqueue(self, tx: TxT, task: NewTask) -> int:
         """Insert a queued task, or return the active task with the same type and key.
 
-        `notify`: the application owns the commit, so the hints must be part of its transaction.
+        For a task of a run, an active task that is not of this run raises `KeyInUse`.
         """
 
-    async def enqueue_many(self, tx: TxT, tasks: list[NewTask], *, notify: bool) -> list[int]:
+    async def enqueue_many(self, tx: TxT, tasks: list[NewTask]) -> list[int]:
         """`enqueue` for many tasks, all or none. Returns the ids in the order of `tasks`.
 
         A task whose type and key belong to a task before it in the list gets the id of that one.
         The owner of a taken key was active at some moment of the call; it may have ended since.
         Tasks of one type wait in the order of the list. Two calls with the same keys never wait for
-        each other in a circle, whatever the order of their tasks.
+        each other in a circle, whatever the order of their tasks. `KeyInUse` as in `enqueue`.
         """
 
     async def claim(  # noqa: PLR0913  # every argument is a distinct input of the claim
@@ -107,6 +126,7 @@ class Store[TxT](Protocol):
         lease_s: float,
         count: int,
         *,
+        workflows: Sequence[str] = (),
         token: UUID | None = None,
     ) -> Claim:
         """Start up to `count` due tasks with a full lease, in queue order.
@@ -114,30 +134,55 @@ class Store[TxT](Protocol):
         Only tasks whose type is not paused and whose limit permits one more start. It waits for no
         other worker.
 
+        A task with a gate comes only if this is one of the `workflows`. It is claimed, but it has
+        not started: `started_at` is None, and `attempt` does not count this one before
+        `mark_started`. However many tasks of other gates wait, the claim does not become slower.
+
         `token` fences all attempts of this claim and must be new for each one. A caller that makes
         it can give the tasks back if the answer gets lost.
         """
 
-    async def next_wake(self, tx: TxT, types: list[str], since_s: float) -> float | None:
+    async def next_wake(
+        self, tx: TxT, types: list[str], since_s: float, *, workflows: Sequence[str] = ()
+    ) -> float | None:
         """Seconds until the next task of these types can start; None: no time is known.
 
         Counts scheduled tasks, retries and the next token of a rate, also a time up to `since_s`
-        ago: a claim that began before it cannot have seen it.
+        ago: a claim that began before it cannot have seen it. All else gives a hint.
         """
 
     async def complete(self, tx: TxT, completions: list[Completion]) -> list[Applied]:
         """Settle at most 256 different attempts together.
 
+        If a task of a run is finished then, its run gets an event in the same transaction. This
+        never waits for the lock of the run. The same is true for `reap` and `request_cancel`.
+
         A value that the database refuses fails only its own task, without a retry.
+        """
+
+    async def mark_started(
+        self, tx: TxT, leases: list[tuple[int, UUID]], lease_s: float
+    ) -> set[int]:
+        """Record the start of claimed tasks with a gate, each with a full lease and one attempt.
+
+        Returns the ids that may start now. The others have lost their lease, have a cancel request
+        or have started before: give them back with `release`.
         """
 
     async def renew(
         self, tx: TxT, leases: list[tuple[int, UUID]], lease_s: float
-    ) -> dict[tuple[int, UUID], bool]:
-        """Extend the leases that are still valid: lease -> whether a cancel request waits."""
+    ) -> dict[tuple[int, UUID], bool | None]:
+        """Extend the leases that are still valid: lease -> whether a cancel request waits.
+
+        None: not extended now, because another transaction holds the row. It waits for nobody, so
+        such a row does not keep the other leases from their renewal.
+        """
 
     async def reap(self, tx: TxT, limit: int = 100) -> list[Applied]:
-        """End attempts whose lease has ended as `worker_lost`."""
+        """End attempts whose lease has ended as `worker_lost`.
+
+        A task that waited for its `mark_started` goes back to the queue without a charge.
+        """
 
     async def release_claim(self, tx: TxT, token: UUID) -> list[Applied]:
         """Give back all tasks of a claim whose answer got lost: none of them started.
@@ -152,7 +197,10 @@ class Store[TxT](Protocol):
         """Cancel a queued task at once or flag a running one. None when unknown or terminal."""
 
     async def requeue(self, tx: TxT, task_id: int) -> str:
-        """Queue a failed or cancelled task for exactly one more start; returns its type."""
+        """Queue a failed or cancelled task for exactly one more start; returns its type.
+
+        A task of a run raises `NotRequeueable`: only `retry` can start it again.
+        """
 
     async def get_task(self, tx: TxT, task_id: int) -> TaskRow | None: ...
 
@@ -196,13 +244,104 @@ class Store[TxT](Protocol):
     async def unpark(self, tx: TxT, keys: list[tuple[str, str]]) -> dict[str, int]:
         """Return the next tasks of these (type, limit_key) to the queue: limit -> number."""
 
-    async def stats(self, tx: TxT) -> dict[str, Any]: ...
+    async def stats(self, tx: TxT) -> dict[str, Any]:
+        """The fields of `Stats` as JSON, all from one snapshot."""
 
     async def purge_tasks(self, tx: TxT, retention_s: float, batch: int) -> int:
-        """Delete up to `batch` old terminal tasks; returns their number."""
+        """Delete up to `batch` old terminal tasks; returns their number.
+
+        The tasks of a run stay while the run has undelivered events.
+        """
 
     async def purge_events(self, tx: TxT, retention_s: float, batch: int) -> dict[str, int]:
         """Delete up to `batch` old feed events: subscription -> number."""
+
+    # ------------------------------------------------------------------ runs
+    #
+    # `open_run`, `lock_run` and `next_run` lock the run until the transaction ends, so only one
+    # caller works on it. All other operations with a `run` need this lock.
+
+    async def open_run(self, tx: TxT, workflow: str, key: str) -> RunRow:
+        """Lock the run, or create it. Waits for its holder and returns what that one committed."""
+
+    async def lock_run(self, tx: TxT, run_id: int) -> tuple[RunRow, datetime] | None:
+        """The same for a run that must exist, known by its `RunRow.id`. None: there is none.
+
+        With the time of the database after the wait.
+        """
+
+    async def next_run(self, tx: TxT, workflow: str, after: int) -> RunRow | None:
+        """Lock the next run with undelivered events, in a cycle over the ids after `after`.
+
+        It waits for nobody: it skips locked runs, and runs that wait after `fail_run`.
+        """
+
+    async def run_events(
+        self, tx: TxT, run: RunRow, limit: int, max_bytes: int
+    ) -> tuple[list[int], list[RunEvent]]:
+        """The first undelivered events of a run, at least one if there is any.
+
+        The numbers are for `save_run`. There can be more numbers than events: the event of a task
+        that was started again or deleted since then is only a number. `max_bytes` limits the JSON
+        text of the inputs, results and errors.
+        """
+
+    async def save_run(self, tx: TxT, run: RunRow, state_json: str | None, seqs: list[int]) -> None:
+        """Store the state (None: it did not change) and delete the delivered events.
+
+        With events, this also ends a series of failures.
+        """
+
+    async def fail_run(self, tx: TxT, run: RunRow, seqs: list[int], error_json: str) -> float:
+        """Record that the delivery of these events failed. Returns the seconds until the next try.
+
+        0.5, 1, 2 and so on, up to 60. The delivery was rolled back before, so the caller has no
+        lock any more. If somebody else works on the run now, or has delivered the events since
+        then, it records nothing and returns 0.
+        """
+
+    async def retry(
+        self,
+        tx: TxT,
+        run: RunRow,
+        task_id: int,
+        *,
+        finished_at: datetime | None,
+        delay_s: float,
+    ) -> str | None:
+        """Queue a failed or cancelled task of this run for one more start; returns its type.
+
+        Its undelivered event is dropped. None: the task is active, or it has finished again since
+        `finished_at`; such a task gets no lock. `TaskNotFound`: the run has no such task.
+        `NotRequeueable`: it has succeeded, or an active task has its key.
+        """
+
+    async def cancel_run(self, tx: TxT, run: RunRow) -> list[int]:
+        """Close the run, drop its events and cancel its open tasks, like `request_cancel`.
+
+        Returns the running ones. It keeps locks on them until the commit, so call it last.
+        """
+
+    async def list_runs(
+        self, tx: TxT, workflow: str | None, key: str | None, before: int | None, limit: int
+    ) -> list[RunRow]:
+        """Newest first, keyset by id."""
+
+    async def workflow_backlog(self, tx: TxT, types: list[str]) -> list[WorkflowStats]:
+        """Undelivered events, failing runs and tasks with a gate that wait for a worker.
+
+        For each workflow that has any. The tasks: due ones of these types, if neither a pause nor a
+        limit holds up the type, and no task of this type and workflow runs.
+        """
+
+    async def purge_runs(
+        self, tx: TxT, retention_s: float, run_retention_s: float, batch: int
+    ) -> int:
+        """Delete old runs without open tasks; returns their number.
+
+        Cancelled ones after `retention_s`. Others after `run_retention_s` without an opening or an
+        event, and only without undelivered events.
+        """
 
     # ------------------------------------------------------------------ feeds
 

@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     import sqlite3
     from collections.abc import Iterable, Iterator
 
-TASK_COLUMNS = [f.name for f in fields(TaskRow) if f.name != "waiting"]
+TASK_COLUMNS = [f.name for f in fields(TaskRow) if f.name not in ("waiting", "run_id", "workflow")]
 _RETURNING = ", ".join(TASK_COLUMNS)
 
 _CLAIM_TASKS = 256
@@ -61,6 +61,11 @@ FROM fronta_tasks INDEXED BY fronta_tasks_type_queue_idx
 WHERE type = ? AND state = 'queued' AND NOT parked AND priority = ?
     AND (run_at, id) > (?, ?) AND run_at <= ?
 ORDER BY run_at, id LIMIT ?
+"""
+_FIRST_AFTER = """
+SELECT run_at FROM fronta_tasks INDEXED BY fronta_tasks_type_queue_idx
+WHERE type = ? AND state = 'queued' AND NOT parked AND priority = ? AND run_at > ?
+ORDER BY run_at LIMIT 1
 """
 _START = f"""
 UPDATE fronta_tasks SET state = 'running', attempt = attempt + 1, token = :token,
@@ -218,7 +223,7 @@ def waiting(db: sqlite3.Connection, task: dict[str, Any], now: float) -> Waiting
         "SELECT limit_name, paused FROM fronta_task_types WHERE name = ?", (task["type"],)
     ).fetchone()
     if row is None:
-        return None
+        return Waiting.NOT_PUBLISHED
     reason = blocked(db, row[0], now, paused=bool(row[1]))
     if reason not in (Waiting.PAUSED, Waiting.LIMIT_NOT_SET) and task["limit_key"] is not None:
         limit = None if row[0] is None else get_limit(db, row[0])
@@ -524,27 +529,27 @@ def release_claim(db: sqlite3.Connection, token: UUID, backoff_s: float) -> list
 
 
 def next_wake(db: sqlite3.Connection, types: list[str], since_s: float) -> float | None:
-    """Seconds until a scheduled task is due or a rate permits the next start."""
+    """One index step for each priority of each type, as in a claim.
+
+    It goes to the first task later than the last look, or, while the limit of the type has no
+    token, to its first task at all. A limit without a free slot is left out: the end of a running
+    task gives a hint.
+    """
     now = time.time()
-    limit_of = _unpaused(db, types)
     times = []
-    for name in limit_of:
-        (run_at,) = db.execute(
-            "SELECT min(run_at) FROM fronta_tasks INDEXED BY fronta_tasks_due_idx"
-            " WHERE type = ? AND state = 'queued' AND run_at > created_at AND run_at > ?",
-            (name, now - since_s),
-        ).fetchone()
-        if run_at is not None:
-            times.append(run_at)
-    for limit_name in set(limit_of.values()):
-        limit = None if limit_name is None else get_limit(db, limit_name)
-        if limit is None or limit.rate is None or limit.tokens(now) > 0:
-            continue
-        waits = any(
-            next(_due(db, name, None, now, 1), None) is not None
-            for name, of in limit_of.items()
-            if of == limit_name
-        )
-        if waits and limit.free_slots(db) > 0:
-            times.append(limit.empty_at + limit.interval_s)
-    return max(0.0, min(times) - now) if times else None
+    for name, limit_name in _unpaused(db, types).items():
+        token_at = -math.inf
+        if limit_name is not None:
+            limit = get_limit(db, limit_name)
+            if limit is None or limit.free_slots(db) <= 0:
+                continue
+            if limit.rate is not None:
+                token_at = limit.empty_at + limit.interval_s
+        after = now - since_s if token_at <= now - since_s else -math.inf
+        priority: float = math.inf
+        while (row := db.execute(_NEXT_PRIORITY, (name, priority)).fetchone()) is not None:
+            (priority,) = row
+            first = db.execute(_FIRST_AFTER, (name, priority, after)).fetchone()
+            if first is not None:
+                times.append(max(first[0], token_at))
+    return min(times) - now if times else None

@@ -3,12 +3,12 @@
 -- has a token; a condition on the state would make the planner read the index of running tasks with
 -- all its dead entries.
 WITH outcomes AS ({outcomes}), locked AS (
-    SELECT t.id, c.token, c.kind, c.reason, c.data,
-        CASE WHEN c.kind = 'release' THEN t.started_at END AS unstarted, CASE
+    SELECT t.id, c.token, c.kind, c.reason, c.data, c.run_at, t.started_at IS NULL AS undecided,
+        CASE WHEN c.kind IN ('release', 'stop', 'postpone') THEN coalesce(t.claimed_at, t.started_at) END AS unstarted, CASE
         WHEN c.kind = 'succeed' THEN 'succeeded'
         WHEN c.reason IN ('non_retryable', 'invalid_input', 'invalid_result') THEN 'failed'
-        WHEN t.cancel_requested_at IS NOT NULL THEN 'cancelled'
-        WHEN c.kind = 'release' OR t.attempt < t.max_attempts THEN 'queued'
+        WHEN t.cancel_requested_at IS NOT NULL OR c.kind = 'stop' THEN 'cancelled'
+        WHEN c.kind IN ('release', 'postpone') OR t.attempt < t.max_attempts THEN 'queued'
         ELSE 'failed' END AS state
     FROM fronta.tasks t JOIN outcomes c ON t.id = c.id
     WHERE t.token = c.token
@@ -16,29 +16,35 @@ WITH outcomes AS ({outcomes}), locked AS (
 ), applied AS (
 UPDATE fronta.tasks t SET
     state = c.state,
-    reason = CASE WHEN c.state = 'cancelled' THEN 'cancelled'
-        WHEN c.kind = 'release' THEN t.reason ELSE c.reason END,
+    reason = CASE WHEN c.state = 'cancelled' THEN
+            CASE WHEN t.cancel_requested_at IS NULL THEN 'stopped' ELSE 'cancelled' END
+        WHEN c.kind IN ('release', 'postpone') THEN t.reason ELSE c.reason END,
     result = CASE WHEN c.kind = 'succeed' THEN c.data::jsonb ELSE t.result END,
-    error = CASE WHEN c.kind = 'fail' AND c.data IS NOT NULL THEN c.data::jsonb ELSE t.error END,
+    error = CASE WHEN c.kind <> 'succeed' AND c.data IS NOT NULL THEN c.data::jsonb ELSE t.error END,
     -- A released task never started: it gets its attempt and its place in the queue back.
-    attempt = CASE WHEN c.kind = 'release' THEN t.attempt - 1 ELSE t.attempt END,
+    attempt = CASE WHEN c.kind = 'release' AND NOT c.undecided THEN t.attempt - 1 ELSE t.attempt END,
     started_at = CASE WHEN c.kind = 'release' THEN NULL ELSE t.started_at END,
     run_at = CASE WHEN c.state <> 'queued' OR c.kind = 'release' THEN t.run_at
+        WHEN c.run_at > clock_timestamp() THEN c.run_at
+        -- A time that has passed comes from a clock that is behind: it must not ask again at once for ever.
+        WHEN c.kind = 'postpone' THEN clock_timestamp() + CASE WHEN c.run_at IS NULL THEN interval '10 seconds'
+            ELSE interval '1 second' END
         WHEN c.reason IN ('shutdown', 'worker_lost') THEN now()
-        ELSE now() + make_interval(secs => {backoff}) END,
+        ELSE clock_timestamp() + make_interval(secs => {backoff}) END,
     finished_at = CASE WHEN c.state <> 'queued' THEN now() END,
     token = NULL, lease_until = NULL
 FROM locked c WHERE t.id = c.id AND t.token = c.token
-RETURNING t.id, t.type, t.limit_key, t.state, t.attempt, t.reason, c.unstarted
-), published AS ({published}), limited AS MATERIALIZED (
+RETURNING t.id, t.type, t.limit_key, t.state, t.attempt, t.reason, t.workflow, t.run_id, c.unstarted, c.undecided
+-- Feeds have not heard of a claim without a start.
+), published AS ({published} WHERE NOT (a.undecided AND a.state = 'queued')), told AS ({told}), limited AS MATERIALIZED (
     SELECT a.id, a.type, a.limit_key, a.unstarted, ty.limit_name
     FROM applied a JOIN fronta.task_types ty ON ty.name = a.type WHERE ty.limit_name IS NOT NULL
 ), woken AS MATERIALIZED (
     SELECT fronta.after_stop(array_agg(type), array_agg(limit_key), array_agg(unstarted)) AS limits
     FROM limited HAVING count(*) > 0
 )
--- With the limit of the task, if waiting tasks can start under it now.
-SELECT a.id, a.type, a.state, l.limit_name
+-- With the limit of the task, if waiting tasks can start under it now, and the workflow that has news.
+SELECT a.id, a.type, a.state, l.limit_name, CASE WHEN a.state <> 'queued' THEN a.workflow END
 FROM applied a LEFT JOIN (
     SELECT l.id, l.limit_name FROM limited l JOIN woken w ON l.limit_name = ANY(w.limits)
 ) l ON l.id = a.id

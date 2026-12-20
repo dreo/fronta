@@ -52,7 +52,7 @@ async def claim(client, conn):
 
 async def seed(client, conn, retries=0):
     await client.store.publish_types(conn, [sleep_task.spec])
-    return await client.store.enqueue(conn, NewTask("sleep", "{}", retries), notify=False)
+    return await client.store.enqueue(conn, NewTask("sleep", "{}", retries))
 
 
 async def backlog(conn, name="workflow"):
@@ -117,7 +117,7 @@ async def test_filters_and_registration_start_with_later_transitions(client, con
         client.subscribe("terminal"),
     ):
         new_id = await seed(client, conn)
-        await client.store.enqueue(conn, NewTask("other", "{}"), notify=False)
+        await client.store.enqueue(conn, NewTask("other", "{}"))
         row = await claim(client, conn)
         assert row.id == old_id
         await settle(client, conn, row, "succeed", "null")
@@ -129,7 +129,7 @@ async def test_filters_and_registration_start_with_later_transitions(client, con
 
 async def test_reaction_enqueue_and_ack_share_a_transaction(client, conn):
     async with client.subscribe("workflow", states=[State.QUEUED], types=["source"]) as feed:
-        source_id = await client.store.enqueue(conn, NewTask("source", "{}"), notify=False)
+        source_id = await client.store.enqueue(conn, NewTask("source", "{}"))
         batch = await pull(feed)
         child = await batch.enqueue(sleep_task, In())
         with pytest.raises(TaskNotFound):
@@ -170,7 +170,7 @@ async def test_delayed_commit_with_lower_sequence_is_never_skipped(client, conn,
         client.subscribe("workflow", states=[State.QUEUED]) as feed,
         await psycopg.AsyncConnection.connect(dsn) as caller,
     ):
-        late = await client.store.enqueue(caller, NewTask("sleep", "{}"), notify=True)
+        late = await client.store.enqueue(caller, NewTask("sleep", "{}"))
         early = await seed(client, conn)
         batch = await pull(feed)
         assert [e.id for e in batch.events] == [early]
@@ -259,7 +259,7 @@ async def test_unsubscribe_waits_for_its_batch_without_blocking_other_subscripti
 
             await wait_until(waiting)
             unrelated = await asyncio.wait_for(
-                client.store.enqueue(conn, NewTask("other", "{}"), notify=False), 1
+                client.store.enqueue(conn, NewTask("other", "{}")), 1
             )
             other_batch = await pull(other)
             assert [event.id for event in other_batch.events] == [unrelated]
@@ -278,9 +278,7 @@ async def test_old_snapshot_cannot_publish_after_subscription_deletion(client, c
     async with client.subscribe("workflow", states=[State.QUEUED]):
         async with await psycopg.AsyncConnection.connect(dsn) as deleting:
             await deleting.execute("DELETE FROM fronta.subscriptions WHERE name='workflow'")
-            publishing = asyncio.create_task(
-                client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
-            )
+            publishing = asyncio.create_task(client.store.enqueue(conn, NewTask("sleep", "{}")))
             try:
 
                 async def waiting():

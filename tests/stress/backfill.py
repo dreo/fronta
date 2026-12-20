@@ -170,7 +170,7 @@ async def contend(conn, client):
             client.settings.dsn, application_name="backfill-blocker"
         ) as holder,
     ):
-        await client.store.enqueue(holder, NewTask("held", "{}"), notify=True)
+        await client.store.enqueue(holder, NewTask("held", "{}"))
         began = time.monotonic()
         client.store._backfill_blockers = timed
         try:

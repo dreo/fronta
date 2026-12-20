@@ -11,7 +11,6 @@ import weakref
 import psycopg
 import pytest
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
-from psycopg.rows import dict_row
 
 from fronta import Client, ConfigurationError, Settings, State, TaskNotFound, Worker, task
 from tests.conftest import FAST, running, wait_until
@@ -216,10 +215,14 @@ async def test_a_transaction_commits_tasks_and_own_writes_together(client, conn)
 
 @pytest.mark.postgres
 @pytest.mark.parametrize(
-    "statement",
-    ["SELECT 1 / 0", "SELECT pg_terminate_backend(pg_backend_pid())", "ROLLBACK"],
+    ("statement", "error"),
+    [
+        ("SELECT 1 / 0", psycopg.errors.InFailedSqlTransaction),
+        ("SELECT pg_terminate_backend(pg_backend_pid())", psycopg.OperationalError),
+        ("ROLLBACK", psycopg.errors.InFailedSqlTransaction),
+    ],
 )
-async def test_a_transaction_that_cannot_commit_raises_at_its_end(client, dsn, statement):
+async def test_a_transaction_that_cannot_commit_raises_at_its_end(client, dsn, statement, error):
     """Also when the application has caught the error: the driver itself would say nothing."""
     async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as listener:
         await listener.execute("LISTEN fronta_wake")
@@ -230,7 +233,7 @@ async def test_a_transaction_that_cannot_commit_raises_at_its_end(client, dsn, s
                 with contextlib.suppress(psycopg.Error):
                     await tx.conn.execute(statement)
 
-        with pytest.raises(psycopg.errors.InFailedSqlTransaction, match="did not commit"):
+        with pytest.raises(error, match="did not commit"):
             await lose()
         assert await client.list_tasks() == []
         assert [n async for n in listener.notifies(timeout=0.3)] == []
@@ -300,6 +303,24 @@ async def _cut(conn, name):
 
 
 @pytest.mark.postgres
+async def test_no_call_gets_a_connection_that_the_server_has_closed(client, conn):
+    """A pool with ten of them would also wait longer after each one that it meets."""
+    size = client.settings.pool_size
+    for _ in range(2):
+        async with contextlib.AsyncExitStack() as users:
+            for _ in range(size):
+                await users.enter_async_context(client.store.short())
+        await _cut(conn, "fronta-client")
+        async with asyncio.timeout(1.5):
+            await asyncio.gather(*(client.list_tasks() for _ in range(3 * size)))
+    async with client.transaction():
+        pass
+    await _cut(conn, "fronta-transaction")
+    async with client.transaction() as tx:
+        await tx.conn.execute("SELECT 1")
+
+
+@pytest.mark.postgres
 @pytest.mark.parametrize("noticed", [False, True])
 async def test_a_lost_connection_does_not_replace_the_error_of_a_consumer(client, conn, noticed):
     """Nor a cancellation. Without another error, it is reported."""
@@ -360,12 +381,10 @@ async def test_open_transactions_do_not_take_the_connections_of_the_workers(dsn)
 
 
 @pytest.mark.postgres
-async def test_workers_hear_of_a_task_after_its_commit_and_not_after_a_rollback(client, dsn):
-    """Both owners of a commit: `transaction()` and `bind()`."""
-    async with (
-        await psycopg.AsyncConnection.connect(dsn, autocommit=True) as listener,
-        await psycopg.AsyncConnection.connect(dsn, row_factory=dict_row) as caller,
-    ):
+async def test_workers_hear_of_a_task_after_the_commit_of_transaction_and_not_after_a_rollback(
+    client, dsn
+):
+    async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as listener:
         await listener.execute("LISTEN fronta_wake")
 
         async def heard(timeout):
@@ -374,36 +393,12 @@ async def test_workers_hear_of_a_task_after_its_commit_and_not_after_a_rollback(
         async with client.transaction() as tx:
             await tx.enqueue(sleep_task, In())
             assert await heard(0.3) == []
-        assert await heard(2) == ["sleep"]
-        await client.bind(caller).enqueue(sleep_task, In())
+        assert await heard(5) == ["task:sleep"]
+        with contextlib.suppress(ZeroDivisionError):
+            async with client.transaction() as tx:
+                await tx.enqueue(sleep_task, In())
+                raise ZeroDivisionError
         assert await heard(0.3) == []
-        await caller.commit()
-        assert await heard(2) == ["sleep"]
-        await client.bind(caller).enqueue(sleep_task, In())
-        await caller.rollback()
-        assert await heard(0.3) == []
-        await caller.set_autocommit(True)
-        await client.bind(caller).enqueue(sleep_task, In())  # commits by itself
-        assert await heard(2) == ["sleep"]
-    assert len(await client.list_tasks()) == 3
-
-
-@pytest.mark.postgres
-async def test_an_enqueue_that_fails_on_an_autocommit_connection_stores_nothing(client, dsn, conn):
-    """Otherwise the caller repeats it and the task runs twice. Here NOTIFY does not work."""
-    await conn.execute("CREATE SCHEMA broken")
-    try:
-        await conn.execute(
-            "CREATE FUNCTION broken.pg_notify(text, text) RETURNS void LANGUAGE plpgsql"
-            " AS $$ BEGIN RAISE 'no hints today'; END $$"
-        )
-        async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as caller:
-            await caller.execute("SET search_path = broken, pg_catalog")
-            with pytest.raises(psycopg.errors.RaiseException, match="no hints"):
-                await client.bind(caller).enqueue(sleep_task, In())
-        assert await client.list_tasks() == []
-    finally:
-        await conn.execute("DROP SCHEMA broken CASCADE")
 
 
 @pytest.mark.postgres
@@ -456,7 +451,7 @@ async def test_workers_hear_of_the_tasks_of_a_batch_after_its_ack(client, dsn):
         assert [n async for n in listener.notifies(timeout=0.3)] == []
         await batch.ack()
         assert [n.payload async for n in listener.notifies(timeout=2, stop_after=1)] == [
-            "follow-up"
+            "task:follow-up"
         ]
         with pytest.raises(RuntimeError, match="transaction has ended"):
             await batch.enqueue(follow_up, In())

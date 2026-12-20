@@ -27,8 +27,8 @@ $fronta$;
 -- order, the key is a range (>= and <=) and not an equality: then only the index of the keys fits. A
 -- cached plan read the queue index instead, 200,000 tasks of other keys for each completion.
 
--- Returns the first waiting tasks of these limit keys to the queue, for each type of the limit: no type
--- can stop the others, also if it is paused or has no worker. A completion returns one for each attempt
+-- Returns the first waiting tasks of these limit keys to the queue, for each type of the limit and each
+-- gate: none can stop the others, also if it is paused or has no worker. A completion returns one for each attempt
 -- that it ended and looks at nothing else: another completion can end at the same moment, and neither
 -- sees what the other one frees or returns. The check returns only what is missing in the queue for the
 -- free slots of the key, so it finds nothing if all completions did their part.
@@ -50,26 +50,42 @@ RETURNS TABLE (limit_name text, returned bigint) LANGUAGE sql VOLATILE AS $front
             SELECT 1 FROM fronta.task_types ty CROSS JOIN LATERAL (
                 SELECT 1 FROM fronta.tasks q
                 WHERE q.type = ty.name AND q.limit_key = k.key AND q.state = 'queued' AND q.parked
-                ORDER BY q.priority DESC, q.run_at, q.id LIMIT 1) q
+                ORDER BY q.gate, q.priority DESC, q.run_at, q.id LIMIT 1) q
             WHERE ty.limit_name = k.name)
+    ), groups AS MATERIALIZED (
+        SELECT f.key, f.slots, ty.name AS type, g.gate
+        FROM free f JOIN fronta.task_types ty ON ty.limit_name = f.name CROSS JOIN LATERAL (
+            WITH RECURSIVE gates(gate) AS (  -- one index step for each
+                (SELECT q.gate FROM fronta.tasks q
+                    WHERE q.type = ty.name AND q.limit_key = f.key AND q.state = 'queued' AND q.parked
+                    ORDER BY q.gate LIMIT 1)
+                UNION ALL
+                SELECT (SELECT q.gate FROM fronta.tasks q
+                    WHERE q.type = ty.name AND q.limit_key = f.key AND q.state = 'queued' AND q.parked
+                        AND q.gate > g.gate ORDER BY q.gate LIMIT 1)
+                FROM gates g WHERE g.gate IS NOT NULL)
+            SELECT gate FROM gates WHERE gate IS NOT NULL) g
     ), heads AS MATERIALIZED (
-        SELECT q.id FROM free f JOIN fronta.task_types ty ON ty.limit_name = f.name CROSS JOIN LATERAL (
+        SELECT q.id FROM groups f CROSS JOIN LATERAL (
             SELECT q.id FROM fronta.tasks q
-            WHERE NOT p_check AND q.type = ty.name AND q.limit_key = f.key AND q.state = 'queued' AND q.parked
+            WHERE NOT p_check AND q.type = f.type AND q.limit_key = f.key AND q.gate = f.gate
+                AND q.state = 'queued' AND q.parked
             ORDER BY q.priority DESC, q.run_at, q.id LIMIT f.slots FOR UPDATE SKIP LOCKED) q
         UNION ALL
         -- The check locks only what it returns: a completion would skip a task that it only looks at.
-        SELECT q.id FROM free f JOIN fronta.task_types ty ON ty.limit_name = f.name CROSS JOIN LATERAL (
+        SELECT q.id FROM groups f CROSS JOIN LATERAL (
             SELECT * FROM (
                 SELECT q.priority, q.run_at, q.id, q.parked FROM fronta.tasks q
-                WHERE p_check AND q.type = ty.name AND q.limit_key = f.key AND q.state = 'queued' AND q.parked
+                WHERE p_check AND q.type = f.type AND q.limit_key = f.key AND q.gate = f.gate
+                    AND q.state = 'queued' AND q.parked
                 ORDER BY q.priority DESC, q.run_at, q.id LIMIT f.slots) parked
             UNION ALL
             SELECT * FROM (  -- in the queue already
                 SELECT q.priority, q.run_at, q.id, q.parked FROM fronta.tasks q
-                WHERE p_check AND q.type = ty.name AND q.limit_key >= f.key AND q.limit_key <= f.key
-                    AND q.state = 'queued' AND NOT q.parked AND q.run_at <= (SELECT clock_timestamp())
-                ORDER BY q.limit_key, q.priority DESC, q.run_at, q.id LIMIT f.slots) queued
+                WHERE p_check AND q.type = f.type AND q.limit_key >= f.key AND q.limit_key <= f.key
+                    AND q.gate = f.gate AND q.state = 'queued' AND NOT q.parked
+                    AND q.run_at <= (SELECT clock_timestamp())
+                ORDER BY q.limit_key, q.gate, q.priority DESC, q.run_at, q.id LIMIT f.slots) queued
             ORDER BY priority DESC, run_at, id LIMIT f.slots) q
         WHERE q.parked
     ), returned AS (
@@ -116,9 +132,11 @@ BEGIN
 END;
 $fronta$;
 
--- Why a queued task cannot start now; NULL: it waits only for a worker that has its type.
+-- Why a queued task cannot start now; NULL: it waits only for a worker that has its type. Nobody here
+-- knows the classes of the workers, so `workflow` says that the worker must also have this one.
 CREATE OR REPLACE FUNCTION fronta.waiting(t fronta.tasks) RETURNS text LANGUAGE sql VOLATILE AS $fronta$
-    SELECT CASE WHEN t.state <> 'queued' THEN NULL WHEN t.run_at > now() THEN 'scheduled' ELSE (
+    SELECT CASE WHEN t.state <> 'queued' THEN NULL WHEN t.run_at > now() THEN 'scheduled'
+        WHEN NOT EXISTS (SELECT FROM fronta.task_types WHERE name = t.type) THEN 'not_published' ELSE coalesce((
         SELECT CASE WHEN b.reason IN ('paused', 'limit_not_set') THEN b.reason
             WHEN l.running_per_key <= (SELECT count(*) FROM fronta.tasks r
                 WHERE r.state = 'running' AND r.limit_key = t.limit_key
@@ -126,7 +144,7 @@ CREATE OR REPLACE FUNCTION fronta.waiting(t fronta.tasks) RETURNS text LANGUAGE 
             ELSE b.reason END
         FROM fronta.task_types ty CROSS JOIN LATERAL fronta.blocked(ty) b(reason)
             LEFT JOIN fronta.limits l ON l.name = ty.limit_name
-        WHERE ty.name = t.type) END
+        WHERE ty.name = t.type), CASE WHEN t.gate <> '' THEN 'workflow' END) END
 $fronta$;
 
 -- The truth behind `task_types.paused`.

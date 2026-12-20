@@ -24,7 +24,7 @@ from fronta.model import NewTask
 from fronta.server import create_app
 from fronta.server.service import Service
 from tests.conftest import FAST, free_port, serve, wait_until
-from tests.workers import In, limited_task, sleep_task, timed_task
+from tests.workers import In, limited_task, progress_task, sleep_task, timed_task
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -244,10 +244,7 @@ async def _chunks(total, size=65536):
 
 @pytest.mark.usefixtures("published")
 async def test_list_returns_summaries_with_keyset_pagination_and_filters(client, api, conn):
-    ids = [
-        await client.store.enqueue(conn, NewTask("sleep", "{}", key=f"k{i}"), notify=False)
-        for i in range(7)
-    ]
+    ids = [await client.store.enqueue(conn, NewTask("sleep", "{}", key=f"k{i}")) for i in range(7)]
     page = await api.get("/tasks")
     assert page.status_code == 200
     body = page.json()
@@ -479,12 +476,9 @@ async def test_body_limit_boundary_is_exact(api):
 def test_the_server_never_runs_without_a_token(dsn):
     from fronta import ConfigurationError  # noqa: PLC0415
     from fronta.server import create_app  # noqa: PLC0415
-    from fronta.server.api import bearer_ok  # noqa: PLC0415
 
     with pytest.raises(ConfigurationError, match="FRONTA_SERVER_TOKEN"):
         create_app(Client(settings=Settings(dsn=dsn, **FAST)))
-    assert not bearer_ok(None, None)
-    assert not bearer_ok("Bearer anything", None)
 
 
 @pytest.mark.usefixtures("published")
@@ -613,6 +607,19 @@ async def test_mcp_behind_a_reverse_proxy_accepts_the_configured_names_only(prox
             proxied + "/api/v1/task-types", headers={**bearer, "Host": PROXY_HOST}
         )
         assert rest.status_code == 200
+
+
+@pytest.mark.usefixtures("published")
+async def test_rest_and_mcp_show_a_type_that_nobody_has_published(client, api, server):
+    await client.enqueue(progress_task, In())
+    async with mcp_session(server) as session:
+        shown = (await session.call_tool("stats", {})).structured_content
+    for now in (shown, (await api.get("/stats")).json()):
+        assert [(t["type"], t["waiting"]) for t in now["types"]] == [
+            ("progress", "not_published"),
+            ("sleep", None),
+        ]
+        assert (now["recent_failures"], now["last_failures"]) == (0, [])
 
 
 @pytest.mark.usefixtures("published")

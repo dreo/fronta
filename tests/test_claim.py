@@ -53,10 +53,10 @@ async def test_only_accepted_types_are_claimed(client, conn):
 
 
 async def test_only_published_types_are_claimed(client, conn):
-    await client.store.enqueue(conn, NewTask("unpublished", "{}"), notify=False)
+    await client.store.enqueue(conn, NewTask("unpublished", "{}"))
     assert await claim(client, conn, "unpublished") is None
     await client.store.publish_types(conn, [sleep_task.spec])
-    await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
+    await client.store.enqueue(conn, NewTask("sleep", "{}"))
     assert (await claim(client, conn, "unpublished", "sleep")).type == "sleep"
 
 
@@ -123,7 +123,6 @@ async def test_twenty_workers_hundred_jobs_all_succeed_exactly_once_without_over
         await client.store.enqueue(
             conn,
             NewTask("sleep", f'{{"n": {i}, "sleep_s": 0.05}}'),
-            notify=False,
         )
         for i in range(100)
     ]
@@ -161,7 +160,7 @@ async def batch_claims(client, conn, count=16, types=None):
 async def batch_seed(client, conn, definition=sleep_task, count=16):
     await client.store.publish_types(conn, [definition.spec])
     return [
-        await client.store.enqueue(conn, NewTask(definition.name, "{}", retries=1), notify=False)
+        await client.store.enqueue(conn, NewTask(definition.name, "{}", retries=1))
         for _ in range(count)
     ]
 
@@ -185,9 +184,7 @@ async def test_multiple_types_merge_global_order_and_skip_locked_heads(
         await client.store.publish_types(conn, [definition.spec])
     due = datetime.now(UTC) - timedelta(seconds=1)
     ids = [
-        await client.store.enqueue(
-            conn, NewTask(ty, "{}", priority=priority, run_at=due), notify=False
-        )
+        await client.store.enqueue(conn, NewTask(ty, "{}", priority=priority, run_at=due))
         for ty, priority in zip(["sleep", "limited", "sleep", "limited"], priorities, strict=True)
     ]
     async with await psycopg.AsyncConnection.connect(dsn) as holder:
@@ -206,7 +203,7 @@ async def test_claim_byte_budget_admits_at_least_one_and_bounds_large_batches(cl
     try:
         payload = codec.encode({"n": 1, "data": secrets.token_hex(100 * 1024)})
         for _ in range(32):
-            await client.store.enqueue(conn, NewTask("sleep", payload), notify=False)
+            await client.store.enqueue(conn, NewTask("sleep", payload))
         rows = (
             await client.store.claim(conn, types=["sleep"], worker="bytes", lease_s=30, count=256)
         ).tasks
@@ -224,7 +221,6 @@ async def test_claim_byte_budget_admits_at_least_one_and_bounds_large_batches(cl
         task_id = await client.store.enqueue(
             conn,
             NewTask("sleep", codec.encode({"data": "x" * (9 * 1024 * 1024)})),
-            notify=False,
         )
         rows = (
             await client.store.claim(conn, types=["sleep"], worker="bytes", lease_s=30, count=256)
@@ -265,9 +261,9 @@ async def test_a_claim_never_locks_rows_of_a_type_it_does_not_accept(client, con
     await client.set_limit("service", running=2)
     await publish(client, conn, sleep_task, fail_task, limited_task)
     for _ in range(5):
-        await client.store.enqueue(conn, NewTask("limited", "{}", priority=10), notify=False)
+        await client.store.enqueue(conn, NewTask("limited", "{}", priority=10))
     for name in accepted:
-        await client.store.enqueue(conn, NewTask(name, "{}"), notify=False)
+        await client.store.enqueue(conn, NewTask(name, "{}"))
     args = {"lease_s": 30, "count": 10}
     async with await psycopg.AsyncConnection.connect(dsn) as busy:
         rows = (await client.store.claim(busy, types=accepted, worker="one", **args)).tasks
@@ -282,7 +278,7 @@ async def test_workers_that_share_types_do_not_hide_rows_from_each_other(client,
     """An idle foreign type must not make a claim lock more rows than it takes."""
     await publish(client, conn, sleep_task, fail_task, limited_task)  # `limited` has no task
     names = ["sleep", "fail", "sleep", "fail"]
-    ids = [await client.store.enqueue(conn, NewTask(n, "{}"), notify=False) for n in names]
+    ids = [await client.store.enqueue(conn, NewTask(n, "{}")) for n in names]
     args = {"types": ["sleep", "fail"], "lease_s": 30, "count": 2}
     async with await psycopg.AsyncConnection.connect(dsn) as busy:
         for worker, connection in (("one", busy), ("two", conn)):

@@ -67,8 +67,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS fronta_tasks_active_key_uidx ON fronta_tasks (
 -- The claim order of each type. Parked tasks leave this index.
 CREATE INDEX IF NOT EXISTS fronta_tasks_type_queue_idx ON fronta_tasks (type, priority DESC, run_at, id)
     WHERE state = 'queued' AND NOT parked;
-CREATE INDEX IF NOT EXISTS fronta_tasks_due_idx ON fronta_tasks (type, run_at)
-    WHERE state = 'queued' AND run_at > created_at;             -- only scheduled tasks and retries
 CREATE INDEX IF NOT EXISTS fronta_tasks_limit_key_idx ON fronta_tasks (type, limit_key, priority DESC, run_at, id)
     WHERE state = 'queued' AND NOT parked AND limit_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS fronta_tasks_parked_idx ON fronta_tasks (type, limit_key, priority DESC, run_at, id)
@@ -78,6 +76,7 @@ CREATE INDEX IF NOT EXISTS fronta_tasks_cancel_idx ON fronta_tasks (id)
     WHERE state = 'running' AND cancel_requested_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS fronta_tasks_finished_idx ON fronta_tasks (finished_at)
     WHERE state IN ('succeeded', 'failed', 'cancelled');
+CREATE INDEX IF NOT EXISTS fronta_tasks_failed_idx ON fronta_tasks (finished_at) WHERE state = 'failed';
 -- SQLite adds the id to each index, so these two also give the order of the lists.
 CREATE INDEX IF NOT EXISTS fronta_tasks_state_idx ON fronta_tasks (state);
 CREATE INDEX IF NOT EXISTS fronta_tasks_type_state_idx ON fronta_tasks (type, state);

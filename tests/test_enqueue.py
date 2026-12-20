@@ -136,10 +136,10 @@ async def test_oversized_key_and_type_are_rejected_before_the_insert(client, con
     with pytest.raises(ValueError, match="limit_key must be"):
         await client.enqueue(sleep_task, In(), limit_key="")
     with pytest.raises(ValueError, match="name must be"):
-        await client.store.enqueue(conn, NewTask("t" * 256, "{}"), notify=False)
+        await client.store.enqueue(conn, NewTask("t" * 256, "{}"))
 
 
-async def test_future_run_at_is_not_claimed_before_it_is_due(client, settings, run_worker):
+async def test_future_run_at_is_not_claimed_before_it_is_due(client, run_worker):
     async with run_worker(Worker(client, [sleep_task])):
         soon = datetime.now(UTC) + timedelta(seconds=1.5)
         task_id = await client.enqueue(sleep_task, In(n=1), run_at=soon)
@@ -147,7 +147,7 @@ async def test_future_run_at_is_not_claimed_before_it_is_due(client, settings, r
         assert (await client.get_task(task_id)).state is State.QUEUED
         await wait_until(
             lambda: _is(client, task_id, State.SUCCEEDED),
-            timeout=settings.poll_interval_s + 5,
+            timeout=6,
         )
     row = await client.get_task(task_id)
     assert row.started_at >= soon - timedelta(milliseconds=50)
@@ -168,20 +168,6 @@ async def test_bind_joins_the_callers_transaction_and_never_commits_it(client, c
         task_id = await client.bind(caller).enqueue(sleep_task, In(n=2))
         await caller.commit()
     assert (await client.get_task(task_id)).state is State.QUEUED
-
-
-@pytest.mark.postgres
-async def test_wake_notification_fires_at_the_callers_commit_with_the_type(client, conn, dsn):
-    await publish(client, conn, sleep_task)
-    async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as listener:
-        await listener.execute("LISTEN fronta_wake")
-        async with await psycopg.AsyncConnection.connect(dsn) as caller:
-            await client.bind(caller).enqueue(sleep_task, In())
-            notices = [n async for n in listener.notifies(timeout=0.5)]
-            assert notices == []  # nothing before the commit
-            await caller.commit()
-        notices = [n async for n in listener.notifies(timeout=2, stop_after=1)]
-    assert [n.payload for n in notices] == ["sleep"]
 
 
 async def test_dedupe_twenty_concurrent_enqueues_with_one_key_make_one_row(client, conn):
@@ -219,7 +205,7 @@ async def test_dedupe_returns_the_existing_id_while_active_and_a_new_one_after_t
 
 async def test_keys_are_scoped_per_task_type(client, conn):
     await publish(client, conn, sleep_task)
-    other = await client.store.enqueue(conn, NewTask("other", "{}", key="k"), notify=False)
+    other = await client.store.enqueue(conn, NewTask("other", "{}", key="k"))
     mine = await client.enqueue(sleep_task, In(), key="k")
     assert mine != other
     assert await client.enqueue(sleep_task, In(), key="k") == mine
@@ -262,17 +248,13 @@ async def test_priority_and_key_bounds_are_enforced_before_the_insert(client, co
     assert (await cur.fetchone())[0] == 3
 
 
-@pytest.mark.postgres
-async def test_bind_needs_no_dsn_and_no_open_client(client, conn, monkeypatch):
+async def test_a_client_needs_a_dsn_only_to_open(monkeypatch):
     monkeypatch.delenv("FRONTA_DSN", raising=False)
-    await publish(client, conn, sleep_task)
     bare = Client()
-    task_id = await bare.bind(conn).enqueue(sleep_task, In(n=1))
-    assert (await client.get_task(task_id)).input["n"] == 1
     with pytest.raises(RuntimeError, match="not open"):
         await bare.enqueue(sleep_task, In(n=2))
     with pytest.raises(ConfigurationError, match="FRONTA_DSN"):
-        await bare.open()  # only connections of its own need a DSN
+        await bare.open()
 
 
 async def test_the_client_of_a_handler_uses_the_workers_own_caps(client, dsn, run_worker):

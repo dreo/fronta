@@ -16,8 +16,7 @@ def _split(value: str | None) -> list[str]:
 class Settings(BaseSettings):
     """Runtime settings. Durations are seconds; caps are UTF-8 bytes of the JSON encoding.
 
-    `dsn` is checked when a client opens, so `client.bind(conn)` on a connection of the application
-    needs no DSN at all.
+    `dsn` is checked when a client opens.
     """
 
     model_config = SettingsConfigDict(
@@ -35,7 +34,6 @@ class Settings(BaseSettings):
     lease_s: float = Field(30.0, gt=0, allow_inf_nan=False)
     heartbeat_s: float = Field(10.0, gt=0, allow_inf_nan=False)
     reaper_interval_s: float = Field(15.0, gt=0, allow_inf_nan=False)
-    poll_interval_s: float = Field(1.0, gt=0, allow_inf_nan=False)
     grace_s: float = Field(30.0, ge=0, allow_inf_nan=False)
     kill_timeout_s: float = Field(5.0, gt=0, allow_inf_nan=False)
 
@@ -55,8 +53,13 @@ class Settings(BaseSettings):
     connect_timeout_s: float = Field(10.0, ge=1, allow_inf_nan=False)
     statement_timeout_s: float = Field(30.0, ge=0.001, allow_inf_nan=False)
 
+    # Workflows
+    workflow_concurrency: int = Field(4, ge=1)
+    workflow_timeout_s: float = Field(30.0, gt=0, allow_inf_nan=False)
+
     # Retention
     retention_s: float = Field(7 * 86400.0, ge=0, allow_inf_nan=False)
+    run_retention_s: float = Field(90 * 86400.0, ge=0, allow_inf_nan=False)
     purge_interval_s: float = Field(600.0, gt=0, allow_inf_nan=False)
     purge_batch: int = Field(1000, ge=1)
 
@@ -65,6 +68,7 @@ class Settings(BaseSettings):
     result_cap: int = Field(MIB, ge=KIB)
     progress_cap: int = Field(64 * KIB, ge=64)
     error_cap: int = Field(64 * KIB, ge=KIB)
+    run_state_cap: int = Field(64 * KIB, ge=64)
     list_page_size: int = Field(50, ge=1)
     list_page_max: int = Field(200, ge=1)
 

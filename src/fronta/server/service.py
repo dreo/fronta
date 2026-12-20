@@ -14,6 +14,8 @@ from fronta.client import encode_metadata
 from fronta.errors import InvalidInput, PayloadTooLarge, UnknownTaskType
 from fronta.model import JSON, NewTask, period
 
+UNAVAILABLE = "the database does not answer in time: try again"
+
 _VALIDATOR_CACHE_SIZE = 128
 """Compiled schema validators kept per fingerprint (a republish changes the fingerprint)."""
 
@@ -28,6 +30,11 @@ def task_to_dict(row: TaskRow) -> dict[str, Any]:
 
 def _limit_to_dict(row: LimitRow) -> dict[str, Any]:
     return {**asdict(row), "per": row.per.total_seconds()}
+
+
+def first_line(exc: Exception) -> str:
+    """Errors of a database have hints and a position in more lines."""
+    return f"{type(exc).__name__}: {str(exc).partition(chr(10))[0]}"
 
 
 def parse_run_at(value: str | None) -> datetime | None:

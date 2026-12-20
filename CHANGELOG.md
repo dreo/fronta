@@ -21,7 +21,7 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - `client.transaction()` commits tasks and your own SQL together without a connection of your own. It
   commits or raises: also when your code has caught the error of a failed statement.
 - `batch.enqueue()` adds tasks to the transaction of a feed batch.
-- `enqueue_many()` of the client, a transaction, `bind` and a feed batch: one task for each input in
+- `enqueue_many()` of the client, a transaction, `bind`, a run and a feed batch: one task for each input in
   one commit, all or none, with the ids in the order of the inputs. `key` and `limit_key` can have one
   value for each input.
 - `list_tasks` and `cancel` in Python; before, only the server had them.
@@ -35,16 +35,27 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - Tags: `tags=[...]` of a task type, and `client.pause(tag=)`. After a pause has returned, no worker
   starts such a task, also of a type that a worker publishes later.
 - `fronta pause` and `fronta resume`, each with `--task` or `--tag`.
-- `waiting` in `get_task` and `stats()` says why a task does not start: `scheduled`, `paused`,
-  `limit_not_set`, `key_limit`, `parallel_limit` or `rate_limit`.
+- `waiting` in `get_task` and `stats()` says why a task does not start: `not_published`, `scheduled`,
+  `paused`, `limit_not_set`, `key_limit`, `parallel_limit` or `rate_limit`. For a task type also `no_starts`:
+  nothing holds it, but no task has started in the last minute.
 - `reason` says why the last attempt ended: `error`, `non_retryable`, `invalid_input`,
   `invalid_result`, `timeout`, `shutdown`, `worker_lost` or `cancelled`. It is in `get_task`,
   `list_tasks`, events, REST, MCP, the dashboard and the column `fronta.tasks.reason`.
+- Workflow runs: `client.run(workflow, id)` opens a run with a small JSON state, and `on_events` of your
+  class gets each task of the run once it has finished. The state, new tasks, `run.retry` and
+  `run.cancel` commit together with the events, and so does your own SQL on `run.conn`. `Worker(..., workflows=[...])`, `client.list_runs()`,
+  `workflows` in `stats()`, and the settings `FRONTA_WORKFLOW_CONCURRENCY`, `FRONTA_WORKFLOW_TIMEOUT_S`,
+  `FRONTA_RUN_STATE_CAP` and `FRONTA_RUN_RETENTION_S`. [Rules](REFERENCE.md#workflow-runs).
+- `decide_start` of a workflow decides about each start of its tasks: start, `RunAt(time)` or
+  `Stop(reason)`. New reason `stopped` and new value `workflow` of `waiting`.
+  [Rules](REFERENCE.md#decide_start).
 - SQLite: `sqlite:///app.db` for small applications on one machine, also with several worker processes, and
-  `sqlite://` for tests. All operations except event subscriptions work as on PostgreSQL, and `bind`
+  `sqlite://` for tests. All operations except event subscriptions and workflow runs work as on PostgreSQL, and `bind`
   takes connections of `sqlite3`, `aiosqlite` and SQLAlchemy. [Rules](REFERENCE.md#sqlite).
 - `Worker.run(until_idle=True)` ends when no task of this worker is open, for tests.
 - The settings `FRONTA_ATTEMPT_TIMEOUT_S` (3600) and `FRONTA_BACKOFF_S` (1) of the worker.
+- Scheduled tasks, retries and the tasks of a rate start on time: a worker sleeps exactly until the next
+  of them. Before, it looked once per second. Several workers use all of a slow rate.
 - `Sandbox(network=["api.example.com:443", "*.example.org:443"])` opens single hosts for a process,
   through a proxy in the worker. It refuses all others, and private addresses that are not on the
   list. [Network list](REFERENCE.md#network-list).
@@ -57,7 +68,8 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   `fronta[bubblewrap]`. [What each one is for](REFERENCE.md#server).
 - Limits in REST (`GET` and `POST /api/v1/limits`), MCP (`limits`, `set_limit`) and the dashboard.
 - `limits()` also returns the use of each limit now and the limits that nobody has set.
-- `stats()` also returns all pauses, and for each task type how long the worker of a running task is gone.
+- `stats()` also returns all pauses, the number of recent failures, the last five failures, the types that
+  only queued tasks name, and for each task type how long the worker of a running task is gone.
 - `fronta stats`, `fronta task list` and `fronta task get`.
 - The first view of the dashboard says if the system is healthy, and if not, what blocks. Each view and each
   task has its own address.
@@ -78,8 +90,16 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   contained it, and the worker that claimed it. Every enqueue refuses such a time now.
 - MCP, REST and the CLI no longer guess a number: MCP `cancel` with `{"id": true}` cancelled task 1,
   `/tasks/1_0` was task 10, and a `run_at` of 5 in REST was a time in 1970. `run_at` is ISO 8601 text.
+- While the database was slow or gone, the server gave a 500 without a reason and wrote a traceback for
+  each request. Now it is a 503 with `Retry-After` (MCP: an error that says "try again") and one line.
+- After a restart of the database, each closed connection in the pool of a client or a server cost one
+  call an error. The pool now finds them without a round trip and replaces all at once.
+- Another page could show the dashboard in a frame and get a click of the operator. The server now forbids
+  it, and forbids caches to keep answers of the API.
 - A filter of `list_tasks` with a NUL character is an error (422) and no longer a database error (500).
 - An error in the settings does not print their values any more: they include the DSN with its password.
+- A lease renewal does not wait for rows that another transaction holds. Before, one such row could
+  cost all tasks of the worker their leases.
 - A worker that lost a lease and claimed the same task again no longer loses track of the new
   attempt when the old one ends. Before, the new attempt was not renewed or counted: its lease
   expired, its outcome was rejected, and the retries of the task could be used up the same way.
@@ -105,6 +125,11 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - A handler never starts with an old lease or after a shutdown signal. Before, it could start after
   its task had already failed, when another handler had blocked the event loop.
 - A task whose claim was answered late no longer ends as `worker_lost` without a start.
+- If PostgreSQL or a proxy accepted each connection and closed it at once, a client connected again for
+  each call, up to 200 times per second in one process. Some processes could use all local ports of the
+  host. Now the listener, the sender of hints and each pool try about once per second.
+- After such an outage a free worker could wait 10 s before it looked for tasks again. Now it looks
+  within about one second.
 - A database connection that falls silent without an end no longer hangs a worker, which then claimed
   nothing more, a call of the client, the begin or the end of a `client.transaction()` block,
   `subscribe()` or its consumer. After `FRONTA_CONNECT_TIMEOUT_S` plus `FRONTA_STATEMENT_TIMEOUT_S`
@@ -121,8 +146,17 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - Workers, servers and subscriptions refuse a database whose schema version differs from their
   release, older or newer. A 0.5.0 database passed the 0.6 check and failed later.
 
+- A commit of the application never waits for Fronta. `client.bind(conn)` sends no NOTIFY in your
+  transaction any more: it made all commits of the server wait for one lock. The client wakes the
+  workers from its own connection some milliseconds after your commit.
+- A worker whose listener lost its connection looks for tasks as soon as it is back, and notices a
+  listener connection that fell silent.
+
 ### Changed
 
+- `client.bind(conn)` needs an open client, on the event loop that opened it. Before, it needed none.
+- Workers listen on one channel, `fronta_wake`, with payloads such as `task:<type>`. The channels
+  `fronta_limit` and `fronta_cancel` are gone.
 - `fronta db init` refuses a database that belongs to any other release, older or newer.
 - A shutdown uses an attempt of each task that it stops after the grace period: without an attempt
   left, the task is `failed` with the reason `shutdown`. Before, it always went back to the queue. A
@@ -133,6 +167,11 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   of `policy`, and the task types of `stats()` have also `tags`, `limit`, `waiting` and `queued_parked`.
 - `pause` and `resume` accept a name that no worker has published yet, with a warning in the log.
 - `POST /api/v1/tasks` refuses unknown fields with 422. Before, it ignored them.
+- The server has no pages that describe its API any more (`/api/docs`, `/redoc`): they were public and
+  loaded scripts of other hosts into the origin that holds the token. `GET /api/v1/openapi.json` has the
+  description, with the token. Without it only `/` and `/static/*` answer.
+- A `FRONTA_SERVER_TOKEN` with spaces or characters outside ASCII is refused at the start. Before, the
+  server refused each request with it.
 - `fronta[server]` no longer installs the package `mcp`: `/mcp` needs `fronta[mcp]`.
 - `stats()` returns a `Stats` object in place of a dict: `stats.types[0].running`.
 - `POST /api/v1/pause` and `/resume` with `{task}` or `{tag}` replace
@@ -156,6 +195,7 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 
 ### Removed
 
+- `FRONTA_POLL_INTERVAL_S`. A worker looks once per second in case a hint got lost; nothing else polls.
 - The global functions and the calls that took a connection:
 
   | Before | Now |

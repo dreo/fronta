@@ -88,11 +88,15 @@ class Reason(StrEnum):
     WORKER_LOST = "worker_lost"
     """The lease ended without an outcome. Nobody can know if the handler ran: perhaps it did."""
     CANCELLED = "cancelled"
+    STOPPED = "stopped"
+    """`decide_start` of its workflow returned `Stop`. The task is cancelled."""
 
 
 class Waiting(StrEnum):
-    """Why a queued task cannot start now."""
+    """Why a queued task cannot start now, and for a task type also why none has started."""
 
+    NOT_PUBLISHED = "not_published"
+    """No worker has ever had this task type."""
     SCHEDULED = "scheduled"
     PAUSED = "paused"
     LIMIT_NOT_SET = "limit_not_set"
@@ -100,6 +104,12 @@ class Waiting(StrEnum):
     KEY_LIMIT = "key_limit"
     PARALLEL_LIMIT = "parallel_limit"
     RATE_LIMIT = "rate_limit"
+    WORKFLOW = "workflow"
+    """It is due and may start, on a worker that also has the class of its workflow. For a task
+    type: the same as `no_starts`, for its tasks of one workflow with `decide_start`."""
+    NO_STARTS = "no_starts"
+    """Only for a task type: nothing holds it, but a task is due for more than a minute, and none
+    has started in the last minute. So no worker has this type, or none has a free place."""
 
 
 class Executor(StrEnum):
@@ -112,14 +122,17 @@ class Completion:
     """A fenced attempt outcome, held only until its durable batch commit.
 
     `fail` has a reason, which decides whether a retry is possible. `release` gives back a task
-    whose handler never started, so it uses no attempt. `data` is JSON: the result or the error.
+    whose handler never started, so it uses no attempt. `stop` and `postpone` are answers of
+    `decide_start`: the task is cancelled, or waits until `run_at` (None: for 10 s, after an error).
+    `data` is JSON: the result or the error.
     """
 
     id: int
     token: UUID
-    kind: Literal["succeed", "fail", "release"]
+    kind: Literal["succeed", "fail", "release", "stop", "postpone"]
     reason: Reason | None = None
     data: str | None = None
+    run_at: datetime | None = None
 
 
 class Applied(NamedTuple):
@@ -130,16 +143,18 @@ class Applied(NamedTuple):
     state: State
     limit: str | None = None
     """The limit of the task, if it was reached until now: waiting tasks can start under it."""
+    workflow: str | None = None
+    """The workflow of the task, if its run has an event now."""
 
 
 class Hint(NamedTuple):
     """News after a commit. It can get lost, so it only makes somebody look at the rows earlier.
 
-    The value is a task type, a limit, the id of a task with a cancel request, or a new state for
-    feeds.
+    The value is a task type, a limit, a workflow with events for a run, the id of a task with a
+    cancel request, or a new state for feeds. `missed` has no value: earlier hints may be lost.
     """
 
-    kind: Literal["task", "limit", "cancel", "feed"]
+    kind: Literal["task", "limit", "run", "cancel", "feed", "missed"]
     value: str
 
 
@@ -160,7 +175,7 @@ class TaskRow:
     """One task. `reason` and `error` tell how the last ended attempt stopped.
 
     `waiting` tells why a queued task cannot start now. Without it, the task is only waiting for a
-    free worker that has its type.
+    free worker that has its type. `run_id` is the `RunRow.id` of the run that owns the task.
     """
 
     id: int
@@ -185,6 +200,8 @@ class TaskRow:
     started_at: datetime | None
     finished_at: datetime | None
     metadata: JSON = None
+    run_id: int | None = None
+    workflow: str | None = None
     waiting: Waiting | None = None
 
 
@@ -291,8 +308,8 @@ class LimitRow:
     full_keys: int
     """Keys that have `running_per_key` running tasks now."""
     next_start_s: float | None
-    """Seconds until the rate permits a start. Below zero, a start has been possible for this time:
-    if tasks are due, no worker takes them. None: the limit has no rate."""
+    """Seconds until the rate permits a start. Zero or less: it permits one now, but nobody knows
+    since when, because each start moves the value. None: the limit has no rate."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,7 +329,9 @@ class TypeStats:
     tags: list[str]
     limit: str | None
     waiting: Waiting | None
-    """Why its due tasks cannot start now."""
+    """Why its due tasks do not start. None: one may start now, or no task is due."""
+    workflow: str | None
+    """With `waiting="workflow"`: the workflow whose class is missing."""
     queued_due: int
     queued_scheduled: int
     queued_parked: int
@@ -335,12 +354,45 @@ class SubscriptionStats:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkflowStats:
+    """What waits for a worker with the class of a workflow, and what its code could not do."""
+
+    workflow: str
+    events: int
+    """Finished tasks of which `on_events` has not heard."""
+    oldest_event_age_s: float | None
+    failing_runs: int
+    last_error: dict[str, Any] | None
+    queued_due: int
+    """Due tasks that start only after `decide_start` (parked ones are not counted)."""
+    oldest_due_age_s: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class FailedTask:
+    """One of the last failures."""
+
+    id: int
+    type: str
+    reason: Reason
+    attempt: int
+    finished_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class Stats:
-    """What the queue does now, and what holds it."""
+    """What the queue does now, and what holds it. All from one moment."""
 
     types: list[TypeStats]
+    """Each published type, and each type that only queued tasks name."""
     pauses: list[PauseRow]
     subscriptions: list[SubscriptionStats]
+    workflows: list[WorkflowStats]
+    """Only those with undelivered events, failing runs or tasks that wait for `decide_start`."""
+    recent_failures: int
+    """Of the last 15 minutes, counted up to 1000."""
+    last_failures: list[FailedTask]
+    """The last five, the newest first."""
 
 
 _MAX_STARTS_PER_S = 1e9
@@ -411,6 +463,10 @@ class NewTask:
     key: str | None = None
     limit_key: str | None = None
     metadata_json: str | None = None
+    run_id: int | None = None
+    workflow: str | None = None
+    gate: str | None = None
+    """The workflow whose `decide_start` must permit each start: always that of its own run."""
 
     def __post_init__(self) -> None:
         check_name(self.type)
@@ -426,6 +482,40 @@ class NewTask:
         if not _FIRST_RUN_AT <= self.run_at <= _LAST_RUN_AT:
             msg = f"run_at must be between {_FIRST_RUN_AT} and {_LAST_RUN_AT}, got {self.run_at}"
             raise InvalidInput(msg)
+
+
+@dataclass(frozen=True, slots=True)
+class RunRow:
+    """One run of a workflow. `key` is the id that the application gave it (`Run.id`)."""
+
+    id: int
+    workflow: str
+    key: str
+    state: dict[str, Any]
+    cancelled_at: datetime | None
+    failures: int
+    """How many deliveries in a row failed; then `error` is the last error of `on_events` and
+    `not_before` the time of the next try."""
+    error: dict[str, Any] | None
+    not_before: datetime | None
+    created_at: datetime
+    updated_at: datetime
+    """When the run was last opened or got events."""
+
+
+@dataclass(frozen=True, slots=True)
+class RunEvent:
+    """A task of the run has finished. It starts again only if the workflow calls `run.retry`."""
+
+    id: int
+    type: str
+    state: State
+    reason: Reason | None
+    attempt: int
+    finished_at: datetime
+    input: dict[str, Any]
+    result: JSON
+    error: dict[str, Any] | None
 
 
 @dataclass(frozen=True, slots=True)

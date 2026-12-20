@@ -231,7 +231,7 @@ async def test_a_failing_scavenger_does_not_stop_the_reaper(
 
     monkeypatch.setattr(sandbox, "scavenge_orphans", broken)
     await client.store.publish_types(conn, [sleep_task.spec])
-    task_id = await client.store.enqueue(conn, NewTask("sleep", "{}", retries=1), notify=False)
+    task_id = await client.store.enqueue(conn, NewTask("sleep", "{}", retries=1))
     stale = (
         (
             await client.store.claim(conn, types=["sleep"], worker="ghost", lease_s=0.1, count=1)
@@ -372,7 +372,7 @@ async def test_a_second_signal_during_phase_two_settles_a_process_runner_and_its
     worker = Worker(client, [hostile])
     run = asyncio.create_task(worker.run())
     await asyncio.wait_for(worker.started.wait(), 15)
-    task_id = await client.store.enqueue(conn, NewTask("hostile_shutdown", "{}"), notify=False)
+    task_id = await client.store.enqueue(conn, NewTask("hostile_shutdown", "{}"))
     await wait_until(lambda: _state_is(client, task_id, State.RUNNING), timeout=10)
     await wait_until(lambda: _has_task_marker(task_id), timeout=10)
     with caplog.at_level("ERROR", logger="fronta.worker"):
@@ -446,7 +446,7 @@ async def batch_claims(client, conn, count=16, types=None):
 async def batch_seed(client, conn, definition=sleep_task, count=16):
     await client.store.publish_types(conn, [definition.spec])
     return [
-        await client.store.enqueue(conn, NewTask(definition.name, "{}", retries=1), notify=False)
+        await client.store.enqueue(conn, NewTask(definition.name, "{}", retries=1))
         for _ in range(count)
     ]
 

@@ -44,7 +44,6 @@ FAST = {
     "heartbeat_s": 0.2,
     "lease_s": 3.0,  # an overloaded host can stop a process for 2 s
     "reaper_interval_s": 0.5,
-    "poll_interval_s": 0.2,
     "grace_s": 1.0,
     "kill_timeout_s": 2.0,
     "concurrency": 5,
@@ -138,8 +137,8 @@ def dsn(request: pytest.FixtureRequest) -> str:
     test_dsn: str = request.getfixturevalue("test_dsn")
     with psycopg.connect(test_dsn, autocommit=True) as conn:
         conn.execute(
-            "TRUNCATE fronta.tasks, fronta.task_types, fronta.events, "
-            "fronta.subscriptions, fronta.limits, fronta.pauses RESTART IDENTITY"
+            "TRUNCATE fronta.tasks, fronta.task_types, fronta.events, fronta.runs, "
+            "fronta.run_events, fronta.subscriptions, fronta.limits, fronta.pauses RESTART IDENTITY"
         )
     return test_dsn
 

@@ -13,6 +13,8 @@ from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal, Self
 from weakref import WeakValueDictionary
 
+from pydantic import TypeAdapter
+
 from fronta import codec
 from fronta.cleanup import finish_cleanup
 from fronta.config import Settings
@@ -30,12 +32,11 @@ from fronta.model import (
     NewTask,
     State,
     Stats,
-    SubscriptionStats,
     TaskFilter,
-    TypeStats,
-    Waiting,
     check_name,
 )
+from fronta.transactions import OpenTransactions
+from fronta.workflow import Run, check_run_id, workflow_name
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
@@ -45,10 +46,16 @@ if TYPE_CHECKING:
     from pydantic import BaseModel
 
     from fronta.definitions import TaskDefinition
-    from fronta.model import JSON, Applied, LimitRow, TaskEvent, TaskRow, TaskSummary
+    from fronta.model import JSON, Applied, LimitRow, RunRow, TaskEvent, TaskRow, TaskSummary
     from fronta.store import Store
+    from fronta.workflow import Workflow
 
 log = logging.getLogger(__name__)
+
+_STATS = TypeAdapter(Stats)  # from the JSON of the store
+
+LOOK_S = 1.0
+"""The safety net: a consumer looks for new events this often, also without a hint."""
 
 _UNPARK_KEYS = 500
 """In one transaction, so that a check with many keys does not hold many locks for long."""
@@ -70,7 +77,7 @@ class Transaction:
     def __init__(self, client: Client, conn: Any, *, owned: bool) -> None:  # noqa: ANN401
         self.conn = conn
         self._client = client
-        self._owned = owned  # Fronta sees the commit: the hints wait for it
+        self._owned = owned  # Fronta commits, so it knows when the hints can go out
         self._hints: set[Hint] = set()
         self._ended = False
 
@@ -87,13 +94,10 @@ class Transaction:
         metadata: JSON = None,
     ) -> int:
         """`Client.enqueue` as a part of this transaction."""
-        if self._ended:
-            msg = "the transaction has ended"
-            raise RuntimeError(msg)
-        new = _new_task(
-            self._client.settings,
+        return await self._enqueue(
             task,
             input,
+            None,
             retries=retries,
             priority=priority,
             run_at=run_at,
@@ -101,8 +105,56 @@ class Transaction:
             limit_key=limit_key,
             metadata=metadata,
         )
-        task_id = await self._client.store.enqueue(self.conn, new, notify=not self._owned)
-        self._hints |= _queued(task.name)
+
+    @contextlib.asynccontextmanager
+    async def run(self, workflow: Workflow, id: str) -> AsyncIterator[Run]:
+        """`Client.run` as a part of this transaction. An error in the block undoes only the block.
+
+        The run stays locked until the transaction ends.
+        """
+        async with self._client.store.atomic(self.conn), self._run(workflow, id) as run:
+            yield run
+
+    @contextlib.asynccontextmanager
+    async def _run(self, workflow: Workflow, id: str) -> AsyncIterator[Run]:
+        self._check_active()
+        check_run_id(id)
+        name, limit = workflow_name(workflow), self._client.settings.statement_timeout_s
+        try:
+            async with asyncio.timeout(limit):
+                row = await self._client.store.open_run(self.conn, name, id)
+        except TimeoutError:
+            msg = f"run {id!r} of {name!r} is in use for longer than {limit:g} s"
+            raise TimeoutError(msg) from None
+        async with Run(self, row, workflow)._block() as run:
+            yield run
+
+    def _check_active(self) -> None:
+        if self._ended:
+            msg = "the transaction has ended"
+            raise RuntimeError(msg)
+        if not self._owned:
+            self._open_transactions = self._client._check_open()
+
+    def _wake_at_the_end(self, hints: Iterable[Hint]) -> None:
+        if self._owned:
+            self._hints.update(hints)
+        else:
+            self._open_transactions.add(self.conn, hints)
+
+    async def _enqueue[I: BaseModel](
+        self,
+        task: TaskDefinition[I, Any],
+        input: I | Mapping[str, Any],
+        run: Run | None,
+        **options: Any,  # noqa: ANN401  # the options of `enqueue`
+    ) -> int:
+        self._check_active()
+        new = _new_task(self._client.settings, task, input, **options)
+        if run is not None:
+            new = _of_run(new, run)
+        task_id = await self._client.store.enqueue(self.conn, new)
+        self._wake_at_the_end(_queued(task.name))
         return task_id
 
     async def enqueue_many[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
@@ -118,10 +170,10 @@ class Transaction:
         metadata: JSON = None,
     ) -> list[int]:
         """`Client.enqueue_many` as a part of this transaction."""
-        new = await _new_tasks(
-            self._client.settings,
+        return await self._enqueue_many(
             task,
             inputs,
+            None,
             retries=retries,
             priority=priority,
             run_at=run_at,
@@ -129,11 +181,21 @@ class Transaction:
             limit_key=limit_key,
             metadata=metadata,
         )
-        if self._ended:
-            msg = "the transaction has ended"
-            raise RuntimeError(msg)
-        ids = await self._client.store.enqueue_many(self.conn, new, notify=not self._owned)
-        self._hints |= _queued(task.name)
+
+    async def _enqueue_many[I: BaseModel](
+        self,
+        task: TaskDefinition[I, Any],
+        inputs: Sequence[I | Mapping[str, Any]],
+        run: Run | None,
+        **options: Any,  # noqa: ANN401  # the options of `enqueue_many`
+    ) -> list[int]:
+        new = await _new_tasks(self._client.settings, task, inputs, **options)
+        self._check_active()
+        if run is not None:
+            run._check_open()
+            new = [_of_run(one, run) for one in new]
+        ids = await self._client.store.enqueue_many(self.conn, new)
+        self._wake_at_the_end(_queued(task.name))
         return ids
 
 
@@ -198,7 +260,7 @@ class Feed:
                     self._batch = Batch(self._client, self.conn, self.name, events)
                     return self._batch
                 else:
-                    await store.wait_for_events(self.conn, self._client.settings.poll_interval_s)
+                    await store.wait_for_events(self.conn, LOOK_S)
         except BaseException:
             await self._abandon()
             raise
@@ -224,6 +286,8 @@ class Client:
             WeakValueDictionary()
         )
         self._listeners: set[Callable[[Hint], None]] = set()  # the workers of this process
+        self._loop: asyncio.AbstractEventLoop | None = None  # while it is open
+        self._bound: OpenTransactions | None = None  # a new one for each time that it is open
 
     @cached_property
     def settings(self) -> Settings:
@@ -260,6 +324,8 @@ class Client:
         async with self._lock:
             if self._users == 0:
                 await self.store.open()
+                self._loop = asyncio.get_running_loop()
+                self._bound = OpenTransactions(self.store.in_transaction, self._wake)
             self._users += 1
         return self
 
@@ -274,8 +340,19 @@ class Client:
         async with self._lock:
             if self._users > 0:
                 self._users -= 1
-                if self._users == 0:
+                if self._users == 0 and self._bound is not None:
+                    self._bound.close()
+                    self._loop = self._bound = None
                     await self.store.close(immediate=immediate)
+
+    def _check_open(self) -> OpenTransactions:
+        if self._bound is None:
+            msg = "the client is not open: use `async with client:` or `await client.open()`"
+            raise RuntimeError(msg)
+        if asyncio.get_running_loop() is not self._loop:
+            msg = "bind() works only on the event loop that opened the client"
+            raise RuntimeError(msg)
+        return self._bound
 
     async def __aenter__(self) -> Self:
         return await self.open()
@@ -322,7 +399,7 @@ class Client:
 
     async def _enqueue(self, new: NewTask) -> int:
         async with self.store.short() as conn:
-            task_id = await self.store.enqueue(conn, new, notify=False)
+            task_id = await self.store.enqueue(conn, new)
         self._wake(_queued(new.type))
         return task_id
 
@@ -358,14 +435,19 @@ class Client:
             metadata=metadata,
         )
         async with self.store.short() as conn:
-            ids = await self.store.enqueue_many(conn, new, notify=False)
+            ids = await self.store.enqueue_many(conn, new)
         self._wake(_queued(task.name))
         return ids
 
     @contextlib.asynccontextmanager
     async def transaction(self) -> AsyncIterator[Transaction]:
         """Commit tasks and your own writes together at the end of the block, or nothing."""
-        async with self.store.long() as conn:
+        async with self._transaction() as tx:
+            yield tx
+
+    @contextlib.asynccontextmanager
+    async def _transaction(self, *, workflow: bool = False) -> AsyncIterator[Transaction]:
+        async with self.store.long(workflow=workflow) as conn:
             tx = Transaction(self, conn, owned=True)
             try:
                 yield tx
@@ -373,12 +455,28 @@ class Client:
                 tx._ended = True
         self._wake(tx._hints)
 
+    @contextlib.asynccontextmanager
+    async def run(self, workflow: Workflow, id: str) -> AsyncIterator[Run]:
+        """Open the run of this workflow with this id, or create it, and commit at the end.
+
+        Changes of `run.state`, new tasks and retries commit together, or nothing after an error.
+        The run is locked: others who open it wait, and so does `on_events`. Keep the block short.
+        `TimeoutError`: somebody else had it for longer than `statement_timeout_s`.
+
+        `workflow` is an object of your class, like the one in `Worker(workflows=[...])`.
+        """
+        async with self.transaction() as tx, tx._run(workflow, id) as run:
+            yield run
+
     def bind(self, conn: Any) -> Transaction:  # noqa: ANN401  # the driver connection
         """Join a transaction of the application, which commits it.
 
         `conn` is the connection to the database of this client: the `AsyncConnection` of psycopg,
-        or for SQLite the one of `aiosqlite` or `sqlite3`.
+        or for SQLite the one of `aiosqlite` or `sqlite3`. Fronta changes nothing on it. The client
+        must be open: it wakes the workers from its own connection, some milliseconds after the end
+        of the transaction.
         """
+        self._check_open()
         return Transaction(self, self.store.join(conn), owned=False)
 
     def _wake(self, hints: Iterable[Hint]) -> None:
@@ -390,7 +488,11 @@ class Client:
         self.store.wake(hints)
 
     def _announce(self, applied: Iterable[Applied]) -> None:
-        """After a commit of the worker: new states for feeds, queued tasks and free limits."""
+        """After a commit of the worker."""
+        self._wake(self._news(applied))
+
+    def _news(self, applied: Iterable[Applied]) -> set[Hint]:
+        """New states for feeds, queued tasks, free limits and events of runs."""
         hints = set()
         for task in applied:
             hints.add(Hint("feed", task.state))
@@ -398,7 +500,9 @@ class Client:
                 hints.add(Hint("task", task.type))
             if task.limit is not None:
                 hints.add(Hint("limit", task.limit))
-        self._wake(hints)
+            if task.workflow is not None:
+                hints.add(Hint("run", task.workflow))
+        return hints
 
     # ------------------------------------------------------------------ tasks
 
@@ -434,10 +538,15 @@ class Client:
             msg = f"task {id} is {row.state.value}"
             raise NotCancellable(msg)
         self._wake([Hint("cancel", str(id)) if state is State.RUNNING else Hint("feed", state)])
+        if state is State.CANCELLED and (workflow := (await self.get_task(id)).workflow):
+            self._wake([Hint("run", workflow)])
         return state
 
     async def requeue(self, id: int) -> None:
-        """Start a failed or cancelled task once more, now. This attempt has no retries."""
+        """Start a failed or cancelled task once more, now. This attempt has no retries.
+
+        Not for the task of a run: only its workflow decides, with `run.retry`.
+        """
         async with self.store.short() as conn:
             task_type = await self.store.requeue(conn, id)
         self._wake(_queued(task_type))
@@ -521,19 +630,26 @@ class Client:
             self._wake([Hint("limit", name) for name in limits])
         return returned
 
-    async def stats(self) -> Stats:
-        """The active tasks and the waiting reason of each task type, the pauses and the feeds."""
+    async def list_runs(
+        self,
+        *,
+        workflow: str | None = None,
+        id: str | None = None,
+        before: int | None = None,
+        limit: int = 50,
+    ) -> list[RunRow]:
+        """Newest first. It locks nothing and creates nothing.
+
+        `workflow`: its stored name. `id`: the one of `run`, so there is at most one run for each
+        workflow. `before`: the last `RunRow.id` of the page before.
+        """
         async with self.store.short() as conn:
-            counts = await self.store.stats(conn)
-            pauses = await self.store.pauses(conn)
-        return Stats(
-            types=[
-                TypeStats(**{**t, "waiting": t["waiting"] and Waiting(t["waiting"])})
-                for t in counts["types"]
-            ],
-            pauses=pauses,
-            subscriptions=[SubscriptionStats(**s) for s in counts["subscriptions"]],
-        )
+            return await self.store.list_runs(conn, workflow, id, before, limit)
+
+    async def stats(self) -> Stats:
+        """The active tasks of each type, why they wait, and what else may need an operator."""
+        async with self.store.short() as conn:
+            return _STATS.validate_python(await self.store.stats(conn))
 
     # ------------------------------------------------------------------ feeds
 
@@ -603,6 +719,10 @@ def _new_task[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
         limit_key=limit_key,
         metadata_json=encode_metadata(metadata, settings.progress_cap),
     )
+
+
+def _of_run(task: NewTask, run: Run) -> NewTask:
+    return replace(task, run_id=run._row.id, workflow=run._row.workflow, gate=run._gate)
 
 
 async def _new_tasks[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature

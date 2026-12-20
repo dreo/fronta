@@ -124,19 +124,19 @@ root_package = "fronta"
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Layers: cli > server | worker > executors > client : definitions > sandbox > proxy | cgroup > postgres | sqlite > hints | sqlite_queue > silence | sqlite_file > store | codec > model | config > errors | cleanup"
+name = "Layers: cli > server | worker > delivery | executors > client : definitions : workflow > sandbox > proxy | cgroup > postgres | sqlite > postgres_runs | hints | sqlite_queue > silence | sqlite_file > store | codec > model | config > errors | cleanup"
 type = "layers"
 layers = [
     "fronta.cli",
     "fronta.server | fronta.worker",
-    "fronta.executors",
-    "fronta.client : fronta.definitions",  # each names the other in its types
+    "fronta.delivery | fronta.executors",
+    "fronta.client : fronta.definitions : fronta.workflow",  # each names the others in its types
     "fronta.sandbox",
     "fronta.proxy | fronta.cgroup",
     "fronta.postgres | fronta.sqlite",
-    "fronta.hints | fronta.sqlite_queue",
+    "fronta.postgres_runs | fronta.hints | fronta.sqlite_queue",
     "fronta.silence | fronta.sqlite_file",
-    "fronta.store | fronta.codec",
+    "fronta.store | fronta.codec | fronta.transactions | fronta.pace",
     "fronta.model | fronta.config",
     "fronta.errors | fronta.cleanup",
 ]
@@ -144,7 +144,7 @@ layers = [
 [[tool.importlinter.contracts]]
 name = "The client and the definitions do not know the sandbox"
 type = "forbidden"
-source_modules = ["fronta.client", "fronta.definitions"]
+source_modules = ["fronta.client", "fronta.definitions", "fronta.workflow"]
 forbidden_modules = ["fronta.sandbox"]
 
 [[tool.importlinter.contracts]]
@@ -157,6 +157,8 @@ source_modules = [
     "fronta.executors",
     "fronta.client",
     "fronta.definitions",
+    "fronta.delivery",
+    "fronta.workflow",
     "fronta.sandbox",
     "fronta.sqlite",
     "fronta.sqlite_queue",
@@ -164,6 +166,8 @@ source_modules = [
     "fronta.proxy",
     "fronta.cgroup",
     "fronta.store",
+    "fronta.transactions",
+    "fronta.pace",
     "fronta.codec",
     "fronta.model",
     "fronta.config",

@@ -195,9 +195,7 @@ async def test_non_retryable_error_fails_at_once(client, run_worker):
 
 async def test_input_that_does_not_match_the_model_fails_at_once(client, conn, run_worker):
     await client.store.publish_types(conn, [sleep_task.spec])
-    task_id = await client.store.enqueue(
-        conn, NewTask("sleep", '{"n": "nope"}', retries=2), notify=False
-    )
+    task_id = await client.store.enqueue(conn, NewTask("sleep", '{"n": "nope"}', retries=2))
     async with run_worker(Worker(client, [sleep_task])):
         row = await settled(client, task_id, State.FAILED)
     assert (row.attempt, row.reason) == (1, Reason.INVALID_INPUT)

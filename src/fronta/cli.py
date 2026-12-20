@@ -328,14 +328,16 @@ def _age(seconds: float | None) -> str | None:
 @main.command()
 @_dsn
 def stats(dsn: str) -> None:
-    """Show what each task type does now, why its tasks wait, all pauses and subscriptions."""
+    """Show what each task type does now, why its tasks wait, pauses, feeds and workflows."""
 
     async def operation(client: Client) -> None:
         now = await client.stats()
         _table(
             ["type", "running", "due", "scheduled", "oldest due", "waiting", "limit", "tags"],
             [
-                (t.type, t.running, t.queued_due, t.queued_scheduled, _age(t.oldest_due_age_s),
+                (t.type, t.running,
+                 f"{t.queued_due} ({t.queued_parked} parked)" if t.queued_parked else t.queued_due,
+                 t.queued_scheduled, _age(t.oldest_due_age_s),
                  t.waiting, t.limit, ", ".join(t.tags) or None)
                 for t in now.types
             ],
@@ -344,6 +346,15 @@ def stats(dsn: str) -> None:
             if t.lease_ended_s is not None:
                 gone = f"{t.type}: the worker of a running task is gone for {t.lease_ended_s:.0f} s"
                 click.echo(_clean(f"{gone}; a worker that runs ends the task soon"))
+        if now.last_failures:
+            last = now.last_failures[0]
+            when = f"{last.finished_at:%Y-%m-%d %H:%M:%S %Z}"
+            click.echo(
+                _clean(
+                    f"failed in the last 15 minutes: {now.recent_failures};"
+                    f" the last one: {last.id} {last.type}, {last.reason}, {when}"
+                )
+            )
         for p in now.pauses:
             what = f"tag {p.tag}" if p.task is None else f"task {p.task}"
             click.echo(_clean(f"paused: {what}, since {p.created_at:%Y-%m-%d %H:%M:%S %Z}"))
@@ -353,6 +364,16 @@ def stats(dsn: str) -> None:
                 ["subscription", "backlog", "oldest event"],
                 [(s.name, s.backlog, _age(s.oldest_event_age_s)) for s in now.subscriptions],
             )
+        if now.workflows:
+            click.echo()
+            _table(
+                ["workflow", "events", "oldest event", "failing runs", "tasks to decide", "oldest"],
+                [
+                    (w.workflow, w.events, _age(w.oldest_event_age_s), w.failing_runs,
+                     w.queued_due, _age(w.oldest_due_age_s))
+                    for w in now.workflows
+                ],
+            )  # fmt: skip
 
     _operate(dsn, operation)
 

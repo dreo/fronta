@@ -14,14 +14,17 @@ from pathlib import Path
 from uuid import uuid4
 
 import aiosqlite
+import httpx
 import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from fronta import Client, ConfigurationError, Settings, State, Worker
+from fronta import Client, ConfigurationError, Settings, State, Worker, sqlite
+from fronta import worker as worker_module
+from fronta.server import create_app
 from fronta.sqlite_file import File, Unavailable
 from fronta.sqlite_queue import claim as claim_tasks
-from tests.conftest import FAST, REPO, running, wait_until
+from tests.conftest import FAST, REPO, free_port, running, serve, wait_until
 from tests.workers import In, limited_task, sleep_task
 
 PROGRAM = """
@@ -143,6 +146,53 @@ async def test_subscriptions_name_the_database_that_has_them(address):
                 pass
 
 
+class Orders:
+    """A workflow."""
+
+    async def on_events(self, run, events):
+        raise NotImplementedError
+
+
+async def test_a_listener_tells_when_it_begins_to_see_the_commits(address, monkeypatch):
+    look, broken, heard = sqlite._news, [], []
+
+    def news(seen, db):
+        if broken:
+            raise broken.pop()
+        return look(seen, db)
+
+    async def has(count):
+        return len(heard) == count
+
+    monkeypatch.setattr(sqlite, "_news", news)
+    monkeypatch.setattr(sqlite, "_LISTEN_RETRY_S", 0.01)
+    async with Client(address) as client:
+        listening = asyncio.create_task(client.store.listen(heard.append))
+        await wait_until(lambda: has(1))
+        async with client.store.short() as tx:
+            await client.store.publish_types(tx, [sleep_task.spec])
+        await wait_until(lambda: has(2))
+        broken.append(sqlite3.OperationalError("disk I/O error"))
+        await wait_until(lambda: has(3))
+        listening.cancel()
+    assert [hint.kind for hint in heard] == ["missed", "task", "missed"]
+
+
+async def test_workflow_runs_name_the_database_that_has_them(address):
+    async with Client(address) as client:
+        with pytest.raises(ConfigurationError, match="need PostgreSQL"):
+            async with client.run(Orders(), "order-1"):
+                pass
+        async with client.transaction() as tx:
+            with pytest.raises(ConfigurationError, match="need PostgreSQL"):
+                async with tx.run(Orders(), "order-1"):
+                    pass
+        with pytest.raises(ConfigurationError, match="need PostgreSQL"):
+            await Worker(client, [sleep_task], workflows=[Orders()]).run()
+        assert await client.list_runs() == (await client.stats()).workflows == []
+        await client.enqueue(sleep_task, In())  # nothing holds the lock
+
+
 async def test_many_processes_can_create_the_tables_at_the_same_time(tmp_path):
     clients = [Client(f"sqlite:///{tmp_path}/app.db") for _ in range(8)]
     await asyncio.gather(*(client.init() for client in clients))
@@ -255,6 +305,21 @@ async def test_a_lock_that_stays_is_an_error_with_a_reason_and_later_all_works(a
             db.execute("COMMIT")
         task_id = await client.enqueue(sleep_task, In(n=2))
         assert [t.id for t in await client.list_tasks()] == [task_id]  # the first was given up
+
+
+async def test_the_server_says_try_again_while_the_file_is_locked(address, path):
+    settings = Settings(dsn=address, **{**FAST, "statement_timeout_s": 0.3, "server_token": "t"})
+    async with Client(settings=settings) as client, client.store.short() as tx:
+        await client.store.publish_types(tx, [sleep_task.spec])
+    body, bearer = {"type": "sleep", "input": {}}, {"Authorization": "Bearer t"}
+    async for base in serve(create_app(Client(settings=settings)), free_port()):
+        async with httpx.AsyncClient(base_url=base, headers=bearer) as http:
+            with contextlib.closing(sqlite3.connect(path, autocommit=True)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                response = await http.post("/api/v1/tasks", json=body)
+                assert (response.status_code, response.headers["retry-after"]) == (503, "5")
+                assert (await http.get("/api/v1/stats")).status_code == 200
+            assert (await http.post("/api/v1/tasks", json=body)).status_code == 201
 
 
 async def test_a_call_that_would_wait_for_its_own_transaction_is_refused(address):
@@ -375,6 +440,14 @@ async def _orders(client):
         return (await (await tx.conn.execute("SELECT count(*) FROM orders")).fetchone())[0]
 
 
+@pytest.fixture
+def no_looks(monkeypatch):
+    """A worker wakes up only for a hint or for a time that it knows."""
+    monkeypatch.setattr(worker_module, "_FIRST_LOOK_S", 60)
+    monkeypatch.setattr(worker_module, "LOOK_S", 60)
+
+
+@pytest.mark.usefixtures("no_looks")
 @pytest.mark.parametrize("committed", [True, False])
 @pytest.mark.parametrize(
     ("connect", "options"),
@@ -390,7 +463,7 @@ async def _orders(client):
 async def test_a_bound_task_has_the_fate_of_the_transaction_of_the_application(
     address, path, connect, options, committed
 ):
-    settings = Settings(dsn=address, **{**FAST, "poll_interval_s": 5.0})
+    settings = Settings(dsn=address, **FAST)
     async with Client(settings=settings) as client, running(Worker(client, [sleep_task])):
         async with connect(path, **options) as (conn, execute, commit):
             task_id = await client.bind(conn).enqueue(sleep_task, In(), key="order-1")
