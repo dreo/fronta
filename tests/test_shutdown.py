@@ -16,7 +16,7 @@ from fronta import Reason, Sandbox, State, Worker, process_task, sandbox, task
 from fronta import worker as worker_module
 from fronta.model import NewTask
 from fronta.worker import EXIT_FATAL, EXIT_NOT_STORED
-from tests.conftest import leftover_sandboxes, wait_until
+from tests.conftest import own_sandboxes, wait_until
 from tests.workers import In, blocker_task, long_proc, sleep_task, stubborn_task
 
 requires_linux = pytest.mark.skipif(
@@ -387,8 +387,8 @@ async def test_a_second_signal_during_phase_two_settles_a_process_runner_and_its
         if t.get_name().startswith(("attempt-", "renewals", "run-"))
     ]
     assert live == []
-    assert sandbox.find_marked("FRONTA_TASK_ID", str(task_id)) == []
-    assert leftover_sandboxes() == []
+    assert own_sandboxes(task_id) == []
+    assert own_sandboxes() == []
     assert any("did not confirm" in r.message for r in caplog.records)
 
 
@@ -427,7 +427,7 @@ async def test_an_immediate_shutdown_cuts_a_stuck_unstarted_release_short(
 
 
 async def _has_task_marker(task_id):
-    return bool(sandbox.find_marked("FRONTA_TASK_ID", str(task_id)))
+    return bool(own_sandboxes(task_id))
 
 
 # Folded batch regressions
@@ -469,9 +469,7 @@ async def test_process_batch_settles_sandboxes_before_acknowledging_outcomes(
 
     async def checked_write(c, batch):
         for outcome in batch:
-            assert not await asyncio.to_thread(
-                sandbox.find_marked, "FRONTA_TASK_ID", str(outcome.id)
-            )
+            assert not await asyncio.to_thread(own_sandboxes, outcome.id)
         written.extend(batch)
         return await original(c, batch)
 
