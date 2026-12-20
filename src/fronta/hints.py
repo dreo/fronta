@@ -15,6 +15,7 @@ import psycopg
 from psycopg.pq import Escaping, ExecStatus
 
 from fronta.model import Hint
+from fronta.pace import Pace
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -28,7 +29,6 @@ FEED_CHANNEL = "fronta_feed"
 
 _GAP_S = 0.01
 _ANSWER_LIMIT_S = 5.0
-_RETRY_S, _RETRY_MAX_S = 0.1, 1.0
 _MAX_WAITING = 10_000
 _MAX_STATEMENT = 1_000
 
@@ -54,6 +54,7 @@ class Hints:
 
     def __init__(self, dsn: str, kwargs: dict[str, Any]) -> None:
         self._dsn, self._kwargs = dsn, kwargs
+        self._pace = Pace()
         self._loop = asyncio.get_running_loop()
         self._waiting: set[Hint] = set()
         self._conn: psycopg.AsyncConnection[Any] | None = None
@@ -94,8 +95,10 @@ class Hints:
             result = pg.get_result()
             if result is None:
                 return True
-            if result.status == ExecStatus.FATAL_ERROR:
+            if result.status == ExecStatus.FATAL_ERROR:  # perhaps the last words of the server
                 log.warning("the database refused hints: %s", result.get_error_message())
+            else:
+                self._pace.answered()
         return False
 
     def _send_statement(self, conn: psycopg.AsyncConnection[Any]) -> None:
@@ -112,11 +115,11 @@ class Hints:
         self._unsent = bool(pg.flush())
 
     async def _work(self) -> None:
-        pause = _RETRY_S
         try:
             while self._waiting or self._unsent:
                 try:
                     if self._conn is None:
+                        await self._pace.turn()
                         self._conn = await psycopg.AsyncConnection.connect(
                             self._dsn, **self._kwargs
                         )
@@ -124,11 +127,8 @@ class Hints:
                     await asyncio.sleep(self._sent_at + _GAP_S - self._loop.time())
                     if self._waiting:
                         self._send_statement(self._conn)
-                    pause = _RETRY_S
                 except (psycopg.Error, OSError) as exc:
                     self._disconnect(exc)
-                    await asyncio.sleep(pause)
-                    pause = min(_RETRY_MAX_S, pause * 2)
         finally:
             self._task = None
 
@@ -152,6 +152,7 @@ class Hints:
     def _disconnect(self, exc: BaseException | None = None) -> None:
         if exc is not None:
             log.warning("hints lost their connection (%s)", exc)
+            self._pace.failed()
         if self._conn is not None:
             self._conn.pgconn.finish()
             self._conn = None

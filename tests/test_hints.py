@@ -246,6 +246,36 @@ async def test_close_wakes_for_transactions_that_are_still_open(dsn):
         assert await heard(5, 1) == ["task:sleep"]
 
 
+async def test_bind_accepts_a_connection_class_without_a_hash(client, dsn):
+    class Own(psycopg.AsyncConnection):
+        __hash__ = None
+
+    async with _listening(dsn) as heard, await Own.connect(dsn) as conn:
+        await client.bind(conn).enqueue(sleep_task, In())
+        await conn.commit()
+        assert await heard(5, 1) == ["task:sleep"]
+
+
+async def test_an_enqueue_that_ends_after_close_gives_no_hint_to_the_next_open(conn, dsn):
+    other = Client(dsn)
+    async with _listening(dsn) as heard, await psycopg.AsyncConnection.connect(dsn) as caller:
+        await other.open()
+        async with conn.transaction():
+            await conn.execute("LOCK TABLE fronta.tasks IN ACCESS EXCLUSIVE MODE")
+            adding = asyncio.create_task(other.bind(caller).enqueue(sleep_task, In()))
+
+            async def waits():
+                locks = "SELECT FROM pg_locks WHERE pid = %s AND NOT granted"
+                return (await conn.execute(locks, (caller.info.backend_pid,))).rowcount == 1
+
+            await wait_until(waits)
+            await other.close(immediate=True)
+        assert await adding == 1
+        async with other:
+            await caller.commit()
+            assert await heard(0.5) == []
+
+
 async def test_bind_needs_an_open_client_on_its_own_event_loop(client, conn, dsn):
     late = Client(dsn)
     with pytest.raises(RuntimeError, match="not open"):

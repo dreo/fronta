@@ -143,13 +143,13 @@ class Transaction:
             msg = "the transaction has ended"
             raise RuntimeError(msg)
         if not self._owned:
-            self._client._check_open()
+            self._open_transactions = self._client._check_open()
 
     def _wake_at_the_end(self, hints: Iterable[Hint]) -> None:
         if self._owned:
             self._hints.update(hints)
         else:
-            self._client._bound.add(self.conn, hints)
+            self._open_transactions.add(self.conn, hints)
 
 
 class Batch(Transaction):
@@ -237,6 +237,7 @@ class Client:
         )
         self._listeners: set[Callable[[Hint], None]] = set()  # the workers of this process
         self._loop: asyncio.AbstractEventLoop | None = None  # while it is open
+        self._bound: OpenTransactions | None = None  # a new one for each time that it is open
 
     @cached_property
     def settings(self) -> Settings:
@@ -248,10 +249,6 @@ class Client:
     def store(self) -> Store[Any]:
         """The database behind this client. Internal: use the methods of the client."""
         return PostgresStore(self.settings)
-
-    @cached_property
-    def _bound(self) -> OpenTransactions:
-        return OpenTransactions(self.store.in_transaction, self._wake)
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -269,6 +266,7 @@ class Client:
             if self._users == 0:
                 await self.store.open()
                 self._loop = asyncio.get_running_loop()
+                self._bound = OpenTransactions(self.store.in_transaction, self._wake)
             self._users += 1
         return self
 
@@ -283,18 +281,19 @@ class Client:
         async with self._lock:
             if self._users > 0:
                 self._users -= 1
-                if self._users == 0:
-                    self._loop = None
+                if self._users == 0 and self._bound is not None:
                     self._bound.close()
+                    self._loop = self._bound = None
                     await self.store.close(immediate=immediate)
 
-    def _check_open(self) -> None:
-        if self._loop is None:
+    def _check_open(self) -> OpenTransactions:
+        if self._bound is None:
             msg = "the client is not open: use `async with client:` or `await client.open()`"
             raise RuntimeError(msg)
         if asyncio.get_running_loop() is not self._loop:
             msg = "bind() works only on the event loop that opened the client"
             raise RuntimeError(msg)
+        return self._bound
 
     async def __aenter__(self) -> Self:
         return await self.open()

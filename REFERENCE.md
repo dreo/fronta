@@ -240,8 +240,8 @@ A sleeping worker starts a task some milliseconds after the commit, or after its
   of a type wake up for this time and one gets the task. If such times follow each other closely, the
   workers that got nothing look less often, at least five times per second.
 - **A lost hint costs at most about a second.** After each wake-up a worker looks again after 50, 100,
-  200 and 400 ms, and then once per second. It also looks when its listener has a connection again. A
-  claim that found something busy looks again after 10 ms.
+  200 and 400 ms, and then at least once per second. It also looks when its listener has a connection
+  again. A claim that found something busy looks again after 10 ms.
 
 ### Handler context
 
@@ -951,8 +951,14 @@ in ascending task-id order.
 
 All hints of a client share one connection, opened for the first one. Only hints use asynchronous
 commit; task transitions and feed acknowledgements stay durable. Without an answer for five seconds
-the sender connects again, with a pause of 0.1–1 s between two tries; a graceful close allows five
-seconds to send what waits, an immediate close discards it.
+the sender connects again; a graceful close allows five seconds to send what waits, an immediate
+close discards it.
+
+After a lost or refused connection, the listener, the sender and each pool of a client wait before
+each new try: 0.1 s, then twice as long each time, up to 1 s, minus up to 20%. A new connection must
+answer a query before others can follow without a pause, and the pause starts from 0.1 s again only
+after ten seconds without a failure. So a server or a proxy that accepts connections and closes them
+at once gets at most about one new connection per second from each of them.
 
 [Benchmark results](benchmarks/RESULTS.md) record measured capacity and fault recovery;
 [replay instructions](benchmarks/README.md) describe the workloads.

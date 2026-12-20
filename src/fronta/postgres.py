@@ -53,6 +53,7 @@ from fronta.model import (
     TaskTypeRow,
     Waiting,
 )
+from fronta.pace import Pace
 from fronta.silence import Connection
 
 if TYPE_CHECKING:
@@ -83,7 +84,6 @@ _INSERT_ROWS = 1_000
 _INSERT_BYTES = 4 * MIB
 """Of the inputs in one statement, as JSON in UTF-8; a larger input has its own."""
 
-_LISTEN_RETRY_S = 1.0
 _LISTEN_CHECK_S = 10.0
 """A connection that fell silent hears nothing more, so the listener asks for an answer."""
 _BACKFILL_CHUNK = 5_000
@@ -640,14 +640,15 @@ class PostgresStore:
             max_size=max_size,
             open=False,
             timeout=self.settings.connect_timeout_s,
-            # The pause between two tries doubles until this time is over, then the next user starts
-            # a new series. With the default (5 min), an outage of 20 s ends a lease of 30 s.
-            reconnect_timeout=self.settings.connect_timeout_s,
-            kwargs=kwargs,
+            # No pauses of the pool itself: they grow to minutes. `Pace` gives them, and the check
+            # begins the next try.
+            reconnect_timeout=0,
+            reconnect_failed=AsyncConnectionPool.check,
+            kwargs={**kwargs, "pace": Pace()},
         )
 
-    async def _connect(self, name: str) -> Connection:
-        conn = await Connection.connect(self._dsn, **self._connection_kwargs(name))
+    async def _connect(self, name: str, pace: Pace | None = None) -> Connection:
+        conn = await Connection.connect(self._dsn, pace=pace, **self._connection_kwargs(name))
         conn.answer_limit_s = self._answer_limit_s
         return conn
 
@@ -770,9 +771,10 @@ class PostgresStore:
 
     async def listen(self, on_hint: Callable[[Hint], None]) -> None:
         listen = sql.SQL("LISTEN {}").format(sql.Identifier(CHANNEL))
+        pace = Pace()
         while True:
             try:
-                async with await self._connect("fronta-listener") as conn:
+                async with await self._connect("fronta-listener", pace) as conn:
                     conn.answer_limit_s = self.settings.connect_timeout_s
                     await conn.execute(listen)
                     log.info("listening for notifications")
@@ -783,7 +785,7 @@ class PostgresStore:
                         await conn.execute("SELECT 1")
             except (psycopg.Error, OSError) as exc:
                 log.warning("listener lost the connection (%s); reconnecting", exc)
-                await asyncio.sleep(_LISTEN_RETRY_S)
+                pace.failed()
 
     # ------------------------------------------------------------------ tasks
 

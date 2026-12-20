@@ -103,6 +103,11 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - A handler never starts with an old lease or after a shutdown signal. Before, it could start after
   its task had already failed, when another handler had blocked the event loop.
 - A task whose claim was answered late no longer ends as `worker_lost` without a start.
+- If PostgreSQL or a proxy accepted each connection and closed it at once, a client connected again for
+  each call, up to 200 times per second in one process. Some processes could use all local ports of the
+  host. Now the listener, the sender of hints and each pool try about once per second.
+- After such an outage a free worker could wait 10 s before it looked for tasks again. Now it looks
+  within about one second.
 - A database connection that falls silent without an end no longer hangs a worker, which then claimed
   nothing more, a call of the client, the begin or the end of a `client.transaction()` block,
   `subscribe()` or its consumer. After `FRONTA_CONNECT_TIMEOUT_S` plus `FRONTA_STATEMENT_TIMEOUT_S`

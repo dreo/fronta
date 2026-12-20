@@ -62,7 +62,7 @@ EXIT_LOOP_FAILED = 71
 of an unexpected error: the worker shut down in order and leaves the restart to its supervisor."""
 
 _TRANSITION_RETRY_S = 1.0
-_TRANSITION_RETRY_MAX_S = 10.0
+_TRANSITION_RETRY_MAX_S = 1.0
 _WATCHDOG_TICK_S = 0.5
 _BUSY_RETRY_S = 0.01
 """Another worker held a limit for the few milliseconds of its claim."""
@@ -492,6 +492,7 @@ class Worker[StateT]:
         self._completions = _Completions(self._write_completions)
         self._wake = asyncio.Event()
         self._renew_now = asyncio.Event()
+        self._repeat_now = asyncio.Event()  # `_repeat_writes()` sets it and puts a new one here
         self._stopping = asyncio.Event()
         self.started = asyncio.Event()
         self._immediate = asyncio.Event()
@@ -511,6 +512,7 @@ class Worker[StateT]:
         self._signals += 1
         if self._signals > 1:
             self._immediate.set()
+            self._repeat_writes()
         log.info("shutdown requested (%s)", "immediate" if self._immediate.is_set() else "graceful")
         self._stopping.set()
         self._wake.set()
@@ -647,6 +649,7 @@ class Worker[StateT]:
             # them like an immediate shutdown before the resources they need go away.
             self._stopping.set()
             self._immediate.set()
+            self._repeat_writes()
             self._wake.set()
             await self._drain()
             raise
@@ -761,7 +764,7 @@ class Worker[StateT]:
                 continue
             if self._stopping.is_set():
                 return
-            pause = (_BUSY_RETRY_S if claim.again else delay) * random.uniform(0.8, 1.2)  # noqa: S311
+            pause = (_BUSY_RETRY_S if claim.again else delay) * random.uniform(0.8, 1)  # noqa: S311
             exact = False
             if free > 0 and not claim.again:
                 due = await self._next_wake(types, looked)
@@ -834,7 +837,7 @@ class Worker[StateT]:
         A task that is missing in the answer has another owner now: the reaper acted while the
         database was unreachable. Any other error is a bug and is logged, not retried. `abort`
         (an immediate shutdown) permits only one try and cuts a retry sleep short; cancellation ends
-        it at once.
+        it at once. When the listener has its connection back, the next try comes at once.
         """
         store = self.client.store
         delay = _TRANSITION_RETRY_S
@@ -844,8 +847,9 @@ class Worker[StateT]:
                     applied = await op(tx)
             except store.TEMPORARY_ERRORS as exc:
                 log.warning("%s failed (%s); retrying in %.0fs", what, exc, delay)
+                wake = abort if abort is not None and abort.is_set() else self._repeat_now
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for((abort or asyncio.Event()).wait(), delay)
+                    await asyncio.wait_for(wake.wait(), delay)
                 if abort is not None and abort.is_set():
                     log.error("%s abandoned by an immediate shutdown", what)
                     return None
@@ -856,6 +860,10 @@ class Worker[StateT]:
             else:
                 self.client._announce(applied)
                 return applied
+
+    def _repeat_writes(self) -> None:
+        self._repeat_now.set()
+        self._repeat_now = asyncio.Event()
 
     def _start_attempt(self, attempt: Attempt) -> None:
         self.attempts[attempt.lease] = attempt
@@ -893,6 +901,8 @@ class Worker[StateT]:
             self.request_shutdown()
 
     def _on_hint(self, hint: Hint) -> None:
+        if hint.kind == "missed":
+            self._repeat_writes()
         if (
             hint.kind == "missed"
             or (hint.kind == "task" and hint.value in self.definitions)
