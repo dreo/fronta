@@ -476,27 +476,45 @@ class Report:
 
 
 async with client.run(Report(), "monday") as run:  # opens the run, or creates it
-    run.state["left"] = 1
-    await run.enqueue(page, Page(url=url), retries=2)
+    if not run.state:
+        run.state["left"] = 1
+        await run.enqueue(page, Page(url=url), retries=2)
 
 Worker(client, [page], workflows=[Report()])
 ```
 
 A workflow is an object of your class with `async def on_events(self, run, events)`. Fronta stores the
 name of the class; `name = "report"` in the class replaces it, so that you can rename the class while it
-has open runs. A run is known by the workflow and an id of yours (1 to 1024 bytes).
+has open runs. A run is known by the workflow and an id of yours (1 to 1024 bytes). Without
+`if not run.state:`, a program that starts twice, or repeats `client.run` after a lost connection, adds the
+tasks twice.
 
 ### The block and `on_events`
 
 Both work on a locked run in one transaction: `run.state`, new tasks, retries and a cancellation commit
 together when the block or the method ends, or not at all.
 
-- `client.run(workflow, id)` creates the run if there is none, so opening one just to look also creates
-  it. Who opens a run that is in use waits for it; `TimeoutError` comes after `statement_timeout_s`. Keep
-  the block short, and do not open the same run inside it again: the second one waits for the first.
+- `client.run(workflow, id)` creates the run if there is none. To look at one, use
+  `await client.list_runs(workflow="Report", id="monday")`: a list with its row, or an empty one. That
+  locks nothing and creates nothing.
+- Who opens a run that is in use waits for it; `TimeoutError` comes after `statement_timeout_s`. Keep the
+  block short, and do not open the same run inside it again: the second one waits for the first.
 - `tx.run(workflow, id)` does the same in a `client.transaction()`, or with `client.bind(conn)` in a
   transaction of yours. An error in the block undoes only the block. The run stays locked until the
   transaction ends.
+- `run.conn` is the connection of this transaction, for your own SQL. It commits with the run, so each
+  event has one row in this ledger, also after errors and crashes:
+
+  ```python
+  async def on_events(self, run, events):
+      for e in events:
+          await run.conn.execute("INSERT INTO ledger VALUES (%s, %s)", (run.id, e.id))
+  ```
+
+  Do not commit or roll back yourself. An error in your SQL undoes the whole call, also if you catch it,
+  except inside `async with run.conn.transaction():`. `client.bind(run.conn).run(other, id)` opens a
+  second run in the same transaction: always open them in the same order, or two calls can wait for each
+  other until PostgreSQL ends one with an error.
 - `run.state` is a `dict` of JSON values, at most `run_state_cap` bytes (`StateTooLarge`). Keep ids and
   counters in it, not results: those are in the tasks.
 - `await run.enqueue(task, input, ...)` has the options of `client.enqueue`. If the `key` belongs to an
@@ -509,8 +527,9 @@ together when the block or the method ends, or not at all.
   without further retries. The delay begins with the call. It returns False if the task already runs
   again, or has ended again since this event; an event of this task that `on_events` has not seen is void. A
   task that has succeeded raises `NotRequeueable`; one that is not of this run, or was deleted after
-  `retention_s`, raises `TaskNotFound`. Only the workflow can do it: `client.requeue` refuses tasks of
-  a run.
+  `retention_s`, raises `TaskNotFound`. If somebody can ask for a retry after weeks, catch that and add a
+  new task with `run.enqueue`; keep what its input needs in `run.state`. Only the workflow can retry:
+  `client.requeue` refuses tasks of a run.
 - `await run.cancel()` cancels all open tasks and closes the run for good: `on_events` is not called
   any more, and new tasks and retries raise `RunClosed`. Running handlers are asked to stop, like after
   `client.cancel`. `run.cancelled` says if it was done.
@@ -522,10 +541,22 @@ together when the block or the method ends, or not at all.
 
 ```python
 async def decide_start(self, run, task):
-    if maintenance.until:
-        return fronta.RunAt(maintenance.until)
-    if run.state["spent"] > BUDGET:
-        return fronta.Stop("the budget is used up")
+    cur = await run.conn.execute("SELECT until FROM maintenance WHERE until > now()")
+    if window := await cur.fetchone():
+        return RunAt(window[0])
+    held, spent = run.state["held"], run.state["spent"]  # held: task id -> its reserved cost
+    if spent + MOST > BUDGET:
+        return Stop("the budget is used up")
+    if str(task.id) not in held and spent + MOST * (len(held) + 1) > BUDGET:
+        return RunAt(datetime.now(UTC) + timedelta(seconds=1))  # wait for the costs of the others
+    held[str(task.id)] = MOST
+
+
+async def on_events(self, run, events):
+    for e in events:
+        run.state["held"].pop(str(e.id), None)
+        if e.state == "succeeded":
+            run.state["spent"] += e.result["cost"]
 ```
 
 If the class has this method, a worker calls it before each start of a task of its runs, also before
@@ -540,7 +571,9 @@ each retry. `task` is the row, as from `get_task`; `task.attempt` counts the sta
   run are one transaction, one after the other, so they can count each other. It commits before the
   first handler starts.
 - **It can be asked more than once for one start**, if the worker dies, shuts down or loses its lease
-  after the answer. So a counter in `run.state` counts questions. To count starts, use the events.
+  after the answer, and before each retry of the engine. So a counter in `run.state` counts questions.
+  Reserve for each task id, as above: a second question for the same task changes nothing, and the tasks
+  that run at the same time cannot pass the budget together.
 - An error, a wrong return value or more than `workflow_timeout_s` undoes the call. Then the worker asks
   for each of these tasks alone. The bad one waits 10 s, with the error in its row, and is asked again;
   it never starts without an answer. A shutdown undoes a call that is not ready after `grace_s`.
@@ -561,7 +594,16 @@ each retry. `task` is the row, as from `get_task`; `task.attempt` counts the sta
 
 A task that has `succeeded`, or is `failed` or `cancelled` for good, is one `RunEvent`: `id`, `type`,
 `state`, `reason`, `attempt`, `finished_at`, `input`, `result`, `error`. Attempts that the engine repeats
-(`retries=`) are no events.
+(`retries=`) are no events. `error` depends on the `reason`:
+
+| `reason` | `error` |
+|---|---|
+| `error`, `non_retryable`, `invalid_input`, `invalid_result` | `type`, `message` and, from a handler, `traceback`. `type` is the name of the exception class, without its module and base classes; for a program it is `ProcessFailed` or `SandboxError` |
+| `timeout`, `worker_lost`, `shutdown`, `stopped` | only `message` |
+| `cancelled` | None, or the error of an attempt before |
+
+So a rule for each kind of failure starts with
+`kind = e.error["type"] if e.reason == "error" else e.reason`.
 
 - One delivery brings up to 256 events or 1 MiB of one run, in the order in which they came up. A run
   has one delivery at a time; a worker works on up to `workflow_concurrency` runs at once and takes
@@ -579,7 +621,7 @@ A task that has `succeeded`, or is `failed` or `cancelled` for good, is one `Run
 
 An error in `on_events`, or a state that cannot be stored, undoes the delivery. The same events come
 again after 0.5 s, 1 s, 2 s and so on, at most 60 s. Other runs go on. The log has the error, and
-`await client.list_runs(workflow=, before=, limit=50)` returns it with the `key`, `state`,
+`await client.list_runs(workflow=, id=, before=, limit=50)` returns it with the `key`, `state`,
 `cancelled_at`, `failures`, `not_before` and the times of each run, newest first. `workflows` of `stats()`
 has one entry for each workflow with undelivered events, errors, or due tasks that wait for `decide_start`:
 `workflow`, `events`, `oldest_event_age_s`, `failing_runs`, `last_error`, `queued_due` and

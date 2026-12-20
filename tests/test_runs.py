@@ -29,6 +29,7 @@ from fronta import (
 )
 from fronta.config import Settings
 from tests.conftest import FAST, wait_until
+from tests.workers import In, Ledger, sleep_task
 
 
 class Job(BaseModel):
@@ -242,6 +243,52 @@ async def test_a_run_in_a_transaction_of_the_application(client, dsn, autocommit
             await run.enqueue(job_task, Job())
         await own.commit()
     assert [r.key for r in await client.list_runs()] == (["b", "a"] if autocommit else ["b"])
+
+
+async def test_own_sql_commits_with_the_run(client, conn, run_worker, subprocess_worker):
+    """`run.conn`: one row for each event, also after a kill and an error behind the write."""
+    await conn.execute("DROP TABLE IF EXISTS ledger")
+    await conn.execute("CREATE TABLE ledger (run text, task bigint)")
+    ids = []
+    async with client.run(Ledger(), "a") as run:
+        for n in range(3):
+            ids.append(await run.enqueue(sleep_task, In(n=n)))
+    with pytest.raises(RuntimeError, match="not open"):
+        _ = run.conn
+    victim = subprocess_worker("tests.subworkers:ledger_worker")
+
+    async def written() -> bool:
+        query = (
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
+            " AND state = 'idle in transaction' AND query LIKE 'INSERT INTO ledger%'"
+        )
+        return await count(conn, query) == 1
+
+    await wait_until(written, timeout=20)
+    victim.kill()
+    victim.wait(timeout=10)
+    assert await count(conn, "SELECT count(*) FROM ledger") == 0
+    workflow = Ledger(errors=1)
+    async with run_worker(Worker(client, [sleep_task], workflows=[workflow])):
+
+        async def seen() -> bool:
+            return (await state_of(client, workflow, "a")).get("seen") == 3
+
+        await wait_until(seen, timeout=20)
+    assert workflow.errors == 0
+    rows = await (await conn.execute("SELECT run, task FROM ledger ORDER BY task")).fetchall()
+    assert rows == [("a", task_id) for task_id in ids]
+
+    async def wrong() -> None:
+        async with client.run(workflow, "b") as run:
+            run.state["seen"] = 1
+            await run.conn.execute("INSERT INTO ledgers VALUES (1)")
+
+    with pytest.raises(psycopg.errors.UndefinedTable):
+        await wrong()
+    async with client.transaction() as tx, tx.run(workflow, "c") as run:
+        assert run.conn is tx.conn
+    assert [r.key for r in await client.list_runs()] == ["c", "a"]
 
 
 async def test_the_key_of_a_foreign_task_is_an_error(client):
@@ -832,3 +879,16 @@ async def test_runs_are_listed_newest_first(client):
     assert [r.key for r in newest] == ["4", "3"]
     assert [r.key for r in await client.list_runs(before=newest[-1].id)] == ["2", "1", "0"]
     assert [r.key for r in await client.list_runs(workflow="Other", limit=2)] == ["4", "2"]
+
+
+async def test_one_run_is_read_without_a_lock(client, conn):
+    async with client.run(Recorder(), "a") as run:
+        run.state["x"] = 1
+    async with client.run(Recorder(), "a") as run:
+        run.state["x"] = 2
+        (row,) = await client.list_runs(workflow="Recorder", id="a")
+        assert (row.key, row.state) == ("a", {"x": 1})
+    assert await client.list_runs(workflow="Recorder", id="b") == []
+    assert await client.list_runs(workflow="Other", id="a") == []
+    assert [r.state for r in await client.list_runs(id="a")] == [{"x": 2}]
+    assert await count(conn, "SELECT count(*) FROM fronta.runs") == 1

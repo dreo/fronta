@@ -148,13 +148,18 @@ class PostgresRuns:
         self,
         conn: Conn,
         workflow: str | None,
+        key: str | None,
         before: int | None,
         limit: int,
     ) -> list[RunRow]:
-        params = {"workflow": workflow, "before": before, "limit": limit}
+        params = {"workflow": workflow, "key": key, "before": before, "limit": limit}
         conditions = [
             sql.SQL(text)
-            for text, value in (("workflow = %(workflow)s", workflow), ("id < %(before)s", before))
+            for text, value in (
+                ("workflow = %(workflow)s", workflow),
+                ("key = %(key)s", key),
+                ("id < %(before)s", before),
+            )
             if value is not None
         ]
         where = sql.SQL("WHERE {}").format(sql.SQL(" AND ").join(conditions))

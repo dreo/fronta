@@ -117,6 +117,15 @@ class Run:
         self._stored_state = codec.encode(row.state)
         self._ended = False
 
+    @property
+    def conn(self) -> Any:  # noqa: ANN401  # as `Transaction.conn`
+        """The connection of this transaction, for your own SQL: it commits with the run, or not.
+
+        Do not commit or roll back yourself. An error in your SQL undoes the whole call.
+        """
+        self._check_active()
+        return self._tx.conn
+
     async def enqueue[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
         self,
         task: TaskDefinition[I, Any],

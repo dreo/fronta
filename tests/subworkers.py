@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from fronta import Client, Worker
 from tests.workers import (
+    Ledger,
     blocker_task,
     echo_proc,
     lifespan,
@@ -24,3 +25,4 @@ blocker_worker = Worker(client, [blocker_task])
 e2e_worker = Worker(client, [sleep_task, progress_task, state_task], lifespan=lifespan)
 e2e_process_worker = Worker(client, [echo_proc])
 limited_worker = Worker(client, [limited_program])
+ledger_worker = Worker(client, [sleep_task], workflows=[Ledger(pause_s=60)])

@@ -42,7 +42,7 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   `list_tasks`, events, REST, MCP, the dashboard and the column `fronta.tasks.reason`.
 - Workflow runs: `client.run(workflow, id)` opens a run with a small JSON state, and `on_events` of your
   class gets each task of the run once it has finished. The state, new tasks, `run.retry` and
-  `run.cancel` commit together with the events. `Worker(..., workflows=[...])`, `client.list_runs()`,
+  `run.cancel` commit together with the events, and so does your own SQL on `run.conn`. `Worker(..., workflows=[...])`, `client.list_runs()`,
   `workflows` in `stats()`, and the settings `FRONTA_WORKFLOW_CONCURRENCY`, `FRONTA_WORKFLOW_TIMEOUT_S`,
   `FRONTA_RUN_STATE_CAP` and `FRONTA_RUN_RETENTION_S`. [Rules](REFERENCE.md#workflow-runs).
 - `decide_start` of a workflow decides about each start of its tasks: start, `RunAt(time)` or

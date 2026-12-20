@@ -309,7 +309,7 @@ class Store[TxT](Protocol):
         """
 
     async def list_runs(
-        self, tx: TxT, workflow: str | None, before: int | None, limit: int
+        self, tx: TxT, workflow: str | None, key: str | None, before: int | None, limit: int
     ) -> list[RunRow]:
         """Newest first, keyset by id."""
 
