@@ -84,7 +84,7 @@ def number(value: str | float) -> float:
 @click.group()
 @click.version_option(package_name="fronta")
 def main() -> None:
-    """Fronta: distributed task processing on PostgreSQL."""
+    """Fronta: a task queue on PostgreSQL or SQLite."""
 
 
 @main.group()

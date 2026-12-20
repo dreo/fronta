@@ -1,4 +1,4 @@
-"""Fronta: distributed task processing on PostgreSQL with sandboxed process execution."""
+"""Fronta: a task queue on PostgreSQL or SQLite, for asyncio functions and sandboxed programs."""
 
 from importlib.metadata import version
 
