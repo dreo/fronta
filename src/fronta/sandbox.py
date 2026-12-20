@@ -380,9 +380,13 @@ def _memory_file(data: bytes) -> int:
     if fd < 0:
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err))
-    with open(fd, "wb", closefd=False) as file:
-        file.write(data)
-    os.lseek(fd, 0, os.SEEK_SET)
+    try:
+        with open(fd, "wb", closefd=False) as file:
+            file.write(data)
+        os.lseek(fd, 0, os.SEEK_SET)
+    except BaseException:
+        os.close(fd)
+        raise
     return fd
 
 
