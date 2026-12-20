@@ -152,8 +152,9 @@ class CodeTransaction(Open):
                 raise RuntimeError(msg)
             if not self._has_begun:
                 self._connection = await self._begin()
-                self._has_begun = self.is_void = True  # until we know better
+                self._has_ended = True  # until the check has an answer
                 self.is_void = not await self._connection.call(self._is_current)
+                self._has_begun, self._has_ended = True, False
         if self.is_void:
             raise RunChanged
 
@@ -232,15 +233,16 @@ class SqliteRuns:
                 try:
                     yield tx
                 finally:
-                    await tx.end()
+                    await finish_cleanup(tx.end())
                 hold.reschedule(None)  # nobody should have to doubt if the commit has happened
         except Exception as exc:
             if tx.is_void:
                 raise RunChanged from exc
             if hold.expired():
                 msg = (
-                    f"the workflow code had the write lock of SQLite for over {hold_s:g} s (a third"
-                    " of `lease_s`), and everybody else waited: write as late as possible"
+                    f"workflow code had the write lock of SQLite for over {hold_s:g} s (a third of"
+                    " `lease_s`). It gets the lock with its first write, or at its begin if others"
+                    f" have changed the run during each of its last {_VAIN_CALLS} calls"
                 )
                 raise TimeoutError(msg) from exc
             raise
@@ -316,7 +318,10 @@ class SqliteRuns:
                 await tx.begin()
         query = f"SELECT {_COLUMNS} FROM fronta_runs WHERE id = ?"  # noqa: S608  # our own names
         row = await tx.read(lambda db: db.execute(query, (run_id,)).fetchone())
-        if row is None:
+        if row is None:  # purged in this moment
+            if isinstance(tx, CodeTransaction) and tx.lock is not None:
+                tx.lock.release()
+                tx.lock = None
             return None
         run = _run(row)
         if isinstance(tx, CodeTransaction):
