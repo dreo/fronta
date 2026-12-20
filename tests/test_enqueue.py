@@ -56,8 +56,8 @@ async def test_enqueue_stores_the_json_input_and_the_options(client, conn):
 async def test_a_task_has_no_retries_unless_the_caller_asks(client, conn):
     await publish(client, conn, sleep_task)
     assert (await client.get_task(await client.enqueue(sleep_task, In()))).max_attempts == 1
-    async with client.store.short() as tx:
-        bound = await client.bind(tx).enqueue(sleep_task, In(), retries=2)
+    async with client.transaction() as tx:
+        bound = await tx.enqueue(sleep_task, In(), retries=2)
     assert (await client.get_task(bound)).max_attempts == 3
 
 
@@ -111,6 +111,7 @@ async def test_future_run_at_is_not_claimed_before_it_is_due(client, settings, r
     assert row.started_at >= soon - timedelta(milliseconds=50)
 
 
+@pytest.mark.postgres
 async def test_bind_joins_the_callers_transaction_and_never_commits_it(client, conn, dsn):
     await publish(client, conn, sleep_task)
     async with await psycopg.AsyncConnection.connect(dsn) as caller:
@@ -127,6 +128,7 @@ async def test_bind_joins_the_callers_transaction_and_never_commits_it(client, c
     assert (await client.get_task(task_id)).state is State.QUEUED
 
 
+@pytest.mark.postgres
 async def test_wake_notification_fires_at_the_callers_commit_with_the_type(client, conn, dsn):
     await publish(client, conn, sleep_task)
     async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as listener:
@@ -218,6 +220,7 @@ async def test_priority_and_key_bounds_are_enforced_before_the_insert(client, co
     assert (await cur.fetchone())[0] == 3
 
 
+@pytest.mark.postgres
 async def test_bind_needs_no_dsn_and_no_open_client(client, conn, monkeypatch):
     monkeypatch.delenv("FRONTA_DSN", raising=False)
     await publish(client, conn, sleep_task)
@@ -250,6 +253,7 @@ async def test_the_client_of_a_handler_uses_the_workers_own_caps(client, dsn, ru
     assert (await client.get_task(big)).state is not State.FAILED
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("factory", [dict_row, namedtuple_row])
 @pytest.mark.parametrize("autocommit", [True, False])
 async def test_enqueue_accepts_any_row_factory_of_the_caller(

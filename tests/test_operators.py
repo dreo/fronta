@@ -110,6 +110,7 @@ async def test_a_paused_tag_holds_a_type_that_a_worker_publishes_later(client, r
         await wait_until(lambda: succeeded(held), timeout=2)
 
 
+@pytest.mark.postgres
 async def test_a_pause_waits_for_a_claim_that_has_begun(client, conn, dsn):
     await client.store.publish_types(conn, [sleep_task.spec])
     await client.enqueue(sleep_task, In())
@@ -123,6 +124,7 @@ async def test_a_pause_waits_for_a_claim_that_has_begun(client, conn, dsn):
         await asyncio.wait_for(pausing, 5)
 
 
+@pytest.mark.postgres
 async def test_a_pause_finds_a_type_that_is_just_being_published(client, conn, dsn):
     spec = replace(sleep_task.spec, tags=("external",))
     async with await psycopg.AsyncConnection.connect(dsn) as publishing:
@@ -135,6 +137,7 @@ async def test_a_pause_finds_a_type_that_is_just_being_published(client, conn, d
     assert (await client.store.get_task_type(conn, "sleep")).paused
 
 
+@pytest.mark.postgres
 async def test_a_resume_respects_a_pause_of_the_same_moment(client, conn, dsn):
     await client.store.publish_types(conn, [replace(sleep_task.spec, tags=("external",))])
     await client.pause(tag="external")
@@ -195,6 +198,7 @@ async def test_an_operator_sets_limits_and_pauses_with_the_cli(client, conn, dsn
         assert (code, "Error: " in text) == (2, True), text
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("terminal", [State.FAILED, State.CANCELLED])
 async def test_requeue_starts_once_more_and_emits_a_new_transition(
     client, conn, run_worker, terminal
@@ -252,6 +256,7 @@ async def test_requeue_refuses_a_running_task(client, conn):
     assert row.token == rows[0].token
 
 
+@pytest.mark.postgres
 async def test_stats_match_seeded_tasks_and_subscription_backlog(client, conn):
     await client.store.publish_types(conn, [sleep_task.spec])
     async with client.subscribe("stats", states=[State.QUEUED]):

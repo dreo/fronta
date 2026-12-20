@@ -10,7 +10,6 @@ import time
 from collections import Counter
 from typing import Any
 
-import psycopg
 import pytest
 
 from fronta import Reason, Sandbox, State, Worker, process_task, sandbox, task
@@ -50,7 +49,7 @@ async def test_graceful_signal_finishes_quick_attempts_and_stops_the_rest(
     failed = await client.get_task(once)  # its handler ran: without retries it never starts again
     assert (failed.state, failed.reason, failed.attempt) == (State.FAILED, Reason.SHUTDOWN, 1)
     cur = await conn.execute("SELECT run_at <= now() FROM fronta.tasks WHERE id = %s", (slow,))
-    assert (await cur.fetchone())[0] is True
+    assert (await cur.fetchone())[0]
     # Nothing was claimed after the signal: the task stays queued.
     time.sleep(1.0)
     assert (await client.get_task(slow)).state is State.QUEUED
@@ -116,7 +115,7 @@ async def test_blocked_event_loop_trips_the_watchdog(client, conn, settings, sub
     cur = await conn.execute(
         "SELECT lease_until < now() + interval '2 s' FROM fronta.tasks WHERE id = %s", (blocker,)
     )
-    assert (await cur.fetchone())[0] is True
+    assert (await cur.fetchone())[0]
 
 
 async def test_a_claim_that_lands_after_the_shutdown_signal_is_released_not_started(
@@ -163,7 +162,7 @@ async def test_graceful_shutdown_waits_for_an_unresolved_final_transition(
         gate["calls"] += 1
         if not gate["open"]:
             msg = "simulated outage"
-            raise psycopg.OperationalError(msg)
+            raise client.store.TEMPORARY_ERRORS[0](msg)
         return await original(*args, **kwargs)
 
     monkeypatch.setattr(client.store, "complete", gated)
@@ -188,7 +187,7 @@ async def test_graceful_shutdown_waits_for_an_unresolved_final_transition(
 async def test_a_second_signal_abandons_an_unresolved_transition(client, monkeypatch, caplog):
     async def down(*_args, **_kwargs):
         msg = "simulated outage"
-        raise psycopg.OperationalError(msg)
+        raise client.store.TEMPORARY_ERRORS[0](msg)
 
     monkeypatch.setattr(client.store, "complete", down)
     monkeypatch.setattr(worker_module, "_TRANSITION_RETRY_S", 0.1)
@@ -267,7 +266,7 @@ async def test_a_second_signal_during_phase_two_settles_every_controller_before_
 
     async def down(*_args, **_kwargs):
         msg = "simulated outage"
-        raise psycopg.OperationalError(msg)
+        raise client.store.TEMPORARY_ERRORS[0](msg)
 
     monkeypatch.setattr(client.store, "complete", down)
     monkeypatch.setattr(worker_module, "_TRANSITION_RETRY_S", 0.1)
@@ -313,7 +312,7 @@ async def test_the_release_of_an_unstarted_claim_retries_through_an_outage(
         if outage["left"] > 0:
             outage["left"] -= 1
             msg = "simulated outage"
-            raise psycopg.OperationalError(msg)
+            raise client.store.TEMPORARY_ERRORS[0](msg)
         return await original_release(*args, **kwargs)
 
     monkeypatch.setattr(client.store, "claim", claim_then_stop)
@@ -359,7 +358,7 @@ async def test_a_second_signal_during_phase_two_settles_a_process_runner_and_its
 
     async def down(*_args, **_kwargs):
         msg = "simulated outage"
-        raise psycopg.OperationalError(msg)
+        raise client.store.TEMPORARY_ERRORS[0](msg)
 
     monkeypatch.setattr(client.store, "complete", down)
     monkeypatch.setattr(worker_module, "_TRANSITION_RETRY_S", 0.1)
@@ -410,7 +409,7 @@ async def test_an_immediate_shutdown_cuts_a_stuck_unstarted_release_short(
 
     async def down(*_args, **_kwargs):
         msg = "simulated outage"
-        raise psycopg.OperationalError(msg)
+        raise client.store.TEMPORARY_ERRORS[0](msg)
 
     monkeypatch.setattr(client.store, "claim", claim_then_stop_twice)
     monkeypatch.setattr(client.store, "complete", down)

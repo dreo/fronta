@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import psycopg
+import pytest
 from pydantic import BaseModel
 
 from fronta import Client, Context, NonRetryableError, Reason, State, Worker, task
@@ -167,6 +168,7 @@ async def check(conn, jobs, starts: Path, requeued: set[int]) -> None:
                 assert after[2] == Reason.WORKER_LOST, history
 
 
+@pytest.mark.postgres
 async def test_no_stop_starts_a_task_more_often_than_allowed(client, conn, settings, tmp_path):
     rng = random.Random(4)  # noqa: S311  # repeatable choices; the timing is not
     starts = tmp_path / "starts"

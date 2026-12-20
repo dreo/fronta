@@ -1,6 +1,7 @@
 """Deterministic interleavings at the store level: the first committed transition wins."""
 
 import asyncio
+import time
 from uuid import uuid4
 
 import psycopg
@@ -143,6 +144,7 @@ async def test_reap_exhausting_the_budget_fails_the_task(client, conn):
     assert final.reason is Reason.WORKER_LOST
 
 
+@pytest.mark.postgres
 async def test_two_concurrent_reapers_end_each_attempt_once(client, conn, dsn):
     rows = await setup(client, conn, 30)
     await expire(conn, *(r.id for r in rows))
@@ -167,20 +169,19 @@ async def test_two_concurrent_reapers_end_each_attempt_once(client, conn, dsn):
 async def test_retry_delay_doubles_up_to_an_hour(client, conn, attempt, nominal):
     rows = await setup(client, conn, 20, retries=1000)
     await conn.execute("UPDATE fronta.tasks SET attempt = %s", (attempt,))
-    # PostgreSQL's now() is fixed at the outer transaction start, so sequential test work cannot
-    # erode the earliest delay before it is measured on a busy runner.
-    async with conn.transaction():
-        for row in rows:
-            assert await settle(client, conn, row, Reason.ERROR, "{}") is State.QUEUED
-        cur = await conn.execute(
-            "SELECT extract(epoch FROM run_at - now()) FROM fronta.tasks WHERE state = 'queued'"
-        )
-        delays = [float(r[0]) for r in await cur.fetchall()]
-    assert len(delays) == 20
-    assert all(nominal / 2 <= d <= nominal for d in delays)
+    delays = []
+    for row in rows:
+        before = time.time()
+        assert await settle(client, conn, row, Reason.ERROR, "{}") is State.QUEUED
+        after = time.time()
+        run_at = (await client.get_task(row.id)).run_at.timestamp()
+        assert run_at >= before + nominal / 2
+        assert run_at <= after + nominal
+        delays.append(run_at - before)
     assert len({round(d, 3) for d in delays}) > 1  # jitter is real
 
 
+@pytest.mark.postgres
 async def test_only_applied_transitions_publish_feed_rows(client, conn):
     async with client.subscribe("ordering", states=list(State)):
         (row,) = await setup(client, conn)

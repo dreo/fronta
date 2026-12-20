@@ -1,8 +1,11 @@
 """Test infrastructure.
 
-Database tests need `FRONTA_TEST_DSN`, a maintenance DSN: the session creates its own database
+Each test that uses the database runs on both stores: the fixture `dsn` has two values. A test of
+SQL plans, NOTIFY, sockets or row locks has the marker `postgres` and runs only there.
+
+Tests on PostgreSQL need `FRONTA_TEST_DSN`, a maintenance DSN: the session creates its own database
 (`fronta_test_<random>`), applies the schema, truncates the tables before every test, and drops the
-database at the end. Nothing outside that database is ever touched. Without the DSN the database
+database at the end. Nothing outside that database is ever touched. Without the DSN these
 tests are skipped with a reason; under `CI` they fail instead.
 """
 
@@ -28,6 +31,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from fronta import Client, Reason, Settings, State, Worker, sandbox
 from fronta.model import Completion
+from tests import sqlite_conn
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -73,9 +77,21 @@ def test_dsn() -> Iterator[str]:
             conn.execute(f'DROP DATABASE "{name}" WITH (FORCE)')
 
 
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    if "dsn" in metafunc.fixturenames:
+        only = metafunc.definition.get_closest_marker("postgres")
+        stores = ["postgres"] if only else ["postgres", "sqlite"]
+        metafunc.parametrize("dsn", stores, indirect=True)
+
+
 @pytest.fixture
-def dsn(test_dsn: str) -> str:
-    """The test database with empty tables."""
+def dsn(request: pytest.FixtureRequest) -> str:
+    """The address of the test database, with empty tables."""
+    if request.param == "sqlite":
+        dsn = f"sqlite:///{request.getfixturevalue('tmp_path') / 'fronta.db'}"
+        asyncio.run(Client(dsn).init())
+        return dsn
+    test_dsn: str = request.getfixturevalue("test_dsn")
     with psycopg.connect(test_dsn, autocommit=True) as conn:
         conn.execute(
             "TRUNCATE fronta.tasks, fronta.task_types, fronta.events, "
@@ -91,14 +107,18 @@ def settings(dsn: str) -> Settings:
 
 @pytest_asyncio.fixture
 async def client(settings: Settings) -> AsyncIterator[Client]:
-    """The open client of a test, on an empty database. A later store becomes a parameter here."""
+    """The open client of a test, on an empty database."""
     async with Client(settings=settings) as c:
         yield c
 
 
 @pytest_asyncio.fixture
-async def conn(dsn: str) -> AsyncIterator[psycopg.AsyncConnection[Any]]:
+async def conn(dsn: str) -> AsyncIterator[Any]:
     """A connection beside the client, to look into the tables and to drive store operations."""
+    if dsn.startswith("sqlite:"):
+        async with sqlite_conn.connect(dsn) as other:
+            yield other
+        return
     async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as c:
         yield c
 

@@ -17,6 +17,8 @@ from tests.test_feed import (
     subscription_generation,
 )
 
+pytestmark = pytest.mark.postgres
+
 
 async def replacement(client, conn, mode):
     await client.unsubscribe("workflow")

@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+from datetime import UTC, datetime
 from typing import Any
 
-import psycopg
 import pytest
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, Field, field_serializer
@@ -263,7 +263,7 @@ async def test_attempt_timeout_cancels_the_handler_and_retries(client, dsn, run_
     assert (final.attempt, final.reason) == (2, Reason.TIMEOUT)
 
 
-async def test_heartbeats_extend_the_lease_while_the_handler_runs(client, conn, run_worker):
+async def test_heartbeats_extend_the_lease_while_the_handler_runs(client, run_worker):
     async with run_worker(Worker(client, [sleep_task])):
         task_id = await client.enqueue(sleep_task, In(sleep_s=2.5))
         await wait_until(lambda: _state(client, task_id, State.RUNNING))
@@ -272,9 +272,7 @@ async def test_heartbeats_extend_the_lease_while_the_handler_runs(client, conn, 
             await asyncio.sleep(0.25)
             row = await client.get_task(task_id)
             if row.state is State.RUNNING:
-                cur = await conn.execute("SELECT now()")
-                now = (await cur.fetchone())[0]
-                assert row.lease_until > now  # never expired
+                assert row.lease_until > datetime.now(UTC)  # never expired
                 leases.append(row.lease_until)
         row = await settled(client, task_id, State.SUCCEEDED)
     assert len(leases) >= 3
@@ -302,6 +300,7 @@ async def test_heartbeats_continue_through_the_grace_period(client, dsn, run_wor
     assert row.attempt == 1
 
 
+@pytest.mark.postgres
 async def test_the_final_transition_survives_a_database_disconnect(
     client, conn, run_worker, caplog
 ):
@@ -389,7 +388,7 @@ async def test_the_final_transition_retries_through_a_database_outage(
         if failures["left"] > 0:
             failures["left"] -= 1
             msg = "simulated outage"
-            raise psycopg.OperationalError(msg)
+            raise client.store.TEMPORARY_ERRORS[0](msg)
         return await original(*args, **kwargs)
 
     monkeypatch.setattr(client.store, "complete", flaky)

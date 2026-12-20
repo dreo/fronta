@@ -26,6 +26,8 @@ from tests.test_feed import (
 )
 from tests.workers import In, sleep_task
 
+pytestmark = pytest.mark.postgres
+
 
 async def scalar(conn, query, params=None):
     return (await (await conn.execute(query, params)).fetchone())[0]

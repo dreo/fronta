@@ -14,6 +14,8 @@ from tests.conftest import settle, wait_until
 from tests.stress.backfill import feed_backfill_soak
 from tests.workers import In, sleep_task
 
+pytestmark = pytest.mark.postgres
+
 
 async def pull(feed):
     return await asyncio.wait_for(anext(feed), 3)

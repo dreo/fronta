@@ -3,6 +3,7 @@
 import asyncio
 
 import psycopg
+import pytest
 import pytest_asyncio
 
 from fronta import Client, State, Worker, task
@@ -10,6 +11,8 @@ from fronta.hints import Hints
 from fronta.model import Hint
 from tests.conftest import wait_until
 from tests.workers import In, limited_task, sleep_task
+
+pytestmark = pytest.mark.postgres
 
 
 @pytest_asyncio.fixture

@@ -17,6 +17,7 @@ from tests.conftest import wait_until
 from tests.workers import sleep_task
 
 
+@pytest.mark.postgres
 async def test_init_is_idempotent(conn):
     await postgres.init_schema(conn)
     await postgres.init_schema(conn)
@@ -34,6 +35,7 @@ async def test_init_is_idempotent(conn):
     ]
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("first_table", ["task_types", "events"])
 async def test_init_waits_for_an_active_writer(client, conn, dsn, first_table):
     async with (
@@ -77,6 +79,7 @@ def test_db_init_reports_connection_errors():
     assert "database error" in result.output
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize(
     ("column", "value"),
     [
@@ -106,6 +109,7 @@ async def _index_design(conn):
     return names, (await cur.fetchone())[0] or []
 
 
+@pytest.mark.postgres
 async def test_init_applies_the_measured_index_design(conn):
     names, options = await _index_design(conn)
     assert "tasks_key_idx" in names  # historical key filtering (measured: 24 ms -> 0.3 ms)
@@ -117,6 +121,7 @@ async def test_init_applies_the_measured_index_design(conn):
     )[0]
 
 
+@pytest.mark.postgres
 async def test_heartbeats_are_heap_only_updates(client, conn):
     await client.store.publish_types(conn, [sleep_task.spec])
     await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
@@ -180,6 +185,7 @@ async def test_server_cli_reports_old_schema_without_uvicorn_traceback(conn, dsn
     assert "Traceback" not in result.output
 
 
+@pytest.mark.postgres
 async def test_db_sql_applies_the_same_catalog_as_init(client, conn):
     result = CliRunner().invoke(main, ["db", "sql"])
     assert result.exit_code == 0
@@ -201,6 +207,7 @@ async def test_db_sql_applies_the_same_catalog_as_init(client, conn):
     await client.store.check_schema(conn)
 
 
+@pytest.mark.postgres
 async def test_concurrent_inits_behind_a_busy_writer_all_finish(client, conn, dsn):
     """The version check must not hold a lock that defeats another init's lock attempts."""
     async with contextlib.AsyncExitStack() as stack:
