@@ -426,9 +426,8 @@ await client.set_limit(name, *, rate=None, per=timedelta(seconds=1), burst=None,
 - `await client.limits()` returns all limits, also those that task types name and nobody has set
   (`is_set` is false, the numbers are null): `name`, `rate`, `per`, `burst`, `running`,
   `running_per_key`, `updated_at`, `types` that name it, and the use now: `running_now`, `full_keys`
-  (keys with `running_per_key` running tasks) and `next_start_s`. If `next_start_s` is above zero, the
-  rate permits the next start after this time. Otherwise it permits one now. The number does not say since
-  when, because each start moves it.
+  (keys with `running_per_key` running tasks) and `next_start_s`: the rate permits the next start after
+  this time, at zero now.
 - A task type has the limit of its last publication, also in workers that know an older definition.
 - `running` and `running_per_key` count valid leases, not live processes: a worker that stalled for
   longer than its lease can still execute until its next token check. `rate` counts claims, also those
@@ -1144,7 +1143,8 @@ not imported. SQLite 3.37 or later is necessary.
 **What is different.** Tasks, limits, pauses, retries, leases and the server work as on PostgreSQL.
 `client.subscribe()`, `client.run()` and a worker with `workflows` raise `ConfigurationError`. All processes must run on one machine, on a local
 disk. The file is in WAL mode: a backup needs `VACUUM INTO` or the backup call of SQLite, not a copy of
-the file while a process uses it.
+the file while a process uses it. Do not delete, move or replace the file while a process uses it: from then
+on each call raises `sqlite3.OperationalError`, until you restart the processes.
 
 **Wake-up.** There is no NOTIFY. Each worker looks every 50 ms if the file has a new commit, so it also
 hears of your own commit after `bind`. It starts scheduled tasks, retries and the tasks of a rate exactly on
