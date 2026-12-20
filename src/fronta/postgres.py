@@ -47,6 +47,7 @@ from fronta.model import (
     TaskSummary,
     TaskTypeRow,
 )
+from fronta.silence import AnswerLimit
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable
@@ -518,35 +519,41 @@ class PostgresStore:
         )
         raise ConfigurationError(msg)
 
-    @contextlib.asynccontextmanager
-    async def short(self) -> AsyncIterator[Conn]:
-        """The server limits its statements. A connection that falls silent needs a limit here."""
-        limit_s = self.settings.connect_timeout_s + self.settings.statement_timeout_s
-        limit = asyncio.timeout(limit_s)
-        try:
-            async with limit, self._connections.short.connection() as conn:
-                yield conn
-        except TimeoutError as exc:
-            if not limit.expired():  # an error of the operation itself
-                raise
-            msg = f"no answer from PostgreSQL within {limit_s:g} s"
-            raise psycopg.OperationalError(msg) from exc
+    @property
+    def _answer_limit_s(self) -> float:
+        """The server limits each statement itself; this is for a connection that falls silent."""
+        return self.settings.connect_timeout_s + self.settings.statement_timeout_s
 
     @contextlib.asynccontextmanager
-    async def reserved(self) -> AsyncIterator[Conn]:
+    async def short(self) -> AsyncIterator[Conn]:
+        async with self._connections.short.connection() as conn:
+            with AnswerLimit(conn, self._answer_limit_s):
+                yield conn
+
+    @contextlib.asynccontextmanager
+    async def reserved(self, limit_s: float) -> AsyncIterator[Conn]:
+        ends = time.monotonic() + limit_s
         pool = self._connections.reserved
         await pool.open()
-        async with pool.connection() as conn:
-            conn.prepare_threshold = None  # PREPARE is a second round trip in the same time limit
-            yield conn
+        async with pool.connection(limit_s) as conn:
+            with AnswerLimit(conn, ends - time.monotonic()):
+                conn.prepare_threshold = None  # PREPARE is a second round trip in the same limit
+                yield conn
 
     @contextlib.asynccontextmanager
     async def long(self) -> AsyncIterator[Conn]:
+        """The time of the application has no limit, the begin and the end of the block have one."""
         pool = self._connections.long
         await pool.open()
-        async with pool.connection() as conn, conn.transaction():
-            yield conn
-            await _require_transaction(conn)
+        async with pool.connection() as conn:
+            with AnswerLimit(conn, self._answer_limit_s) as limit:
+                async with conn.transaction():
+                    limit.stop()
+                    try:
+                        yield conn
+                    finally:
+                        limit.start()
+                    await _require_transaction(conn)
 
     def join(self, conn: Any) -> Conn:  # noqa: ANN401  # the driver connection of the application
         if not isinstance(conn, psycopg.AsyncConnection):
@@ -981,6 +988,12 @@ class PostgresStore:
     async def next_events(
         self, conn: Conn, name: str, generation: UUID, limit: int
     ) -> list[TaskEvent] | None:
+        with AnswerLimit(conn, self._answer_limit_s):
+            return await self._next_events(conn, name, generation, limit)
+
+    async def _next_events(
+        self, conn: Conn, name: str, generation: UUID, limit: int
+    ) -> list[TaskEvent] | None:
         if conn.autocommit:
             await conn.set_autocommit(False)  # from here on, each delivery is one transaction
         # Notices are level-triggered hints: discard the backlog before checking rows.
@@ -1014,15 +1027,17 @@ class PostgresStore:
                 break
 
     async def ack(self, conn: Conn, name: str, events: list[TaskEvent]) -> None:
-        await _require_transaction(conn)
-        await conn.execute(
-            "DELETE FROM fronta.events WHERE subscription = %s AND seq = ANY(%s)",
-            (name, [e.seq for e in events]),
-        )
-        await conn.commit()
+        with AnswerLimit(conn, self._answer_limit_s):
+            await _require_transaction(conn)
+            await conn.execute(
+                "DELETE FROM fronta.events WHERE subscription = %s AND seq = ANY(%s)",
+                (name, [e.seq for e in events]),
+            )
+            await conn.commit()
 
     async def rollback(self, conn: Conn) -> None:
-        await conn.rollback()
+        with AnswerLimit(conn, self._answer_limit_s):
+            await conn.rollback()
 
     async def unregister(self, conn: Conn, name: str) -> None:
         async with conn.transaction():

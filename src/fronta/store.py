@@ -57,8 +57,8 @@ class Store[TxT](Protocol):
     def short(self) -> AbstractAsyncContextManager[TxT]:
         """One operation, one commit. Without an answer in time, it raises a temporary error."""
 
-    def reserved(self) -> AbstractAsyncContextManager[TxT]:
-        """For lease renewals: never waits for `short()` or `long()` work."""
+    def reserved(self, limit_s: float) -> AbstractAsyncContextManager[TxT]:
+        """For lease renewals: never waits for `short()` or `long()` work, ends at the limit."""
 
     def long(self) -> AbstractAsyncContextManager[TxT]:
         """A transaction that stays open over application code; it never takes a `short()` slot.

@@ -15,7 +15,7 @@ import psycopg
 import pytest
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-from fronta import Client, Reason, Settings, State, Worker, task
+from fronta import Client, Reason, Settings, State, Worker, hints, task
 from fronta.model import NewTask
 from tests.conftest import FAST, REPO, wait_until, worker_env
 from tests.workers import In, sleep_task
@@ -341,35 +341,52 @@ async def test_a_claim_that_commits_after_its_connection_was_lost_goes_back(
 
 
 @contextlib.asynccontextmanager
-async def _relay(dsn):
-    """A TCP relay before PostgreSQL. An open connection can fall silent without an end."""
+async def _relay(dsn, hold=None):
+    """A TCP relay before PostgreSQL. An open connection can fall silent without an end.
+
+    `hold(request, answer)` runs before an answer passes.
+    """
     target = conninfo_to_dict(dsn)
     links = {}  # the task of each connection -> whether its data passes
 
-    async def pump(reader, writer, passing):
+    async def pump(reader, writer, passing, seen):
         while data := await reader.read(65536):
             await passing.wait()
+            await seen(data)
             writer.write(data)
 
     async def link(reader, writer):
+        request = b""
+
+        async def asked(data):
+            nonlocal request
+            request = data
+
+        async def answered(data):
+            if hold is not None:
+                await hold(request, data)
+
         passing = links[asyncio.current_task()] = asyncio.Event()
         passing.set()
         upstream, server = await asyncio.open_connection(target["host"], target["port"])
         try:
             async with asyncio.TaskGroup() as group:
-                group.create_task(pump(reader, server, passing)).add_done_callback(
+                group.create_task(pump(reader, server, passing, asked)).add_done_callback(
                     lambda _: server.close()
                 )
-                await pump(upstream, writer, passing)
+                await pump(upstream, writer, passing, answered)
+                writer.close()  # the server ends a connection that brought a cancel request
         finally:
             writer.close()
             server.close()
 
     async with await asyncio.start_server(link, "127.0.0.1", 0) as listener:
         port = listener.sockets[0].getsockname()[1]
-        yield make_conninfo(dsn, host="127.0.0.1", port=port), links
-        for connection in links:
-            connection.cancel()
+        try:
+            yield make_conninfo(dsn, host="127.0.0.1", port=port), links
+        finally:
+            for connection in links:
+                connection.cancel()
 
 
 async def test_a_worker_gives_up_connections_that_fall_silent(client, dsn, run_worker):
@@ -385,6 +402,99 @@ async def test_a_worker_gives_up_connections_that_fall_silent(client, dsn, run_w
             second = await client.enqueue(sleep_task, In())
             await wait_until(lambda: _state(client, second, State.SUCCEEDED), timeout=20)
     assert (await client.get_task(second)).attempt == 1
+
+
+async def test_a_cancelled_worker_ends_although_a_rollback_gets_no_answer(client, conn, dsn):
+    """The claim is given back with one try: its first answer comes too late, then none comes."""
+    claimed, released = asyncio.Event(), asyncio.Event()
+
+    async def hold(request, answer):
+        if b"fronta.claim(" in request and b"SELECT 1\0" in answer:
+            claimed.set()
+            await asyncio.sleep(0.05)
+        elif b"pg_advisory_xact_lock" in request:
+            released.set()
+            await asyncio.sleep(1.5)
+        elif b"ROLLBACK\0" in answer:
+            await asyncio.sleep(60)
+
+    await client.store.publish_types(conn, [sleep_task.spec])
+    await client.enqueue(sleep_task, In())
+    limits = {"statement_timeout_s": 0.3, "connect_timeout_s": 1.0, "pool_size": 1}
+    async with _relay(dsn, hold) as (relayed, _links):
+        worker = Worker(Client(settings=Settings(dsn=relayed, **{**FAST, **limits})), [sleep_task])
+        run = asyncio.create_task(worker.run())
+        await asyncio.wait_for(claimed.wait(), 10)
+        run.cancel()
+        done, _ = await asyncio.wait({run}, timeout=10)
+        assert done
+        assert run.cancelled()
+        assert released.is_set()
+
+
+async def _hold_a_transaction(client, entered):
+    async with client.transaction() as tx:
+        await tx.enqueue(sleep_task, In())
+        entered.set()
+        await asyncio.sleep(60)
+
+
+async def _hold_a_batch(client, entered):
+    async with client.subscribe("feed", states=[State.QUEUED], backfill=True) as feed:
+        async for _batch in feed:
+            entered.set()
+            await asyncio.sleep(60)
+
+
+@pytest.mark.parametrize("application", [_hold_a_transaction, _hold_a_batch])
+async def test_a_cancelled_application_leaves_a_silent_connection(client, conn, dsn, application):
+    await client.store.publish_types(conn, [sleep_task.spec])
+    await client.enqueue(sleep_task, In())
+    limits = {"statement_timeout_s": 0.5, "connect_timeout_s": 1.0, "pool_size": 1}
+    async with (
+        _relay(dsn) as (relayed, links),
+        Client(settings=Settings(dsn=relayed, **limits)) as remote,
+    ):
+        for _ in range(2):  # the second time on a new connection, after the end of the first one
+            entered = asyncio.Event()
+            work = asyncio.create_task(application(remote, entered))
+            await asyncio.wait_for(entered.wait(), 10)
+            for passing in links.values():
+                passing.clear()
+            work.cancel()
+            done, _ = await asyncio.wait({work}, timeout=5)
+            assert done
+            assert work.cancelled()
+            for passing in links.values():
+                passing.set()
+
+
+async def test_a_feed_reports_a_silent_connection(client):
+    limits = {"statement_timeout_s": 0.5, "connect_timeout_s": 1.0, "poll_interval_s": 0.1}
+
+    async def consume(remote, links):
+        async with remote.subscribe("feed") as feed:
+            for passing in links.values():
+                passing.clear()
+            await anext(feed)
+
+    async with (
+        _relay(client.settings.dsn) as (relayed, links),
+        Client(settings=Settings(dsn=relayed, **limits)) as remote,
+    ):
+        with pytest.raises(psycopg.OperationalError, match="no answer"):
+            await asyncio.wait_for(consume(remote, links), 10)
+
+
+async def test_hints_come_again_after_their_connection_fell_silent(client, conn, monkeypatch):
+    monkeypatch.setattr(hints, "_SEND_LIMIT_S", 0.5)
+    await conn.execute("LISTEN fronta_wake")
+    async with _relay(client.settings.dsn) as (relayed, links), Client(relayed) as remote:
+        await remote.enqueue(sleep_task, In())
+        assert [n.payload async for n in conn.notifies(timeout=10, stop_after=1)] == ["sleep"]
+        list(links.values())[-1].clear()  # it connected last
+        await remote.enqueue(sleep_task, In())
+        assert [n.payload async for n in conn.notifies(timeout=10, stop_after=1)] == ["sleep"]
 
 
 async def test_workers_forked_from_one_application_have_their_own_identity(client, conn, settings):

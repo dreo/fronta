@@ -248,7 +248,7 @@ async def test_one_stuck_renewal_costs_no_lease(client, settings, run_worker, mo
     async def renew(tx, leases, lease_s):
         if len(leases) == tight.settings.concurrency and not stuck:  # some are due since long
             stuck.append(len(leases))
-            await asyncio.sleep(60)
+            await tx.execute("SELECT pg_sleep(60)")
         return await original(tx, leases, lease_s)
 
     monkeypatch.setattr(tight.store, "renew", renew)

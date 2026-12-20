@@ -550,7 +550,7 @@ class Worker[StateT]:
         store = self.client.store
         async with asyncio.timeout(self.settings.connect_timeout_s), store.short() as tx:
             await store.check_schema(tx)
-        async with store.reserved():  # fail now, not at the first renewal
+        async with store.reserved(self.settings.connect_timeout_s):  # fail now, not at a renewal
             pass
         specs = [definition.spec for definition in self.definitions.values()]
         async with store.short() as tx:
@@ -860,11 +860,10 @@ class Worker[StateT]:
         remaining = min(a.stop_at for a in attempts) - started
         budget = min(settings.renew_timeout_s, max(0.001, remaining))
         store = self.client.store
-        unconfirmed: tuple[type[Exception], ...] = (TimeoutError, *store.TEMPORARY_ERRORS)
         try:
-            async with asyncio.timeout(budget), store.reserved() as tx:
+            async with store.reserved(budget) as tx:
                 renewed = await store.renew(tx, [a.lease for a in attempts], settings.lease_s)
-        except unconfirmed as exc:
+        except store.TEMPORARY_ERRORS as exc:
             log.warning("lease renewal unconfirmed: %s", exc)
             return
         for attempt in attempts:

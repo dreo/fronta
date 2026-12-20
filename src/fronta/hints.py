@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Any
 
 import psycopg
 
+from fronta.silence import AnswerLimit
+
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
@@ -15,6 +17,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+_SEND_LIMIT_S = 5.0
 CHANNELS = {"task": "fronta_wake", "cancel": "fronta_cancel", "feed": "fronta_feed"}
 
 
@@ -38,15 +41,16 @@ class Hints:
     async def _send(
         self, conn: psycopg.AsyncConnection[Any], notices: list[tuple[str, str]]
     ) -> None:
-        async with conn.transaction():
-            await conn.execute("SET LOCAL synchronous_commit = off")
-            await conn.execute(
-                "SELECT pg_notify(c, CASE WHEN c='fronta_feed' THEN '' ELSE p END) "
-                "FROM unnest(%s::text[], %s::text[]) AS n(c, p) "
-                "WHERE c<>'fronta_feed' OR EXISTS (SELECT FROM fronta.subscriptions "
-                "WHERE states && string_to_array(p, ','))",
-                ([c for c, _ in notices], [p for _, p in notices]),
-            )
+        with AnswerLimit(conn, _SEND_LIMIT_S):
+            async with conn.transaction():
+                await conn.execute("SET LOCAL synchronous_commit = off")
+                await conn.execute(
+                    "SELECT pg_notify(c, CASE WHEN c='fronta_feed' THEN '' ELSE p END) "
+                    "FROM unnest(%s::text[], %s::text[]) AS n(c, p) "
+                    "WHERE c<>'fronta_feed' OR EXISTS (SELECT FROM fronta.subscriptions "
+                    "WHERE states && string_to_array(p, ','))",
+                    ([c for c, _ in notices], [p for _, p in notices]),
+                )
 
     async def _run(self) -> None:
         conn = None
@@ -86,7 +90,7 @@ class Hints:
         self._ready.set()
         if self._task is not None and not immediate:
             try:
-                await asyncio.wait_for(asyncio.shield(self._task), 5)
+                await asyncio.wait_for(asyncio.shield(self._task), _SEND_LIMIT_S)
             except TimeoutError:
                 log.warning("hint flush timed out; polling will recover")
         self._closed = True
