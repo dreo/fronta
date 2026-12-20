@@ -147,12 +147,19 @@ priority start in this order.
 
 - `key` and `limit_key` are one value for all tasks, or a sequence with one value (or `None`) for each
   input. An input whose key belongs to an active task gets the id of that task, and so does an input
-  whose key came before in the same call.
+  whose key came before in the same call: one key gives one id.
+- The id of a taken key belongs to a task that was active at some moment of the call. That task can
+  have finished when the call returns. `enqueue` promises the same: it inserts again only if the task
+  finishes before its lookup, which `enqueue_many` does not do.
 - A wrong input raises `InvalidInput` or `PayloadTooLarge` with its position, for example `inputs[17]: ...`,
   before anything is written.
 - One call takes up to 256 MiB of inputs (as JSON, which the client holds in memory) and any number of
   them. Fronta cuts it into statements of 1,000 tasks or 4 MiB. For more, use several calls in one
   `client.transaction()`.
+- A call that fails adds nothing. To go on in the same transaction after an error, put the call in a
+  [savepoint](#transactions) of your own: after a call of one statement, PostgreSQL refuses all
+  further statements, as after a failed `enqueue`. Only a call of several statements has a savepoint
+  inside.
 - Calls with the same keys do not deadlock, whatever the order of their inputs: one waits until the
   other has committed. Transactions with several calls can deadlock if they use the same keys in a
   different order; PostgreSQL then ends one of them with an error.
