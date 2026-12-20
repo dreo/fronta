@@ -32,6 +32,7 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 
 ### Fixed
 
+- An error in the settings does not print their values any more: they include the DSN with its password.
 - A worker that lost a lease and claimed the same task again no longer loses track of the new
   attempt when the old one ends. Before, the new attempt was not renewed or counted: its lease
   expired, its outcome was rejected, and the retries of the task could be used up the same way.

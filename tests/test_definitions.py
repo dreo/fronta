@@ -185,6 +185,13 @@ def test_settings_reject_unsafe_values(kwargs):
         Settings(dsn="postgresql://x", **kwargs)
 
 
+def test_a_settings_error_does_not_show_the_password():
+    with pytest.raises(ValidationError) as error:
+        Settings(dsn="postgresql://u:secret@h/db", lease_s=1, heartbeat_s=9)
+    assert "heartbeat_s" in str(error.value)
+    assert "postgresql" not in str(error.value)
+
+
 def test_server_cli_validates_its_overrides():
     result = CliRunner().invoke(
         main, ["server", "--port", "70000"], env={"FRONTA_DSN": "postgresql://x"}

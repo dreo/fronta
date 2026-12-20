@@ -20,7 +20,12 @@ class Settings(BaseSettings):
     needs no DSN at all.
     """
 
-    model_config = SettingsConfigDict(env_prefix="FRONTA_", extra="ignore", frozen=True)
+    model_config = SettingsConfigDict(
+        env_prefix="FRONTA_",
+        extra="ignore",
+        frozen=True,
+        hide_input_in_errors=True,  # the DSN and the token are secrets
+    )
 
     dsn: str | None = Field(None, min_length=1, description="PostgreSQL connection string")
 
