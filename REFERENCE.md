@@ -159,7 +159,8 @@ A wrong argument raises `InvalidInput`, which is also a `ValueError`. Names of t
 if its tasks have a `key`. This is true for `enqueue`, `enqueue_many` and the end of a `transaction()`.
 
 `await client.enqueue_many(task, inputs, ...)` adds one task for each input in one commit, all or none, and
-returns the ids in the same order. Tasks of one priority also start in this order.
+returns the ids in the same order. Tasks of one priority also start in this order, except after a cancellation
+that is rolled back while the limit of the type changes or the type is paused.
 
 - `key` and `limit_key` are one value for all, or a sequence with one value or None for each input. If a key
   is taken, also by an input before it in the same call, its id comes back. In a race, this task can have
@@ -267,7 +268,9 @@ default of 0 it never starts twice. `reason` in the row says how the last attemp
 #### Cancel and timeout
 
 `await client.cancel(id)` ends a queued task at once. A running one gets a request. A success or a final error
-that comes first stays; any other end of the attempt becomes `cancelled`.
+that comes first stays; any other end of the attempt becomes `cancelled`. Inside a transaction that is still
+open, a cancel of a running task holds back the results of its worker until the commit: keep such transactions
+short.
 
 To stop an attempt after a cancel request, a timeout or at a shutdown, the worker cancels the handler
 (`asyncio.CancelledError`) or sends SIGTERM to the program, and waits for `grace_s`. Then it kills the program.
@@ -438,8 +441,8 @@ together at the end, or nothing after an error.
 - `tx.run(workflow, id)` does the same in a `client.transaction()`, with `client.bind(conn)` or in a
   [feed batch](#event-feed). An error in the block undoes only the block, but the run stays locked until the
   transaction ends. Open several runs always in the same order: else two transactions can wait for each other
-  until PostgreSQL ends one with an error. Only two transactions of yours can do this: a worker waits for no
-  task that your transaction holds.
+  until PostgreSQL ends one with an error. Also open the runs before you enqueue with a `key` or lock rows in the
+  same transaction: a workflow method of the run can wait for these, and then one of the two gets the error.
 - `run.state` is a `dict` of JSON values with at most 64 KiB (`FRONTA_RUN_STATE_CAP`, else `StateTooLarge`). Keep
   ids and counters in it; the results are in the tasks.
 - `run.enqueue(...)` and `run.enqueue_many(...)` have the options of [`client.enqueue`](#enqueue). If the `key`
@@ -581,7 +584,7 @@ class Budget:
 
 - None starts the task. `RunAt(time)` puts it back until this time (a `datetime` with a time zone), and then the
   question comes again. `Stop(text)` ends it as `cancelled` with the reason `stopped`, and `on_events` gets an event
-  with the text in `error`. Waiting and stopping use no attempt and nothing of a `rate`.
+  with the text in `error`. Waiting and stopping use no attempt and nothing of a `rate`, unless the limit of the type changed meanwhile.
 - `task` is the row, as from `get_task`. The method can change `run.state`, enqueue and cancel, with the rules of
   `on_events`.
 - **It can be asked more than once for one start**, for example if the worker dies after the answer, or if somebody
