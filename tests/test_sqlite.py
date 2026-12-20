@@ -19,7 +19,16 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from fronta import Client, ConfigurationError, Settings, State, Worker, sqlite, sqlite_file
+from fronta import (
+    Client,
+    ConfigurationError,
+    RunNotFound,
+    Settings,
+    State,
+    Worker,
+    sqlite,
+    sqlite_file,
+)
 from fronta import worker as worker_module
 from fronta.model import TaskFilter
 from fronta.server import create_app
@@ -192,6 +201,9 @@ async def test_workflow_runs_name_the_database_that_has_them(address):
             await Worker(client, [sleep_task], workflows=[Orders()]).run()
         assert await client.list_runs() == (await client.stats()).workflows == []
         await client.enqueue(sleep_task, In())  # nothing holds the lock
+        assert await client.list_tasks(run_id=1) == []  # the task belongs to no run
+        with pytest.raises(RunNotFound):
+            await client._get_run(1)
 
 
 async def test_many_processes_can_create_the_tables_at_the_same_time(tmp_path):

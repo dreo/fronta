@@ -542,6 +542,8 @@ class SqliteStore:
         return await tx.read(get)
 
     async def list_tasks(self, tx: Handle, flt: TaskFilter) -> list[TaskSummary]:
+        if flt.run_id is not None:
+            return []  # there are no runs
         conditions = ["id < :before"]
         values: dict[str, Any] = {
             "before": sys.maxsize if flt.before is None else flt.before,
@@ -718,6 +720,9 @@ class SqliteStore:
 
     async def list_runs(self, *_: Any) -> list[RunRow]:  # noqa: ANN401
         return []
+
+    async def get_run(self, *_: Any) -> None:  # noqa: ANN401
+        """There is none."""
 
     async def workflow_backlog(self, *_: Any) -> list[WorkflowStats]:  # noqa: ANN401
         return []

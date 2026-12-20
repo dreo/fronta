@@ -118,10 +118,32 @@ async def list_tasks(  # noqa: PLR0913  # the filters, as specified
     type: Annotated[str | None, Query(alias="type")] = None,
     state: State | None = None,
     key: str | None = None,
+    run_id: Integer | None = None,
     before: Integer | None = None,
     limit: Integer | None = None,
 ) -> dict[str, Any]:
-    return await service.list_tasks(type, state, key, before, limit)
+    return await service.list_tasks(
+        type=type, state=state, key=key, run_id=run_id, before=before, limit=limit
+    )
+
+
+@router.get("/runs")
+async def list_runs(
+    *,
+    service: Annotated[Service, Depends(get_service)],
+    workflow: str | None = None,
+    key: str | None = None,
+    before: Integer | None = None,
+    limit: Integer | None = None,
+) -> dict[str, Any]:
+    return await service.list_runs(workflow, key, before, limit)
+
+
+@router.get("/runs/{run_id}")
+async def get_run(
+    run_id: Integer, service: Annotated[Service, Depends(get_service)]
+) -> dict[str, Any]:
+    return await service.get_run(run_id)
 
 
 @router.post("/tasks/{task_id}/cancel")

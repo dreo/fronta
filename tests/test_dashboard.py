@@ -253,11 +253,57 @@ async def test_a_missing_workflow_class_is_named_with_its_events(dash, client, c
     await _sign_in(page, dash.base)
     text = "Events of the workflow Gate wait. 1 event, the oldest for 5 min. Its code is slow"
     await _text(page, FINDINGS, text)
-    await conn.execute(
-        "UPDATE fronta.runs SET failures = 3, error = %s",
-        (json.dumps({"type": "KeyError", "message": "'total'"}),),
+
+
+@pytest.mark.postgres
+async def test_the_way_from_a_failing_workflow_to_its_run_and_tasks(dash, client, conn):
+    """Also for names, a state and an error that are code for a browser or turn the text."""
+    attack = "<img src=x onerror=window.hacked=1>\u202egnp.exe"
+    shown = attack.replace("\u202e", "\\u202e")
+    async with client.run(Gate(), attack) as run:
+        run.state[attack] = attack
+        await run.enqueue(sleep_task, In())
+    (row,) = (await client.store.claim(conn, ["sleep"], "w", 60, 1, workflows=["Gate"])).tasks
+    await client.store.complete(conn, [Completion(row.id, row.token, "stop", Reason.STOPPED)])
+    await conn.execute("UPDATE fronta.tasks SET finished_at = now() - interval '5 minutes'")
+    (stored,) = await client.list_runs()
+    error = {"type": "KeyError", "message": attack, "traceback": attack}
+    await client.store.fail_run(conn, stored, [], json.dumps(error))
+    async with client.run(Gate(), "healthy") as run:
+        await run.enqueue(sleep_task, In())
+
+    page = await dash.page(width=375, height=800)
+    await _sign_in(page, dash.base)
+    await _text(page, VERDICT, "1 problem blocks tasks")
+    await _text(
+        page, FINDINGS, "The code of the workflow Gate fails. 1 run stands still, the oldest"
     )
-    await _text(page, FINDINGS, "1 run fails, the last one with KeyError: 'total'")
+    await _text(page, FINDINGS, f"event waits for 5 min. The last error: KeyError: {shown}")
+    await page.click("text=Show this run")
+    await _text(page, "#run-title", f"Run {shown}")
+    await _text(page, "[data-testid=run-why]", "Its code failed once. The next try is ")
+    await _text(page, "[data-testid=run-error]", f"KeyError: {shown}")
+    assert json.dumps({attack: attack}, indent=2, ensure_ascii=False).replace(
+        "\u202e", "\\u202e"
+    ) == await page.inner_text("[data-testid=run-state]")
+    assert await _page_width(page) <= 375
+    await page.click("text=1 cancelled")
+    await page.wait_for_selector(TASKS)
+    assert await page.locator(TASKS).count() == 1  # not the one of the other run
+    await _open(page, row.id)
+    await _text(page, "[data-testid=task-run]", "Only the workflow can start it again")
+    await page.click("[data-testid=task-run] a")
+    await _text(page, "#run-title", f"Run {shown}")
+
+    await page.click("nav >> text=Runs")
+    runs = "[data-testid=runs] tbody tr"
+    await page.wait_for_function(f"document.querySelectorAll('{runs}').length === 2")
+    await page.fill("#filter-run", "healthy")
+    await page.keyboard.press("Enter")
+    await page.wait_for_function(f"document.querySelectorAll('{runs}').length === 1")
+    await page.click(f"{runs} a")
+    await _text(page, "[data-testid=run-why]", "It waits for 1 task.")
+    assert await page.evaluate("window.hacked") is None
 
 
 async def test_a_refresh_of_the_list_shows_why_its_tasks_wait_now(dash, client, conn):
@@ -314,9 +360,8 @@ async def test_the_text_of_a_task_is_shown_and_never_interpreted(dash, client, c
     failed = await dash.enqueue("hostile", {})
     await conn.execute(
         "UPDATE fronta.tasks SET state = 'failed', reason = 'error', finished_at = now(),"
-        " attempt = 1, error = jsonb_build_object('type', %(x)s::text, 'message', %(x)s::text,"
-        " 'traceback', %(x)s::text, %(x)s::text, 1) WHERE id = %(id)s",
-        {"x": attack, "id": failed},
+        " attempt = 1, error = %s WHERE id = %s",
+        (json.dumps({"type": attack, "message": attack, "traceback": attack, attack: 1}), failed),
     )
     page = await dash.page()
     await _sign_in(page, dash.base)
