@@ -63,7 +63,7 @@ from fronta.silence import GIVE_UP_LIMIT_S, Connection
 from fronta.store import key_in_use
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Sequence
     from uuid import UUID
 
     from fronta.config import Settings
@@ -94,6 +94,8 @@ handler blocks the event loop, that has no end. So what can be larger is read in
 own, without the lock."""
 _START_IDS = 1_000
 """Tasks in one answer of `mark_started`."""
+_HELD_PAUSE_S = 0.01
+"""The first pause before held rows come again; each next one is twice as long, up to 1 s."""
 _INSERT_ROWS = 1_000
 _INSERT_BYTES = 4 * MIB
 """Of the inputs in one statement, as JSON in UTF-8; a larger input has its own."""
@@ -227,24 +229,59 @@ ORDER BY array_position(%(ids)s, id)
 """).format(cols=_columns(_TASK_COLUMNS))
 
 
+async def _until_free[T](
+    step: Callable[[set[int] | None], Awaitable[tuple[list[T], set[int]]]],
+) -> list[T]:
+    """Do `step` until no row is held. A worker that waits for no row cannot be part of a deadlock.
+
+    `step` does what it gets and names the rows that another transaction holds: after its commit,
+    they come again.
+    """
+    done, held = await step(None)
+    pause = _HELD_PAUSE_S
+    while held:
+        await asyncio.sleep(pause)
+        pause = min(2 * pause, 1)
+        more, held = await step(held)
+        done += more
+    return done
+
+
+async def _held(
+    conn: Conn, check: sql.SQL, sent: list[tuple[int, UUID]], done: set[int]
+) -> set[int]:
+    """What `check` finds of the leases that were sent and are not done: others held them.
+
+    A round trip only if a task is missing in the answer.
+    """
+    rest = [(i, t) for i, t in sent if i not in done]
+    if not rest:
+        return set()
+    params = {"ids": [i for i, _ in rest], "tokens": [t for _, t in rest]}
+    return {id for (id, *_) in await (await conn.execute(check, params)).fetchall()}
+
+
 def _resource(name: str) -> str:
     return resources.files("fronta").joinpath(name).read_text()
 
 
-def _completion_statement(outcomes: str) -> sql.Composed:
+def _completion_statement(outcomes: str, *, wait: bool = False) -> sql.Composed:
     return sql.SQL(_resource("complete.sql")).format(
         outcomes=sql.SQL(outcomes),
+        lock=sql.SQL("FOR UPDATE OF t" if wait else "FOR UPDATE OF t SKIP LOCKED"),
         backoff=sql.SQL(_BACKOFF),
         published=sql.SQL(_PUBLISHED),
         told=sql.SQL(_TOLD),
     )
 
 
-_COMPLETE = _completion_statement("""
+_OUTCOMES = """
     SELECT * FROM unnest(%(ids)s::bigint[], %(tokens)s::uuid[], %(kinds)s::text[],
         %(reasons)s::text[], %(data)s::text[], %(run_at)s::timestamptz[])
         AS c(id, token, kind, reason, data, run_at)
-""")
+"""
+_COMPLETE = _completion_statement(_OUTCOMES)
+_COMPLETE_WAITING = _completion_statement(_OUTCOMES, wait=True)
 _AWAIT_CLAIM = "SELECT pg_advisory_xact_lock(hashtextextended(%(token)s::text, 0))"
 _RELEASE_CLAIM = _completion_statement("""
     SELECT id, token, 'release' AS kind, NULL AS reason, NULL AS data, NULL::timestamptz AS run_at
@@ -285,6 +322,14 @@ WHERE t.token = r.token
 _MARK_STARTED = (
     "SELECT * FROM fronta.mark_started(%(ids)s::bigint[], %(tokens)s::uuid[], %(lease_s)s::float8)"
 )
+# Tasks that `mark_started` did not start, but could: another transaction held them.
+_STARTABLE = sql.SQL("""
+SELECT t.id FROM fronta.tasks t
+JOIN unnest(%(ids)s::bigint[], %(tokens)s::uuid[]) AS r(id, token) ON t.id = r.id
+WHERE t.token = r.token AND t.started_at IS NULL AND t.cancel_requested_at IS NULL
+    AND NOT EXISTS (SELECT 1 FROM fronta.task_types ty WHERE ty.name = t.type AND ty.paused)
+""")
+_STILL_CLAIMED = "SELECT id FROM fronta.tasks WHERE token = %(token)s AND state = 'running'"
 
 _PROGRESS = sql.SQL("""
 UPDATE fronta.tasks SET progress = %(progress)s::jsonb
@@ -753,13 +798,18 @@ class PostgresStore(PostgresRuns):
     def _connection_kwargs(self, name: str, timeout_s: float | None = None) -> dict[str, Any]:
         """`name` shows in `pg_stat_activity`, so operators can tell the connections apart."""
         timeout = self.settings.statement_timeout_s if timeout_s is None else timeout_s
+        options = (
+            f"-c statement_timeout={max(1, math.ceil(timeout * 1000))}"
+            " -c default_transaction_isolation=read\\ committed"
+        )
+        if name not in ("fronta-transaction", "fronta-workflow"):  # there, your SQL can notify you
+            # Plans that the server logs for its clients could fill the socket of a claim that is
+            # not read, while it holds the lock of all claims. Fronta reads no notice.
+            options += " -c client_min_messages=warning"
         return {
             "autocommit": True,
             "connect_timeout": max(1, math.ceil(self.settings.connect_timeout_s)),
-            "options": (
-                f"-c statement_timeout={max(1, math.ceil(timeout * 1000))}"
-                " -c default_transaction_isolation=read\\ committed"
-            ),
+            "options": options,
             "application_name": name,
         }
 
@@ -1092,10 +1142,26 @@ class PostgresStore(PostgresRuns):
         if len(completions) > 256 or len({c.id for c in completions}) != len(completions):  # noqa: PLR2004
             msg = "completion batches require at most 256 distinct task ids"
             raise InvalidInput(msg)
+        if conn.info.transaction_status is TransactionStatus.INTRANS:
+            # The answers of `decide_start` commit with their run, so they cannot come later. They
+            # wait for their rows: each other transaction that locks a task of a run has the run.
+            return await self._complete(conn, completions, _COMPLETE_WAITING)
+
+        async def end(held: set[int] | None) -> tuple[list[Applied], set[int]]:
+            some = [c for c in completions if held is None or c.id in held]
+            applied = await self._complete(conn, some, _COMPLETE)
+            sent = [(c.id, c.token) for c in some]
+            return applied, await _held(conn, _STILL_VALID, sent, {task.id for task in applied})
+
+        return await _until_free(end)
+
+    async def _complete(
+        self, conn: Conn, completions: list[Completion], statement: sql.Composed
+    ) -> list[Applied]:
         in_transaction = conn.info.transaction_status is TransactionStatus.INTRANS
         try:  # an error must not end the transaction of the caller
             async with conn.transaction() if in_transaction else contextlib.nullcontext():
-                return await self._settle(conn, completions)
+                return await self._settle(conn, completions, statement)
         except psycopg.DataError as exc:
             # The codec rejects what `jsonb` is known to refuse. This is the backstop for the rest.
             log.warning("completion batch refused (%s); writing its rows one by one", exc)
@@ -1104,12 +1170,14 @@ class PostgresStore(PostgresRuns):
             for completion in sorted(completions, key=lambda c: c.id):  # the lock order of renewals
                 try:
                     async with conn.transaction():
-                        applied += await self._settle(conn, [completion])
+                        applied += await self._settle(conn, [completion], statement)
                 except psycopg.DataError as exc:
-                    applied += await self._settle(conn, [_refused(completion, exc)])
+                    applied += await self._settle(conn, [_refused(completion, exc)], statement)
         return applied
 
-    async def _settle(self, conn: Conn, completions: list[Completion]) -> list[Applied]:
+    async def _settle(
+        self, conn: Conn, completions: list[Completion], statement: sql.Composed
+    ) -> list[Applied]:
         params = {
             "ids": [c.id for c in completions],
             "tokens": [c.token for c in completions],
@@ -1118,7 +1186,7 @@ class PostgresStore(PostgresRuns):
             "data": [c.data for c in completions],
             "run_at": [c.run_at for c in completions],
         }
-        return await self._end_attempts(conn, _COMPLETE, params)
+        return await self._end_attempts(conn, statement, params)
 
     async def _end_attempts(
         self, conn: Conn, statement: sql.Composed, params: dict[str, Any]
@@ -1129,16 +1197,20 @@ class PostgresStore(PostgresRuns):
     async def mark_started(
         self, conn: Conn, leases: list[tuple[int, UUID]], lease_s: float
     ) -> set[int]:
-        started: set[int] = set()
-        for some in batched(leases, _START_IDS):
-            params = {
-                "ids": [i for i, _ in some],
-                "tokens": [t for _, t in some],
-                "lease_s": lease_s,
-            }
-            rows = await (await conn.execute(_MARK_STARTED, params)).fetchall()
-            started.update(id for (id,) in rows)
-        return started
+        async def start(held: set[int] | None) -> tuple[list[int], set[int]]:
+            some = [lease for lease in leases if held is None or lease[0] in held]
+            started: list[int] = []
+            for part in batched(some, _START_IDS):
+                params = {
+                    "ids": [i for i, _ in part],
+                    "tokens": [t for _, t in part],
+                    "lease_s": lease_s,
+                }
+                rows = await (await conn.execute(_MARK_STARTED, params)).fetchall()
+                started += [id for (id,) in rows]
+            return started, await _held(conn, _STARTABLE, some, set(started))
+
+        return set(await _until_free(start))
 
     async def renew(
         self, conn: Conn, leases: list[tuple[int, UUID]], lease_s: float
@@ -1161,10 +1233,15 @@ class PostgresStore(PostgresRuns):
         return await self._end_attempts(conn, _REAP, {"limit": limit})
 
     async def release_claim(self, conn: Conn, token: UUID) -> list[Applied]:
-        async with conn.transaction():
-            # Two statements: the second one must see what the claim committed during the wait.
-            await conn.execute(_AWAIT_CLAIM, {"token": token})
-            return await self._end_attempts(conn, _RELEASE_CLAIM, {"token": token})
+        async def release(_: set[int] | None) -> tuple[list[Applied], set[int]]:
+            async with conn.transaction():
+                # Two statements: the second one must see what the claim committed during the wait.
+                await conn.execute(_AWAIT_CLAIM, {"token": token})
+                applied = await self._end_attempts(conn, _RELEASE_CLAIM, {"token": token})
+            rows = await (await conn.execute(_STILL_CLAIMED, {"token": token})).fetchall()
+            return applied, {id for (id,) in rows}
+
+        return await _until_free(release)
 
     async def set_progress(self, conn: Conn, task_id: int, token: UUID, progress_json: str) -> bool:
         params = {"id": task_id, "token": token, "progress": progress_json}
@@ -1294,10 +1371,14 @@ class PostgresStore(PostgresRuns):
         await conn.execute(_REPAIR_CLOCK)
         return await (await conn.execute(_FREE_KEYS)).fetchall()
 
-    async def unpark(self, conn: Conn, keys: list[tuple[str, str]]) -> dict[str, int]:
+    async def unpark(
+        self, conn: Conn, keys: list[tuple[str, str]]
+    ) -> tuple[dict[str, int], list[tuple[str, str]]]:
         types, limit_keys = [type for type, _ in keys], [key for _, key in keys]
         cur = await conn.execute("SELECT * FROM fronta.unpark(%s, %s, true)", (types, limit_keys))
-        return dict(await cur.fetchall())
+        rows = await cur.fetchall()
+        held = {key for _, _, key in rows if key is not None}
+        return {name: n for name, n, key in rows if key is None}, [k for k in keys if k[1] in held]
 
     async def stats(self, conn: Conn) -> dict[str, Any]:
         row = await (await conn.execute(_STATS)).fetchone()

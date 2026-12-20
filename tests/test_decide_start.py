@@ -26,7 +26,7 @@ from fronta import (
     Worker,
     task,
 )
-from tests.conftest import CLAIM_TOKEN, running, wait_until
+from tests.conftest import CLAIM_TOKEN, completion, running, wait_until
 from tests.test_operators import run_cli
 
 
@@ -499,6 +499,52 @@ async def test_a_start_that_comes_too_late_locks_no_task(client, conn):
         assert await asyncio.wait_for(store.mark_started(conn, leases, 30), 2) == set()
         await run.cancel_task(one)
     assert [(await client.get_task(i)).state for i in (one, two)] == [State.CANCELLED] * 2
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("step", ["start", "end"])
+async def test_a_worker_waits_for_no_task_that_a_transaction_holds(client, conn, step):
+    """The transaction cancels the second task and then the first one. A worker that held the first
+    one and waited for the second one made a deadlock, and the cancellations were lost."""
+    store, gate = client.store, Gate()
+    await store.publish_types(conn, [job_task.spec])
+    one, two = await add(client, gate, "a", Job(n=1), Job(n=2))
+    claim = await store.claim(conn, ["job"], "w", 30, 2, workflows=["Gate"], token=CLAIM_TOKEN)
+    leases = [(one, CLAIM_TOKEN), (two, CLAIM_TOKEN)]
+    if step == "end":
+        assert await store.mark_started(conn, leases, 30) == {one, two}
+
+    async def work() -> set[int]:
+        async with store.short() as tx:
+            if step == "start":
+                return await store.mark_started(tx, leases, 30)
+            ended = await store.complete(tx, [completion(row, "succeed") for row in claim.tasks])
+            return {task.id for task in ended}
+
+    async def one_is_done_or_waits() -> bool:
+        cur = await conn.execute(
+            "SELECT started_at, finished_at FROM fronta.tasks WHERE id = %s", (one,)
+        )
+        done = (await cur.fetchone())[0 if step == "start" else 1] is not None
+        cur = await conn.execute(
+            "SELECT count(*) FROM pg_stat_activity"
+            " WHERE wait_event_type = 'Lock' AND datname = current_database()"
+        )
+        return done or (await cur.fetchone())[0] > 0
+
+    async with client.transaction() as tx:
+        async with tx.run(gate, "a") as run:
+            await run.cancel_task(two)
+        working = asyncio.create_task(work())
+        await wait_until(one_is_done_or_waits)
+        async with tx.run(gate, "a") as run:
+            await run.cancel_task(one)
+    assert await asyncio.wait_for(working, 5) == ({one} if step == "start" else {one, two})
+    cur = await conn.execute(
+        "SELECT cancel_requested_at IS NOT NULL FROM fronta.tasks WHERE id = ANY(%s) ORDER BY id",
+        ([one, two],),
+    )
+    assert await cur.fetchall() == [(step == "start",), (True,)]
 
 
 async def test_a_shutdown_does_not_wait_for_a_decision(client, run_worker):

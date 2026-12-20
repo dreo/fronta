@@ -145,6 +145,9 @@ class Applied(NamedTuple):
     """The limit of the task, if it was reached until now: waiting tasks can start under it."""
     workflow: str | None = None
     """The workflow of the task, if its run has an event now."""
+    held: str | None = None
+    """The `limit_key` of the task, if another transaction held the next task of this key: then
+    `unpark` it after the commit."""
 
 
 class Hint(NamedTuple):

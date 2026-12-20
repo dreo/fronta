@@ -694,7 +694,7 @@ class Client:
             keys = await store.check_limits(conn)
         for start in range(0, len(keys), _UNPARK_KEYS):
             async with store.short() as conn:
-                limits = await store.unpark(conn, keys[start : start + _UNPARK_KEYS])
+                limits, _ = await store.unpark(conn, keys[start : start + _UNPARK_KEYS])
             returned += sum(limits.values())
             self._wake([Hint("limit", name) for name in limits])
         return returned

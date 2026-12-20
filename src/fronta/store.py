@@ -202,6 +202,10 @@ class Store[TxT](Protocol):
         If a task of a run is finished then, its run gets an event in the same transaction. This
         never waits for the lock of the run. The same is true for `reap` and `request_cancel`.
 
+        Outside a transaction, it waits for no task that another transaction holds: it settles the
+        others, and the held ones after its commit. The same is true for `mark_started` and
+        `release_claim`.
+
         A value that the database refuses fails only its own task, without a retry.
         """
 
@@ -286,8 +290,13 @@ class Store[TxT](Protocol):
         Also corrects the buckets after the clock of the database was set back.
         """
 
-    async def unpark(self, tx: TxT, keys: list[tuple[str, str]]) -> dict[str, int]:
-        """Return the next tasks of these (type, limit_key) to the queue: limit -> number."""
+    async def unpark(
+        self, tx: TxT, keys: list[tuple[str, str]]
+    ) -> tuple[dict[str, int], list[tuple[str, str]]]:
+        """Return the next tasks of these (type, limit_key) to the queue: limit -> number.
+
+        Also the keys whose next task another transaction held: try them again after the commit.
+        """
 
     async def stats(self, tx: TxT) -> dict[str, Any]:
         """The fields of `Stats` as JSON, all from one snapshot."""

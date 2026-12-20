@@ -10,12 +10,14 @@ from datetime import UTC, datetime, timedelta
 import psycopg
 import pytest
 from click.testing import CliRunner
+from psycopg import sql
 
 from fronta import (
     Client,
     NotRequeueable,
     PayloadTooLarge,
     Reason,
+    Settings,
     State,
     TaskNotFound,
     TypeStats,
@@ -26,7 +28,7 @@ from fronta import (
 )
 from fronta.cli import main
 from fronta.model import NewTask
-from tests.conftest import CLAIM_TOKEN, running_all, settle, wait_until
+from tests.conftest import CLAIM_TOKEN, FAST, running_all, settle, wait_until
 from tests.workers import In, fail_task, limited_task, sleep_task
 
 
@@ -239,6 +241,31 @@ async def test_no_answer_with_the_lock_of_all_claims_can_grow(client, conn, tmp_
         (id, key, "k" * 1024) for id, key in zip(ids, keys, strict=True)
     ]
     assert len(started) == 20_000
+
+
+@pytest.mark.postgres
+async def test_plans_that_the_server_logs_for_its_clients_do_not_come_to_fronta(dsn, conn):
+    """Nobody reads them: they could fill the socket of a claim that holds the lock of claims."""
+    database = sql.Identifier(conn.info.dbname)
+    logged = {"client_min_messages": "log", "debug_print_plan": "on"}
+    for name, value in logged.items():
+        change = sql.SQL("ALTER DATABASE {} SET {} = {}")
+        await conn.execute(change.format(database, sql.Identifier(name), sql.Literal(value)))
+    fronta, yours = [], []
+    try:
+        async with Client(settings=Settings(dsn=dsn, **FAST)) as client:
+            async with client.store.short() as tx:
+                tx.add_notice_handler(fronta.append)
+                await client.store.claim(tx, ["sleep"], "w", 30, 1)
+            async with client.transaction() as tx:
+                tx.conn.add_notice_handler(yours.append)
+                await tx.conn.execute("SELECT 1")
+    finally:
+        for name in logged:
+            reset = sql.SQL("ALTER DATABASE {} RESET {}").format(database, sql.Identifier(name))
+            await conn.execute(reset)
+    assert fronta == []
+    assert yours != []
 
 
 @pytest.mark.postgres

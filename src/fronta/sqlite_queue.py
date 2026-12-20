@@ -521,7 +521,7 @@ def _after_stop(
 
 def _changed_at(db: sqlite3.Connection, task_type: str) -> float:
     (changed_at,) = db.execute(
-        "SELECT updated_at FROM fronta_task_types WHERE name = ?", (task_type,)
+        "SELECT limit_changed_at FROM fronta_task_types WHERE name = ?", (task_type,)
     ).fetchone()
     return float(changed_at)
 
@@ -530,8 +530,8 @@ def _give_back(db: sqlite3.Connection, limit: Limit, claimed: list[float], now: 
     """A token is worth one interval of the rate, without the time since its claim.
 
     In this time the bucket would perhaps have been full without the claim, and then it would have
-    lost the time. After `set_limit`, the token had another worth, and after a change of the type
-    (see `_changed_at`), perhaps another limit: it gives nothing back.
+    lost the time. After `set_limit`, the token had another worth, and after the type got another
+    limit (see `_changed_at`), it came from another one: it gives nothing back.
     """
     newest_first = sorted((at for at in claimed if at > limit.updated_at), reverse=True)
     worth = max(

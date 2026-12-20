@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -16,7 +17,16 @@ from psycopg import sql
 from fronta import Client, InvalidInput, Settings, State, Waiting, Worker, task
 from fronta.model import Claim, NewTask
 from tests import workers
-from tests.conftest import CLAIM_TOKEN, FAST, max_overlap, running_all, settle, wait_until
+from tests.conftest import (
+    CLAIM_TOKEN,
+    FAST,
+    completion,
+    max_overlap,
+    running,
+    running_all,
+    settle,
+    wait_until,
+)
 from tests.workers import In, Out, limited_task, sleep_task
 
 
@@ -641,10 +651,90 @@ async def test_a_completion_during_the_check_returns_its_task(client, conn, dsn)
     assert await settle(client, conn, running[0], "succeed") is State.SUCCEEDED
     async with await psycopg.AsyncConnection.connect(dsn) as checking:
         [key] = await client.store.check_limits(checking)
-        assert await client.store.unpark(checking, [key]) == {}
+        assert await client.store.unpark(checking, [key]) == ({}, [])
         assert await settle(client, conn, running[1], "succeed") is State.SUCCEEDED
         await checking.commit()
     assert [r.id for r in await batch_claims(client, conn, types=["limited"])] == waiting
+
+
+class _Abort(Exception):
+    pass
+
+
+async def _three_of_one_key(client, conn):
+    await client.set_limit("service", running_per_key=1)
+    await client.store.publish_types(conn, [limited_task.spec])
+    async with client.run(_Nothing(), "a") as run:
+        ids = await run.enqueue_many(limited_task, [In(n=n) for n in range(3)], limit_key="k")
+    claim = await batch_claims(client, conn, types=["limited"], token=CLAIM_TOKEN)  # parks the rest
+    assert [row.id for row in claim] == ids[:1]
+    return claim[0], ids
+
+
+async def _held_during(client, task_id, action):
+    """`action` runs while an open transaction has cancelled the task; then it rolls back."""
+    async with client.run(_Nothing(), "a") as run:
+        await run.cancel_task(task_id)
+        await action()
+        raise _Abort
+
+
+@pytest.mark.postgres
+async def test_a_new_limit_returns_nothing_after_a_task_that_a_transaction_holds(client, conn):
+    """Else they start before it after a rollback. The next check returns all in order."""
+    _, ids = await _three_of_one_key(client, conn)
+    with pytest.raises(_Abort):
+        await _held_during(client, ids[1], lambda: client.set_limit("service", running_per_key=3))
+    assert await batch_claims(client, conn, types=["limited"]) == []
+    assert await client._return_parked() == 2
+    assert [row.id for row in await batch_claims(client, conn, types=["limited"])] == ids[1:]
+
+
+@pytest.mark.postgres
+async def test_a_completion_returns_nothing_after_a_task_that_a_transaction_holds(client, conn):
+    first, ids = await _three_of_one_key(client, conn)
+    ended = []
+
+    async def end_first():
+        ended.extend(await client.store.complete(conn, [completion(first, "succeed")]))
+
+    with pytest.raises(_Abort):
+        await _held_during(client, ids[1], end_first)
+    assert [task.held for task in ended] == ["k"]
+    assert await batch_claims(client, conn, types=["limited"]) == []
+    async with client.store.short() as tx:
+        assert await client.store.unpark(tx, [("limited", "k")]) == ({"service": 1}, [])
+    assert [row.id for row in await batch_claims(client, conn, types=["limited"])] == ids[1:2]
+
+
+@pytest.mark.postgres
+async def test_a_worker_returns_a_held_task_soon_after_the_transaction(dsn, conn):
+    """Without the check of the reaper, which comes a minute later here."""
+    settings = Settings(dsn=dsn, **{**FAST, "reaper_interval_s": 60})
+    async with Client(settings=settings) as client:
+        await client.set_limit("service", running_per_key=1)
+        await client.store.publish_types(conn, [limited_task.spec])
+        first, second, third = await client.enqueue_many(
+            limited_task, [In(sleep_s=0.5), In(), In()], limit_key="k"
+        )
+
+        async def started(task_id):
+            return (await client.get_task(task_id)).started_at is not None
+
+        async def first_ended():
+            return (await client.get_task(first)).finished_at is not None
+
+        async with running(Worker(client, [limited_task])):
+            await wait_until(lambda: started(first))
+            async with conn.transaction():
+                await conn.execute("SELECT FROM fronta.tasks WHERE id = %s FOR UPDATE", (second,))
+                await wait_until(first_ended)
+                await asyncio.sleep(0.2)
+            ended_at = time.monotonic()
+            await wait_until(lambda: started(third), timeout=5)
+        assert time.monotonic() - ended_at < 3
+        rows = [await client.get_task(i) for i in (first, second, third)]
+        assert rows[0].finished_at < rows[1].started_at < rows[2].started_at
 
 
 async def test_a_claim_with_many_full_keys_takes_nothing_before_a_better_task(client, conn):
@@ -809,7 +899,7 @@ async def _days_pass(conn, days):
         for change in (
             "UPDATE fronta.limits SET empty_at = empty_at - %s, updated_at = updated_at - %s",
             "UPDATE fronta.tasks SET started_at = started_at - %s, lease_until = lease_until + %s",
-            "UPDATE fronta.task_types SET updated_at = updated_at - %s",
+            "UPDATE fronta.task_types SET limit_changed_at = limit_changed_at - %s",
         ):
             await conn.execute(change, [timedelta(days=days)] * change.count("%s"))
 
@@ -865,6 +955,43 @@ async def test_a_start_from_before_the_type_got_its_limit_gives_nothing_back(cli
     await client.store.publish_types(conn, [replace(free, limit_name="service")])
     assert await settle(client, conn, unstarted, "release") is State.QUEUED
     assert (await client.limits())[0].next_start_s > 3500
+
+
+async def test_a_new_tag_does_not_cost_the_start_of_a_task_that_did_not_start(client, conn):
+    """The type has the same limit: its token goes back."""
+    await client.set_limit("service", rate=1, per=timedelta(hours=1), burst=1)
+    await client.store.publish_types(conn, [limited_task.spec])
+    await client.enqueue(limited_task, In())
+    unstarted = await _claim(client, conn)
+    await client.store.publish_types(conn, [replace(limited_task.spec, tags=["new"])])
+    assert await settle(client, conn, unstarted, "release") is State.QUEUED
+    assert (await client.limits())[0].next_start_s < 1
+
+
+async def test_a_limit_is_newer_than_the_claims_that_the_writer_did_before_it(sqlite_dsn):
+    """SQLite: the change waited for the writer. The task started without the rate, and so its stop
+    gives back nothing."""
+    async with Client(settings=Settings(dsn=sqlite_dsn, **FAST)) as client:
+        await client.set_limit("service", running=5)
+        for _ in range(2):
+            await client.enqueue(limited_task, In())
+        async with client.store.short() as tx:
+            await client.store.publish_types(tx, [limited_task.spec])
+            async with client.transaction():  # it holds the file, so the writer waits
+                jobs = tx._writer._jobs
+                claim = asyncio.create_task(
+                    client.store.claim(tx, ["limited"], "w", 30, 1, token=CLAIM_TOKEN)
+                )
+                await wait_until(lambda: asyncio.sleep(0, len(jobs) == 1))
+                change = asyncio.create_task(
+                    client.set_limit("service", rate=1, per=timedelta(hours=1), burst=1)
+                )
+                await wait_until(lambda: asyncio.sleep(0, len(jobs) == 2))
+            ((unstarted,), _) = await claim
+            await change
+            assert len(await batch_claims(client, tx, types=["limited"])) == 1
+            assert await settle(client, tx, unstarted, "release") is State.QUEUED
+        assert (await client.limits())[0].next_start_s > 3500
 
 
 @pytest.mark.parametrize(

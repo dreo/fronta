@@ -211,22 +211,23 @@ END;
 $fronta$;
 
 -- Starts claimed tasks that waited for `decide_start`, and returns their ids. The others have lost their lease,
--- are cancelled, or their type was paused in the meantime. First the rows: an open transaction can hold one, and
--- whoever waits with the lock of the claims keeps out a pause, and so all claims. Only rows that can start here:
--- others belong to somebody who can hold them in another order. The lock is a statement of its own, so the next
--- one sees a pause that has just returned.
+-- are cancelled, their type was paused in the meantime, or another transaction holds them: see
+-- PostgresStore.mark_started(). First the rows, without a wait: whoever waits with the lock of the claims keeps
+-- out a pause, and so all claims, and whoever waits with rows can be part of a deadlock. The lock is a statement
+-- of its own, so the next one sees a pause that has just returned.
 CREATE OR REPLACE FUNCTION fronta.mark_started(p_ids bigint[], p_tokens uuid[], p_lease double precision)
 RETURNS SETOF bigint LANGUAGE plpgsql VOLATILE AS $fronta$
+DECLARE
+    v_locked bigint[];
 BEGIN
-    PERFORM 1 FROM fronta.tasks t JOIN unnest(p_ids, p_tokens) r(id, token) ON t.id = r.id
+    v_locked := ARRAY(SELECT t.id FROM fronta.tasks t JOIN unnest(p_ids, p_tokens) r(id, token) ON t.id = r.id
         WHERE t.token = r.token AND t.started_at IS NULL AND t.cancel_requested_at IS NULL
-        ORDER BY t.id FOR UPDATE OF t;
+        FOR UPDATE OF t SKIP LOCKED);
     PERFORM pg_advisory_xact_lock_shared(hashtextextended('fronta.claim', 0));
     RETURN QUERY WITH applied AS (
         UPDATE fronta.tasks t SET attempt = t.attempt + 1, started_at = clock_timestamp(),
             lease_until = clock_timestamp() + make_interval(secs => p_lease)
-        FROM unnest(p_ids, p_tokens) r(id, token)
-        WHERE t.id = r.id AND t.token = r.token AND t.started_at IS NULL AND t.cancel_requested_at IS NULL
+        WHERE t.id = ANY(v_locked)  -- nobody else can have changed them since the lock
             AND NOT EXISTS (SELECT 1 FROM fronta.task_types ty WHERE ty.name = t.type AND ty.paused)
         RETURNING t.id, t.type, t.state, t.attempt, t.reason
     ), published AS ({published}) SELECT applied.id FROM applied;

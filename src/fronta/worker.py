@@ -549,6 +549,8 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
         self._wake = asyncio.Event()
         self._renew_now = asyncio.Event()
         self._repeat_now = asyncio.Event()  # `_repeat_writes()` sets it and puts a new one here
+        self._held: set[tuple[str, str]] = set()  # see `_return_held`
+        self._held_now = asyncio.Event()
         self._stopping = asyncio.Event()
         self.started = asyncio.Event()
         self._immediate = asyncio.Event()
@@ -671,6 +673,9 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
         applied = await self._fenced_write(
             f"the outcome of task(s) {ids}", lambda tx: store.complete(tx, completions)
         )
+        if held := {(task.type, task.held) for task in applied or () if task.held is not None}:
+            self._held |= held
+            self._held_now.set()
         return {task.id: task.state for task in applied or ()}
 
     def _lifespan_cm(self) -> AbstractAsyncContextManager[Any]:
@@ -753,6 +758,7 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
             asyncio.create_task(store.listen(self._on_hint), name="listener"),
             asyncio.create_task(self._renewals(), name="renewals"),
             asyncio.create_task(self._reaper(), name="reaper"),
+            asyncio.create_task(self._return_held(), name="held"),
             asyncio.create_task(self._purger(), name="purger"),
         ]
         deliveries = None
@@ -1215,6 +1221,31 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
                     await self._scavenge()
             except failures as exc:
                 log.warning("reaper failed: %s", exc)
+
+    async def _return_held(self) -> None:
+        """Return the next tasks of the keys whose next task another transaction held.
+
+        Mostly it is another completion, which commits at once. What is still held after one second
+        waits for the check of the reaper.
+        """
+        store = self.client.store
+        failures: tuple[type[Exception], ...] = (OSError, *store.ERRORS)
+        while True:
+            await self._held_now.wait()
+            self._held_now.clear()
+            for pause in (0.01, 0.03, 0.1, 0.3, 1):
+                if not self._held:
+                    break
+                await asyncio.sleep(pause)
+                keys = set(self._held)
+                try:
+                    async with store.short() as tx:
+                        limits, held = await store.unpark(tx, sorted(keys))
+                except failures as exc:
+                    log.warning("returning parked tasks failed: %s", exc)
+                    break
+                self.client._wake([Hint("limit", name) for name in limits])
+                self._held -= keys - set(held)
 
     async def _warn_about_missing_workflows(self) -> None:
         """Events and tasks wait without a time limit: somebody must hear of a missing class."""

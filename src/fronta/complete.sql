@@ -1,7 +1,7 @@
 -- Ends attempts: the table of stops in REFERENCE.md ("Lifecycle") is the CASE of `locked`.
 -- Each row is fenced on its own, so a stale token cannot prevent other outcomes. Only a running task
 -- has a token; a condition on the state would make the planner read the index of running tasks with
--- all its dead entries.
+-- all its dead entries. The lock of `locked` skips the rows of other transactions, see PostgresStore.complete().
 WITH outcomes AS ({outcomes}), locked AS (
     SELECT t.id, c.token, c.kind, c.reason, c.data, c.run_at, t.started_at IS NULL AS undecided,
         CASE WHEN c.kind IN ('release', 'stop', 'postpone') THEN coalesce(t.claimed_at, t.started_at) END AS unstarted, CASE
@@ -12,7 +12,7 @@ WITH outcomes AS ({outcomes}), locked AS (
         ELSE 'failed' END AS state
     FROM fronta.tasks t JOIN outcomes c ON t.id = c.id
     WHERE t.token = c.token
-    ORDER BY t.id FOR UPDATE OF t
+    ORDER BY t.id {lock}
 ), applied AS (
 UPDATE fronta.tasks t SET
     state = c.state,
@@ -41,11 +41,13 @@ RETURNING t.id, t.type, t.limit_key, t.state, t.attempt, t.reason, t.workflow, t
     SELECT a.id, a.type, a.limit_key, a.unstarted, ty.limit_name
     FROM applied a JOIN fronta.task_types ty ON ty.name = a.type WHERE ty.limit_name IS NOT NULL
 ), woken AS MATERIALIZED (
-    SELECT fronta.after_stop(array_agg(type), array_agg(limit_key), array_agg(unstarted)) AS limits
-    FROM limited HAVING count(*) > 0
+    SELECT w.woken, w.held FROM (
+        SELECT array_agg(type) AS types, array_agg(limit_key) AS keys, array_agg(unstarted) AS unstarted
+        FROM limited HAVING count(*) > 0
+    ) x CROSS JOIN LATERAL fronta.after_stop(x.types, x.keys, x.unstarted) w
 )
--- With the limit of the task, if waiting tasks can start under it now, and the workflow that has news.
-SELECT a.id, a.type, a.state, l.limit_name, CASE WHEN a.state <> 'queued' THEN a.workflow END
-FROM applied a LEFT JOIN (
-    SELECT l.id, l.limit_name FROM limited l JOIN woken w ON l.limit_name = ANY(w.limits)
-) l ON l.id = a.id
+-- With the limit of the task, if waiting tasks can start under it now, the workflow that has news, and the key of
+-- the task, if another transaction held its next task.
+SELECT a.id, a.type, a.state, CASE WHEN ty.limit_name = ANY(w.woken) THEN ty.limit_name END,
+    CASE WHEN a.state <> 'queued' THEN a.workflow END, CASE WHEN a.limit_key = ANY(w.held) THEN a.limit_key END
+FROM applied a LEFT JOIN fronta.task_types ty ON ty.name = a.type LEFT JOIN woken w ON true

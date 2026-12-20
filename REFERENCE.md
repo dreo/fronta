@@ -438,7 +438,8 @@ together at the end, or nothing after an error.
 - `tx.run(workflow, id)` does the same in a `client.transaction()`, with `client.bind(conn)` or in a
   [feed batch](#event-feed). An error in the block undoes only the block, but the run stays locked until the
   transaction ends. Open several runs always in the same order: else two transactions can wait for each other
-  until PostgreSQL ends one with an error.
+  until PostgreSQL ends one with an error. Only two transactions of yours can do this: a worker waits for no
+  task that your transaction holds.
 - `run.state` is a `dict` of JSON values with at most 64 KiB (`FRONTA_RUN_STATE_CAP`, else `StateTooLarge`). Keep
   ids and counters in it; the results are in the tasks.
 - `run.enqueue(...)` and `run.enqueue_many(...)` have the options of [`client.enqueue`](#enqueue). If the `key`
@@ -1064,7 +1065,9 @@ Count these connections for `max_connections`. `pg_stat_activity` shows the name
 | `fronta-feed` | 1 for each open feed |
 | `fronta-init` | during `fronta db init` |
 
-After a lost connection, each of them tries again at most about once per second.
+After a lost connection, each of them tries again at most about once per second. All but `fronta-transaction` and
+`fronta-workflow`, which run your SQL, have `client_min_messages = warning`: Fronta reads no notice, and plans that
+the server logs for its clients could fill the socket of a claim while it holds the lock of all claims.
 
 ### Retention and transaction hygiene
 

@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS fronta_task_types (
     limit_name    TEXT,                                         -- its row in `fronta_limits` can be missing
     paused        INTEGER NOT NULL,                             -- derived from `fronta_pauses`
     fingerprint   TEXT NOT NULL,
-    updated_at    REAL NOT NULL
+    updated_at    REAL NOT NULL,
+    limit_changed_at REAL NOT NULL                              -- see `_changed_at`
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS fronta_task_types_limit_idx ON fronta_task_types (limit_name) WHERE limit_name IS NOT NULL;

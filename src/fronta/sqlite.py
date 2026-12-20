@@ -705,19 +705,17 @@ class SqliteStore(SqliteFeeds, SqliteRuns):
             "burst": limit.burst,
             "running": limit.running,
             "running_per_key": limit.running_per_key,
-            "now": time.time(),
         }
-        await tx.execute(
-            """
+        upsert = """
             INSERT INTO fronta_limits (name, rate, per_s, burst, running, running_per_key,
                 updated_at)
             VALUES (:name, :rate, :per_s, :burst, :running, :running_per_key, :now)
             ON CONFLICT (name) DO UPDATE SET rate = excluded.rate, per_s = excluded.per_s,
                 burst = excluded.burst, running = excluded.running,
                 running_per_key = excluded.running_per_key, updated_at = excluded.updated_at
-            """,
-            values,
-        )
+            """
+        # The time when the writer changes it: a claim that the writer did before is older.
+        await tx.write(lambda db: db.execute(upsert, {**values, "now": time.time()}))
 
     async def limits(self, tx: Handle) -> list[LimitRow]:
         return await tx.read(_limits)
@@ -736,13 +734,15 @@ class SqliteStore(SqliteFeeds, SqliteRuns):
             await tx.execute("UPDATE fronta_limits SET empty_at = :now WHERE empty_at > :now", now)
         return await tx.read(_free_keys) if await _finds(tx, _PARKED) else []
 
-    async def unpark(self, tx: Handle, keys: list[tuple[str, str]]) -> dict[str, int]:
+    async def unpark(
+        self, tx: Handle, keys: list[tuple[str, str]]
+    ) -> tuple[dict[str, int], list[tuple[str, str]]]:
         returned: dict[str, int] = {}
         for start in range(0, len(keys), _UNPARK_KEYS):
             part = partial(_unpark, keys[start : start + _UNPARK_KEYS])
             for name, count in (await tx.write(part)).items():
                 returned[name] = returned.get(name, 0) + count
-        return returned
+        return returned, []  # one writer: nobody else holds a row
 
     async def stats(self, tx: Handle) -> dict[str, Any]:
         return await tx.read(_stats)
@@ -811,9 +811,11 @@ def _is_paused(db: sqlite3.Connection, task_type: str, tags: Iterable[str]) -> b
 
 def _publish(db: sqlite3.Connection, spec: TaskTypeSpec) -> Published:
     before = db.execute(
-        "SELECT fingerprint, limit_name FROM fronta_task_types WHERE name = ?", (spec.name,)
+        "SELECT fingerprint, limit_name, limit_changed_at FROM fronta_task_types WHERE name = ?",
+        (spec.name,),
     ).fetchone()
-    columns = _TASK_TYPE_COLUMNS
+    moved, now = before is not None and before[1] != spec.limit_name, time.time()
+    columns = (*_TASK_TYPE_COLUMNS, "limit_changed_at")
     values = {
         "name": spec.name,
         "executor": spec.executor,
@@ -823,7 +825,8 @@ def _publish(db: sqlite3.Connection, spec: TaskTypeSpec) -> Published:
         "limit_name": spec.limit_name,
         "paused": _is_paused(db, spec.name, spec.tags),
         "fingerprint": spec.fingerprint,
-        "updated_at": time.time(),
+        "updated_at": now,
+        "limit_changed_at": now if before is None or moved else before[2],
     }
     if before is None or before[0] != spec.fingerprint:
         db.execute(
@@ -835,7 +838,7 @@ def _publish(db: sqlite3.Connection, spec: TaskTypeSpec) -> Published:
     return Published(
         spec.name,
         None if before is None else before[0],
-        moved=before is not None and before[1] != spec.limit_name,
+        moved=moved,
         unset=spec.limit_name is not None and queue.get_limit(db, spec.limit_name) is None,
     )
 
