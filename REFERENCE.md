@@ -113,6 +113,10 @@ checks the stored JSON against the published output schema, including when a han
 mutated model instance. Without a declared output, any JSON value is accepted: object, array,
 string, finite number, boolean, null.
 
+The schema checks have all formats of JSON Schema (`date-time`, `duration`, `uri`, `uuid` ...) except
+`iri` and `iri-reference`: no type of Pydantic has them, and their package needs 2 s of CPU for its
+import. Install `rfc3987-syntax` if a schema of yours has one of them and needs the check.
+
 `InputValidationError` (stored input does not match the model at claim) and
 `ResultSerializationError` (non-JSON, schema-invalid, over-cap or unstorable result: NUL
 characters and lone surrogates cannot live in JSONB; circular references and nesting beyond 200

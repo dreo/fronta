@@ -131,6 +131,8 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   `/api/v1/task-types/{type}/pause` and `/resume`. They return `{paused_types}`. The MCP tools `pause` and
   `resume` take `task` or `tag` in place of `type`.
 - A list by type, or of succeeded tasks, stays fast with a million tasks in other states.
+- `import fronta` is about four times as fast. The formats `iri` and `iri-reference` of a hand-written
+  schema are checked only if `rfc3987-syntax` is installed.
 - `Worker(client, tasks, *, lifespan=None)` and `fronta.server.create_app(client)` take a client in
   place of `settings`. In a handler, `ctx.client` replaces `ctx.enqueue`.
 - `application_name` is `fronta-client` in place of `fronta-worker`, `fronta-server` and `fronta-sdk`.
