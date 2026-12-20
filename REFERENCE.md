@@ -1199,7 +1199,8 @@ this on SQLite; on PostgreSQL an open batch can still be acknowledged after it. 
 
 **Workflow runs** use the same one write lock; a run has none of its own:
 
-- `client.run()` takes the lock when it opens the run, so all writers wait until the block ends.
+- `client.run()` takes the lock when it opens the run, so all writers wait until the block ends. Who waits
+  longer than `FRONTA_STATEMENT_TIMEOUT_S` gets `sqlite3.OperationalError` here, not `TimeoutError`.
 - `on_events` and `decide_start` take it with their first write: `run.enqueue`, `run.retry`, `run.cancel` or
   any SQL on `run.conn`. `run.state` is stored at the end. So compute first and write last. Code that
   keeps the lock for more than a third of `FRONTA_LEASE_S` fails, like after `workflow_timeout_s`.

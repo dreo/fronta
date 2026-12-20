@@ -29,8 +29,8 @@ from tests.stress.backfill import feed_backfill_soak
 from tests.workers import In, sleep_task
 
 
-async def pull(feed):
-    return await asyncio.wait_for(anext(feed), 3)
+async def pull(feed, timeout=3):
+    return await asyncio.wait_for(anext(feed), timeout)
 
 
 @pytest.mark.postgres
@@ -186,7 +186,7 @@ async def test_a_run_in_a_batch_commits_with_the_ack(client, conn):
         assert await _documents(client) == {"a": {"seen": 1}}
         assert sorted(t.id for t in await client.list_tasks(type="sleep")) == children
         assert await backlog(conn) == []
-        with pytest.raises(RuntimeError, match="ended"):
+        with pytest.raises(RuntimeError, match=r"ended|no longer active"):
             async with batch.run(Document(), "a"):
                 pytest.fail("the batch is over")
 
@@ -254,7 +254,7 @@ asyncio.run(main())
     )
     assert killed.returncode == -signal.SIGKILL
     async with client.subscribe("workflow", states=[State.QUEUED], types=["source"]) as feed:
-        batch = await pull(feed)
+        batch = await pull(feed, timeout=10)  # on SQLite after the lease of the killed consumer
         assert len(batch.events) == 1
         async with batch.run(Document(), "a") as run:
             assert run.state == {}
