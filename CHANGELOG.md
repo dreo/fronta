@@ -84,9 +84,9 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   its task had already failed, when another handler had blocked the event loop.
 - A task whose claim was answered late no longer ends as `worker_lost` without a start.
 - A database connection that falls silent without an end no longer hangs a worker, which then claimed
-  nothing more, a call of the client, the begin or the end of a `client.transaction()` block, or the
-  consumer of a subscription. After `FRONTA_CONNECT_TIMEOUT_S` plus `FRONTA_STATEMENT_TIMEOUT_S` the
-  operation fails like one on a broken connection, also when it was cancelled.
+  nothing more, a call of the client, the begin or the end of a `client.transaction()` block,
+  `subscribe()` or its consumer. After `FRONTA_CONNECT_TIMEOUT_S` plus `FRONTA_STATEMENT_TIMEOUT_S`
+  without an answer the operation fails like one on a broken connection, also when it was cancelled.
 - After a database outage, clients and workers connect again within seconds. Before, the pause
   between two tries grew with the outage, up to minutes, so an outage of 20 s could cost a lease of
   30 s.
