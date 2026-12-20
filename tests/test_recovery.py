@@ -76,7 +76,7 @@ async def test_fencing_rejects_the_stale_completion_of_a_stopped_worker(
         stale.send_signal(signal.SIGCONT)
         await asyncio.sleep(2.0)  # the stale worker wakes up and tries to complete attempt 1
         stale.send_signal(signal.SIGTERM)
-        stale.wait(timeout=15)
+        await asyncio.to_thread(stale.wait, 15)  # `fresh` runs in this event loop
     final = await client.get_task(task_id)
     assert final.state is State.SUCCEEDED
     assert final.attempt == 2
