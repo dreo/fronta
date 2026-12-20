@@ -554,31 +554,6 @@ _PRIORITIES = """priorities(priority) AS (
         ORDER BY t.priority DESC LIMIT 1)
     FROM priorities p WHERE p.priority IS NOT NULL)"""
 
-# One index step for each priority of each type, as in a claim: to the first task later than
-# `since`, or, while the limit of the type has no token, to its first task at all. A limit without a
-# free slot is left out: the end of a running task gives a hint.
-_NEXT_WAKE = sql.SQL("""
-SELECT extract(epoch FROM min(x.at) - clock_timestamp())::float8
-FROM (SELECT now() - make_interval(secs => %(since_s)s::float8) AS at) since,
-    fronta.task_types ty LEFT JOIN fronta.limits l ON l.name = ty.limit_name
-    CROSS JOIN LATERAL (
-        SELECT coalesce(l.empty_at + make_interval(secs => l.per_s / l.rate), '-infinity') AS at
-    ) token
-    CROSS JOIN LATERAL (
-        WITH RECURSIVE {priorities}
-        SELECT greatest(t.run_at, token.at) AS at FROM priorities p CROSS JOIN LATERAL (
-            SELECT t.run_at FROM fronta.tasks t
-            WHERE t.type = ty.name AND t.priority = p.priority AND t.state = 'queued'
-                AND NOT t.parked
-                AND t.run_at > CASE WHEN token.at > since.at THEN '-infinity' ELSE since.at END
-            ORDER BY t.run_at, t.id LIMIT 1
-        ) t
-    ) x
-WHERE ty.name = ANY(%(types)s::text[]) AND NOT ty.paused
-    AND (ty.limit_name IS NULL OR l.name IS NOT NULL)
-    AND (l.running IS NULL OR fronta.free_slots(l) > 0)
-""").format(priorities=sql.SQL(_PRIORITIES))
-
 
 def schema_sql() -> str:
     """The complete DDL. It can run again on a database that has this version."""
@@ -881,7 +856,7 @@ class PostgresStore:
         except psycopg.DataError as exc:  # backstop: the codec lets only known values pass
             msg = f"the database refused a value of {tasks[0].type!r}: {exc}"
             raise InvalidInput(msg) from exc
-        return [id for (id, *_) in await cur.fetchall()]
+        return [id for (id,) in await cur.fetchall()]
 
     async def claim(  # noqa: PLR0913  # every argument is a distinct input of the claim
         self,
@@ -908,9 +883,9 @@ class PostgresStore:
         return Claim([_task(rec) for rec in (rows[:-1] if again else rows)], again)
 
     async def next_wake(self, conn: Conn, types: list[str], since_s: float) -> float | None:
-        cur = await conn.execute(_NEXT_WAKE, {"types": types, "since_s": since_s})
+        cur = await conn.execute("SELECT fronta.next_wake(%s, %s)", (types, since_s))
         row = await cur.fetchone()
-        assert row is not None  # noqa: S101  # an aggregate always returns a row
+        assert row is not None  # noqa: S101  # it always returns a row
         return row[0]  # type: ignore[no-any-return]
 
     async def complete(self, conn: Conn, completions: list[Completion]) -> list[Applied]:

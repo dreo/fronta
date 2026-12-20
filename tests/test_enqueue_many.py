@@ -281,10 +281,10 @@ async def test_one_call_wakes_the_workers_once_after_the_commit(client, dsn):
     ):
         await listener.execute("LISTEN fronta_wake")
         await client.enqueue_many(sleep_task, [In()] * STATEMENTS)
-        assert [n.payload async for n in listener.notifies(timeout=1)] == ["sleep"]
+        assert [n.payload async for n in listener.notifies(timeout=1)] == ["task:sleep"]
         await client.bind(caller).enqueue_many(sleep_task, [In()] * STATEMENTS)
         await caller.commit()
-        assert [n.payload async for n in listener.notifies(timeout=1)] == ["sleep"]
+        assert [n.payload async for n in listener.notifies(timeout=1)] == ["task:sleep"]
 
 
 async def test_texts_and_the_largest_inputs_arrive_unchanged(client):
