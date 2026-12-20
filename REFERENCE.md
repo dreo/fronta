@@ -9,7 +9,8 @@ security model. Pre-1.0, minor versions may change any of it; see the [changelog
 - Python client (enqueue, transactions, task lookup, cancel, durable event subscriptions, limits,
   pause/resume, requeue, stats),
   asyncio and sandboxed-process executors, PostgreSQL queue, `fronta worker`, `fronta server`
-  (REST + MCP + dashboard), `fronta db`, `fronta limit`, `fronta pause` and `fronta resume`.
+  (REST + MCP + dashboard), `fronta db`, `fronta stats`, `fronta task`, `fronta limit`, `fronta pause`
+  and `fronta resume`.
 - Hosts: Linux and macOS for the client, the server and asyncio-only workers; Linux for workers
   containing process tasks.
 - Backward compatibility with older Fronta releases or schemas is not supported, and there is no
@@ -346,8 +347,11 @@ await client.set_limit(name, *, rate=None, per=timedelta(seconds=1), burst=None,
   operator has changed.
 - A change is exact from the return of the call: it waits for the claims that use the old numbers. After
   a lower `running`, nothing starts until enough tasks have ended; running tasks are not stopped.
-- `await client.limits()` returns all limits: `name`, `rate`, `per`, `burst`, `running`,
-  `running_per_key`, `updated_at`.
+- `await client.limits()` returns all limits, also those that task types name and nobody has set
+  (`is_set` is false, the numbers are null): `name`, `rate`, `per`, `burst`, `running`,
+  `running_per_key`, `updated_at`, `types` that name it, and the use now: `running_now`, `full_keys`
+  (keys with `running_per_key` running tasks) and `next_start_s`. If `next_start_s` is above zero, the
+  rate permits the next start after this time. Below zero, it has permitted one for this time.
 - A task type has the limit of its last publication, also in workers that know an older definition.
 - `running` and `running_per_key` count valid leases, not live processes: a worker that stalled for
   longer than its lease can still execute until its next token check. `rate` counts claims, also those
@@ -363,6 +367,7 @@ a task of this type, or of any type with this tag. This includes a type that a w
 Running tasks continue. `resume(task=...)` or `resume(tag=...)` ends one pause; a type runs again when
 neither its name nor one of its tags is paused. A name that no published type has is accepted, with a
 warning in the log. `fronta pause --tag external` and `fronta resume` do the same and print the paused types.
+`stats()` and `fronta stats` show all pauses.
 
 A queued task says why it waits, in `waiting` of `get_task`, and `stats()` says it for each type:
 
@@ -410,9 +415,14 @@ How it works:
   `TaskNotFound`; other states or an active dedupe-key conflict raise `NotRequeueable`.
 - `await client.stats()` returns `types` (`type`, `tags`, `limit`, `waiting`, `queued_due`,
   `queued_scheduled`, `queued_parked` (a part of `queued_due`: their key has no free slot), `running`,
-  `oldest_due_age_s`) and `subscriptions` (`name`, `backlog`, `oldest_event_age_s`,
-  `backfill_pending`). Empty ages are null. These scan active tasks and unacknowledged events;
-  cost grows with both backlogs.
+  `oldest_due_age_s`, `lease_ended_s`), `pauses` (`task` or `tag`, `created_at`) and
+  `subscriptions` (`name`, `backlog`, `oldest_event_age_s`, `backfill_pending`). Empty ages are null.
+  `lease_ended_s` is the age of the oldest lease that ended while its task was running: every worker
+  looks for such tasks, so if it grows over a minute, no worker runs. These scan active tasks and
+  unacknowledged events; cost grows with both backlogs.
+- The CLI does the same for an operator: `fronta stats`, `fronta task list --state failed`, `fronta task
+  get ID`, `fronta limit list`. It never prints the token of an attempt, and shows control characters in
+  the data of a task as `�`.
 
 ## Event feed
 
@@ -570,9 +580,18 @@ retention expiry, poison batches or bugs.
 
 ## Server
 
-`fronta server` (needs `fronta[server]`) is one FastAPI application serving REST under
-`/api/v1`, MCP (streamable HTTP, official `mcp` SDK) at `/mcp` and a static dashboard at `/`.
-It needs only the database.
+`fronta server` is one FastAPI application serving REST under `/api/v1`, MCP (streamable HTTP, official
+`mcp` SDK) at `/mcp` and a static dashboard at `/`. It needs only the database, and these extras:
+
+| Install | For |
+|---|---|
+| `fronta` | the client, `fronta worker` and the other commands |
+| `fronta[server]` | `fronta server` with REST and the dashboard |
+| `fronta[dashboard]` | the same packages as `fronta[server]`: the dashboard is one page of the server |
+| `fronta[mcp]` | `fronta server` with REST, the dashboard and `/mcp` |
+| `fronta[bubblewrap]` | no Python package: process tasks need `bwrap` and `prlimit` of the [operating system](#sandboxed-processes) |
+
+Without an extra, the command or `/mcp` (404) says which one to install.
 
 | Operation | REST | MCP tool |
 |---|---|---|
@@ -581,27 +600,36 @@ It needs only the database.
 | get task | `GET /api/v1/tasks/{id}` | `get_task` |
 | list tasks | `GET /api/v1/tasks?type&state&key&before&limit` → `{items, next}` | `list_tasks` |
 | cancel | `POST /api/v1/tasks/{id}/cancel` → `{id, state}` | `cancel` |
-| pause / resume type | `POST /api/v1/task-types/{type}/pause` or `/resume` → `{paused}`; true after a resume: one of its tags is paused | `pause` / `resume` |
+| pause / resume | `POST /api/v1/pause` or `/resume` `{task}` or `{tag}` → `{paused_types}`: all types that are paused now | `pause` / `resume` |
 | requeue | `POST /api/v1/tasks/{id}/requeue` → `{id, state}` | `requeue` |
+| limits | `GET /api/v1/limits` | `limits` |
+| set a limit | `POST /api/v1/limits` `{name, rate?, per?, burst?, running?, running_per_key?}` → the limit | `set_limit` |
 | stats | `GET /api/v1/stats` | `stats` |
 
-Enqueue validates the input against the published JSON schema and the caps. List returns
+Names, values and rules are those of the [client](#operator-actions); `per` is in seconds. Enqueue validates the input against the published JSON schema and the caps. List returns
 summaries without the JSON columns, newest first, keyset-paginated by id (`before`). Errors: 401
-missing/invalid token, 404 unknown type or id, 409 not cancellable or not requeueable, 413 over
-the cap, 422 invalid input (schema mismatch, `priority` or `retries` outside their range, NUL or lone
-surrogates, an oversized key, a naive `run_at`, for REST also an unknown field). MCP reports the same cases as tool errors.
+missing/invalid token, 404 unknown type or id, or a pause of a name that no task type has, 409 not
+cancellable or not requeueable, 413 over the cap, 422 invalid input (schema mismatch, `priority` or
+`retries` outside their range, NUL or lone surrogates, an oversized key, a naive `run_at`, a wrong number
+of a limit, an unknown field or query parameter). MCP reports the same cases as tool errors.
 Request bodies over `payload_cap + progress_cap + 64 KiB` are refused with 413 before parsing.
 
 **Authentication:** `FRONTA_SERVER_TOKEN` is required; the server refuses to start without it,
 so a page in a browser on the same host cannot enqueue or cancel tasks with a cross-origin
 request. Every REST and MCP request needs `Authorization: Bearer <token>`. The dashboard HTML is
-public, asks for the token once and keeps it in the browser's local storage. The server is
+public and tells nothing about the system: it asks for the token, sends no request before, and keeps the
+token in the browser's local storage until "Sign out". The server is
 single-tenant, binds 127.0.0.1 by default and is meant for a trusted network or a reverse proxy
 that terminates TLS.
 
-**Dashboard:** task list with filters, task detail (input, result, reason, error, progress, attempts),
-cancel, task types and an enqueue form, hydrated with the vendored Alpine.js over the REST
-endpoints. Every control is labelled and keyboard-operable, and the page fits a 375 px viewport.
+**Dashboard:** the first view says if the system is healthy, and if not, what blocks: a limit that
+nobody has set, tasks that are due for more than a minute and no worker takes them, workers without a free
+place, no worker at all, a subscription whose events nobody takes. Pauses and the last failures are
+below. The other views show the tasks with filters, one task with why it waits or why its last attempt
+ended, all limits with their use, all pauses, and an enqueue form. An operator can set a limit, pause,
+resume and cancel. The address holds the view, so a link to a task works. It is one static page with the
+vendored Alpine.js over the REST endpoints. Every control is labelled and keyboard-operable, and the page
+fits a 375 px viewport.
 
 ### Reverse proxy
 

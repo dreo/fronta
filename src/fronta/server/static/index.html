@@ -67,7 +67,7 @@
   ul.findings li:last-child { border-bottom: 1px solid var(--line); }
   ul.findings .text { flex: 1 1 300px; min-width: 0; }
 
-  table { width: 100%; border-collapse: collapse; }
+  table { width: 100%; border-collapse: collapse; } table.old { opacity: 0.4; }
   th, td { text-align: left; padding: 9px 12px 9px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
   th { font-size: 13px; font-weight: 500; color: var(--muted); white-space: nowrap; }
   tbody tr:last-child td { border-bottom: 0; }
@@ -137,7 +137,7 @@
   <!-- What blocks? -->
   <section x-show="token && view === 'overview'" x-cloak aria-label="Overview">
     <div class="stack close" data-testid="verdict" x-show="stats">
-      <h2 :class="verdict().kind"><svg class="icon" aria-hidden="true"><use :href="'#' + verdict().kind"/></svg><span x-text="verdict().text"></span></h2>
+      <h2 :class="verdict().kind"><svg class="icon" :class="verdict().kind || 'good'" aria-hidden="true"><use :href="verdict().kind ? '#bad' : '#ok'"/></svg><span x-text="verdict().text"></span></h2>
       <p class="muted num" x-text="totals()"></p>
     </div>
     <ul class="plain findings" x-show="findings().length" data-testid="findings">
@@ -216,12 +216,12 @@
               <option value="">all states</option>
               <template x-for="s in ['queued', 'running', 'succeeded', 'failed', 'cancelled']" :key="s"><option :value="s" x-text="s" :selected="s === filters.state"></option></template>
             </select></label>
-          <label for="filter-key"><span>Key</span><input id="filter-key" x-model="filters.key" @change="filter()"></label>
+          <label for="filter-key"><span>Key</span><input id="filter-key" x-model.lazy="filters.key" @change="filter()"></label>
           <button type="button" @click="loadTasks(true)">Refresh</button>
           <label class="check"><input type="checkbox" x-model="auto"> every 5 s</label>
         </div>
         <div class="panel">
-          <table data-testid="tasks" x-show="tasks.length">
+          <table data-testid="tasks" x-show="tasks.length" :class="{ old: !isListed() }" :aria-busy="!isListed()">
             <thead><tr><th>Task</th><th>Type</th><th>State</th><th>Reason, or why it waits</th><th class="n">Attempts</th><th class="n">Created</th></tr></thead>
             <tbody>
               <template x-for="t in tasks" :key="t.id">
@@ -236,11 +236,11 @@
               </template>
             </tbody>
           </table>
-          <p class="muted" x-show="listed && !tasks.length">No task matches these filters.</p>
+          <p class="muted" x-show="isListed() && !tasks.length">No task matches these filters.</p>
         </div>
         <div class="row">
           <button type="button" x-show="next" :disabled="loadingCursor !== null" @click="loadTasks(false)">Load more</button>
-          <span class="muted small" aria-live="polite" x-text="listed ? count(tasks.length) + ' shown' : ''"></span>
+          <span class="muted small" aria-live="polite" x-text="isListed() ? count(tasks.length) + ' shown' : ''"></span>
         </div>
       </div>
 
@@ -278,6 +278,7 @@
   </section>
 
   <section x-show="token && view === 'limits'" x-cloak aria-label="Limits and pauses">
+    <p class="bad" x-show="silent" x-text="oldData()"></p>
     <div class="panel stack close">
       <h3>Limits</h3>
       <p class="muted" x-show="limits && !limits.length">No limit is set, and no task type names one.</p>
@@ -376,7 +377,7 @@ function dashboard() {
   return {
     token: '', tokenInput: '', error: '', notice: '', busy: false,
     view: 'overview', stats: null, limits: null, failed: [], seen: null, silent: false,
-    filters: { type: '', state: '', key: '' }, tasks: [], listed: false, next: null, auto: false,
+    filters: { type: '', state: '', key: '' }, tasks: [], asked: null, listed: null, next: null, auto: false,
     selected: null, task: null,
     types: [], form: { type: '', input: '{}', retries: 0, priority: 0, key: '', limit_key: '', run_at: '' }, enqueued: null,
     limitForm: { ...EMPTY_LIMIT }, pauseForm: '',
@@ -409,6 +410,7 @@ function dashboard() {
       const [view, query] = location.hash.replace(/^#\/?/, '').split('?');
       const params = new URLSearchParams(query);
       this.error = this.notice = '';
+      const before = this.view;
       this.view = ['tasks', 'limits', 'enqueue'].includes(view) ? view : 'overview';
       if (!this.token) return;
       if (this.view === 'overview' || this.view === 'limits') this.loadNow();
@@ -416,15 +418,16 @@ function dashboard() {
       if (this.view === 'enqueue') this.loadTypes();
       if (this.view === 'tasks') {
         const filters = Object.fromEntries(['type', 'state', 'key'].map(name => [name, params.get(name) || '']));
-        const same = this.listed && JSON.stringify(filters) === JSON.stringify(this.filters);
         this.filters = filters;
-        if (!same) this.loadTasks(true);
+        // Not when only another task is opened: the list stays as it is.
+        if (before !== 'tasks' || this.asked !== JSON.stringify(filters)) this.loadTasks(true);
         if (!this.stats) this.loadNow();  // the names for the filter, and why types wait
         this.selected = Number(params.get('task')) || null;
         if (this.selected) this.openTask(this.selected, true); else this.task = null;
       }
     },
     filter() { location.hash = this.href('tasks', this.filters); },
+    isListed() { return this.listed === JSON.stringify(this.filters); },  // the rows belong to these filters
 
     // ---------------------------------------------------------------- server
     signIn() {
@@ -435,7 +438,7 @@ function dashboard() {
     signOut(error = '') {
       try { localStorage.removeItem('fronta_token'); } catch (e) {}
       this.nowGen++; this.listGen++; this.taskGen++;  // drop what is on its way
-      Object.assign(this, { token: '', stats: null, limits: null, failed: [], tasks: [], listed: false, next: null, task: null, types: [], notice: '', error });
+      Object.assign(this, { token: '', stats: null, limits: null, failed: [], tasks: [], asked: null, listed: null, next: null, task: null, types: [], notice: '', error });
     },
     async api(method, path, body) {
       const headers = { Accept: 'application/json', Authorization: 'Bearer ' + this.token };
@@ -478,11 +481,11 @@ function dashboard() {
     dueUnder(l) { return this.stats ? this.stats.types.filter(t => t.limit === l.name).reduce((sum, t) => sum + t.queued_due, 0) : 0; },
     // Each worker ends the tasks of a lost one within seconds. So nobody is there to do it.
     allGone(t) { return t.lease_ended_s > LATE_S; },
-    // Tasks are due, nothing holds them, and still none starts.
+    // Tasks are due, nothing holds them, and still none starts. Other tasks of the same limit can hold them.
     noWorker(t) {
       const limit = this.limitOf(t);
       return t.waiting === null && t.running === 0 && t.oldest_due_age_s > LATE_S
-        && (!limit || limit.next_start_s === null || limit.next_start_s < -LATE_S);
+        && (!limit || (limit.running_now === 0 && (limit.next_start_s === null || limit.next_start_s < -LATE_S)));
     },
     tooFewWorkers(t) { return t.waiting === null && t.running > 0 && t.oldest_due_age_s > LATE_S && !this.restricts(this.limitOf(t)); },
     typeState(t) {
@@ -523,13 +526,14 @@ function dashboard() {
       return found;
     },
     recentFailures() { return this.failed.filter(t => this.seen - new Date(t.finished_at) < RECENT_MS).length; },
+    oldData() { return 'No answer since ' + (this.seen ? this.seen.toLocaleTimeString() : 'the start'); },
     verdict() {
-      if (this.silent) return { kind: 'bad', text: 'No answer since ' + (this.seen ? this.seen.toLocaleTimeString() : 'the start') };
+      if (this.silent) return { kind: 'bad', text: this.oldData() };
       if (this.stats && !this.stats.types.length) return { kind: 'hold', text: 'No worker has published a task type so far' };
       const problems = this.findings().filter(f => f.kind === 'bad').length;
       if (problems) return { kind: 'bad', text: problems === 1 ? '1 problem blocks tasks' : problems + ' problems block tasks' };
-      if (this.recentFailures()) return { kind: 'bad', text: 'Nothing blocks, but tasks fail' };
-      return { kind: 'ok', text: this.stats && this.stats.pauses.length ? 'Healthy, with a pause' : 'Healthy' };
+      if (this.recentFailures()) return { kind: 'hold', text: 'Nothing blocks, but tasks fail' };
+      return { kind: '', text: this.stats && this.stats.pauses.length ? 'Healthy, with a pause' : 'Healthy' };
     },
     totals() {
       if (!this.stats) return '';
@@ -583,14 +587,14 @@ function dashboard() {
       if (!reset && (cursor === null || this.loadingCursor === cursor)) return;  // nothing to load, or that page is on its way
       const gen = ++this.listGen;
       if (!reset) this.loadingCursor = cursor;
-      const query = this.href('', { ...this.filters, before: cursor }).slice(2);
+      const asked = this.asked = JSON.stringify(this.filters), query = this.href('', { ...this.filters, before: cursor }).slice(2);
       try {
         const page = await this.api('GET', '/tasks' + query);
         if (gen !== this.listGen) return;
         this.tasks = reset ? page.items : this.tasks.concat(page.items);
-        this.next = page.next; this.listed = true;
+        this.next = page.next; this.listed = asked;
       } catch (e) {
-        if (gen === this.listGen) this.fail(e);
+        if (gen === this.listGen) { this.asked = null; this.fail(e); }
       } finally {
         if (this.loadingCursor === cursor) this.loadingCursor = null;
       }

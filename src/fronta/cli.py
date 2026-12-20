@@ -134,7 +134,7 @@ def worker(target: str) -> None:
 )
 @click.option("--port", default=None, type=int, help="Port (default FRONTA_SERVER_PORT or 8000).")
 def server(host: str | None, port: int | None) -> None:
-    """Serve the REST API, and the MCP endpoint if `fronta[mcp]` is installed."""
+    """Serve the dashboard, the REST API and, with `fronta[mcp]`, the MCP endpoint."""
     configure_logging()
     try:
         from fronta.server import serve  # noqa: PLC0415  # the extra `server`

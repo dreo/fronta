@@ -156,6 +156,38 @@ async def test_the_first_view_says_what_blocks_and_an_operator_ends_it(dash, cli
     assert (await client.limits())[0].rate == 60
 
 
+async def test_the_first_view_says_that_no_worker_takes_the_tasks(dash, client, conn):
+    def published(name: str, limit: str | None = None) -> Any:
+        async def handler(ctx, inp):
+            del ctx, inp
+
+        return task(name, input=In, limit=limit)(handler)
+
+    types = [published("lonely"), published("shared", "site"), published("busy", "site")]
+    await client.store.publish_types(conn, [t.spec for t in types])
+    await client.set_limit("site", running=2)
+    for name in ("lonely", "shared", "busy"):
+        await dash.enqueue(name, {})
+    assert len((await client.store.claim(conn, ["busy"], "w", 600, 1)).tasks) == 1
+    await conn.execute("UPDATE fronta.tasks SET run_at = now() - interval '5 minutes'")
+    page = await dash.page()
+    await _sign_in(page, dash.base)
+    findings = page.locator("[data-testid=findings]")
+    await _text(page, "[data-testid=findings]", "No worker takes lonely.")
+    assert "1 task is due, the oldest for 5 min" in await findings.inner_text()
+    assert "shared" not in await findings.inner_text()  # `busy` can use its limit at this moment
+
+    async def lost(route: Any) -> None:  # the worker of this test would end a really lost task
+        answer = await (await route.fetch()).json()
+        answer["types"][0]["lease_ended_s"] = 300.0
+        await route.fulfill(json=answer)
+
+    await page.route("**/api/v1/stats", lost)
+    await _text(
+        page, "[data-testid=findings]", "No worker runs. The worker of busy is gone for 5 min"
+    )
+
+
 async def test_the_text_of_a_task_is_shown_and_never_interpreted(dash, client, conn):
     attack = "<img src=x onerror=window.hacked=1>"
 
@@ -229,6 +261,10 @@ async def test_no_request_without_a_token_and_no_stale_list_responses(dash):
     assert rows == 2, "the stale 'failed' response (no rows) must not overwrite the current list"
     assert await page.input_value("#filter-state") == ""
     assert first in [int(text) for text in await page.locator(f"{TASKS} a").all_inner_texts()]
+    await page.select_option("#filter-state", "failed")
+    await _text(page, "main", "No task matches these filters.")
+    await page.select_option("#filter-state", "succeeded")
+    await page.wait_for_function(f"document.querySelectorAll('{TASKS}').length === 2")
 
 
 async def test_one_request_per_submit_and_polling_scoped_to_the_selection(dash):
