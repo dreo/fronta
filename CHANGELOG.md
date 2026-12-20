@@ -46,9 +46,15 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   `run.cancel` commit together with the events, and so does your own SQL on `run.conn`. `Worker(..., workflows=[...])`, `client.list_runs()`,
   `workflows` in `stats()`, and the settings `FRONTA_WORKFLOW_CONCURRENCY`, `FRONTA_WORKFLOW_TIMEOUT_S`,
   `FRONTA_RUN_STATE_CAP` and `FRONTA_RUN_RETENTION_S`. [Rules](REFERENCE.md#workflow-runs).
+- `batch.run(workflow, id)` opens a run in the transaction of `batch.ack()`, for tasks that others started.
+  [Example](REFERENCE.md#event-feed).
 - `decide_start` of a workflow decides about each start of its tasks: start, `RunAt(time)` or
   `Stop(reason)`. New reason `stopped` and new value `workflow` of `waiting`.
   [Rules](REFERENCE.md#decide_start).
+- SQLite: `sqlite:///app.db` for small applications on one machine, also with several worker processes, and
+  `sqlite://` for tests. All operations except event subscriptions and workflow runs work as on PostgreSQL, and `bind`
+  takes connections of `sqlite3`, `aiosqlite` and SQLAlchemy. [Rules](REFERENCE.md#sqlite).
+- `Worker.run(until_idle=True)` ends when no task of this worker is open, for tests.
 - The settings `FRONTA_ATTEMPT_TIMEOUT_S` (3600) and `FRONTA_BACKOFF_S` (1) of the worker.
 - Scheduled tasks, retries and the tasks of a rate start on time: a worker sleeps exactly until the next
   of them. Before, it looked once per second. Several workers use all of a slow rate.

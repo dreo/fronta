@@ -11,6 +11,7 @@ from tests.test_operators import run_cli
 from tests.test_server import api, mcp_session, server  # noqa: F401  # fixtures
 from tests.workers import In, progress_task, sleep_task
 
+pytestmark = pytest.mark.postgres  # SQLite has no workflow runs yet
 HOSTILE = "a/b?c=<b>&\x1b[31m\u202e%00"
 
 

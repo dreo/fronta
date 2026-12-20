@@ -41,6 +41,7 @@ async def _remaining_lease(conn, task_id) -> float:
     return float((await cur.fetchone())[0])
 
 
+@pytest.mark.postgres
 async def test_a_claim_skips_a_locked_type_and_later_returns_a_full_lease(client, conn, dsn):
     await client.set_limit("service", running=2)
     await client.store.publish_types(conn, [limited_task.spec])
@@ -58,6 +59,7 @@ async def test_a_claim_skips_a_locked_type_and_later_returns_a_full_lease(client
     assert await _remaining_lease(conn, rows[0].id) > 1.5
 
 
+@pytest.mark.postgres
 async def test_a_renewal_does_not_wait_for_a_locked_row(client, conn, dsn):
     await client.store.publish_types(conn, [sleep_task.spec])
     task_id = await client.store.enqueue(conn, NewTask("sleep", "{}"))
@@ -77,6 +79,7 @@ async def test_a_renewal_does_not_wait_for_a_locked_row(client, conn, dsn):
     assert await _remaining_lease(conn, task_id) > 58
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("operation", ["complete", "release_claim"])
 async def test_completion_locks_follow_renewal_id_order(client, conn, dsn, operation):
     await client.store.publish_types(conn, [sleep_task.spec])
@@ -122,6 +125,7 @@ async def test_completion_locks_follow_renewal_id_order(client, conn, dsn, opera
         assert (await client.get_task(row.id)).state is expected
 
 
+@pytest.mark.postgres
 async def test_a_worker_behind_a_long_type_lock_runs_the_task_once_with_a_fresh_lease(
     client, dsn, settings, run_worker
 ):
@@ -245,7 +249,7 @@ async def test_a_late_claim_goes_back_when_its_handler_must_not_start(
         if event == "signal":
             worker.request_shutdown()
         elif first:
-            raise psycopg.OperationalError("simulated outage")
+            raise client.store.TEMPORARY_ERRORS[0]("simulated outage")
         return await original(*args)
 
     task_id = await client.enqueue(handler, In())
@@ -369,6 +373,7 @@ async def test_mixed_completions_fence_every_row_and_retry_idempotently(client, 
     assert fresh[7].state is State.RUNNING
 
 
+@pytest.mark.postgres
 async def test_batch_obeys_caller_rollback(client, conn, dsn):
     ids = await batch_seed(client, conn, count=4)
     rows = await batch_claims(client, conn)
@@ -398,7 +403,7 @@ async def test_worker_batch_retries_outage_and_uncertain_commit(
                 await original(c, batch)
             attempted.set()
             await release.wait()
-            raise psycopg.OperationalError("injected lost connection")
+            raise client.store.TEMPORARY_ERRORS[0]("injected lost connection")
         return await original(c, batch)
 
     monkeypatch.setattr(client.store, "complete", flaky)
@@ -418,6 +423,7 @@ async def test_worker_batch_retries_outage_and_uncertain_commit(
     assert [(await client.get_task(i)).attempt for i in ids] == [1] * len(ids)
 
 
+@pytest.mark.postgres
 async def test_a_result_the_database_refuses_fails_only_its_own_task(
     client, conn, monkeypatch, run_worker
 ):
@@ -449,6 +455,7 @@ async def test_a_result_the_database_refuses_fails_only_its_own_task(
     assert rows[0].error["type"] == "ResultSerializationError"
 
 
+@pytest.mark.postgres
 async def test_a_refused_result_inside_a_transaction_fails_only_its_own_task(client, conn):
     """The transaction goes on and commits the other outcomes together with its own writes."""
     ids = await batch_seed(client, conn, count=3)
@@ -467,6 +474,7 @@ async def test_a_refused_result_inside_a_transaction_fails_only_its_own_task(cli
     assert list(stored.values()) == [State.QUEUED]
 
 
+@pytest.mark.postgres
 async def test_a_connection_lost_while_a_refused_batch_is_split_loses_no_outcome(client, conn, dsn):
     """The rows are written one by one, but together: a repeated batch reports all of them."""
     ids = await batch_seed(client, conn, count=3)

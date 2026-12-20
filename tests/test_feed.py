@@ -2,6 +2,8 @@
 
 import asyncio
 import contextlib
+import signal
+import subprocess
 import sys
 from datetime import timedelta
 
@@ -10,9 +12,11 @@ import pytest
 
 from fronta import Client, ConfigurationError, Reason, State, TaskNotFound, Worker, postgres
 from fronta.model import NewTask
-from tests.conftest import settle, wait_until
+from tests.conftest import REPO, settle, wait_until, worker_env
 from tests.stress.backfill import feed_backfill_soak
 from tests.workers import In, sleep_task
+
+pytestmark = pytest.mark.postgres
 
 
 async def pull(feed):
@@ -144,6 +148,95 @@ async def test_reaction_enqueue_and_ack_share_a_transaction(client, conn):
         await batch.ack()
         assert (await client.get_task(child)).state is State.QUEUED
         assert await backlog(conn) == []
+
+
+class Document:
+    """Counts the tasks of one document that others started."""
+
+    async def on_events(self, run, events): ...
+
+
+async def _documents(client):
+    return {run.key: run.state for run in await client.list_runs()}
+
+
+async def test_a_run_in_a_batch_commits_with_the_ack(client, conn):
+    async with client.subscribe("workflow", states=[State.QUEUED], types=["source"]) as feed:
+        await client.store.enqueue(conn, NewTask("source", "{}"))
+        for _ in range(2):  # the first time without an ack
+            batch = await pull(feed)
+            assert await _documents(client) == {}
+            assert await client.list_tasks(type="sleep") == []
+            async with batch.run(Document(), "a") as run:
+                run.state["seen"] = run.state.get("seen", 0) + len(batch.events)
+                children = await run.enqueue_many(sleep_task, [In(), In()])
+        assert await _documents(client) == {}
+        await batch.ack()
+        assert await _documents(client) == {"a": {"seen": 1}}
+        assert sorted(t.id for t in await client.list_tasks(type="sleep")) == children
+        assert await backlog(conn) == []
+        with pytest.raises(RuntimeError, match="ended"):
+            async with batch.run(Document(), "a"):
+                pytest.fail("the batch is over")
+
+
+async def test_an_error_in_a_run_of_a_batch_undoes_only_that_run(client, conn):
+    async with client.subscribe("workflow", states=[State.QUEUED], types=["source"]) as feed:
+        await client.store.enqueue(conn, NewTask("source", "{}"))
+        batch = await pull(feed)
+
+        async def fail():
+            async with batch.run(Document(), "bad") as run:
+                run.state["seen"] = 1
+                await run.enqueue(sleep_task, In())
+                raise LookupError
+
+        with pytest.raises(LookupError):
+            await fail()
+        async with batch.run(Document(), "good") as run:
+            run.state["seen"] = 1
+        await batch.ack()
+    assert await _documents(client) == {"good": {"seen": 1}}
+    assert await client.list_tasks(type="sleep") == []
+    assert await backlog(conn) == []
+
+
+async def test_a_consumer_killed_before_the_ack_leaves_nothing_of_its_run(client, conn, settings):
+    consumer = """
+import asyncio, os, signal
+from fronta import Client
+from tests.test_feed import Document
+from tests.workers import In, sleep_task
+
+async def main():
+    async with Client() as client, client.subscribe("workflow", types=["source"]) as feed:
+        async for batch in feed:
+            async with batch.run(Document(), "a") as run:
+                run.state["seen"] = 1
+                await run.enqueue(sleep_task, In())
+            os.kill(os.getpid(), signal.SIGKILL)
+
+asyncio.run(main())
+"""
+    async with client.subscribe("workflow", states=[State.QUEUED], types=["source"]):
+        await client.store.enqueue(conn, NewTask("source", "{}"))
+    killed = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", consumer],
+        cwd=REPO,
+        env=worker_env(settings),
+        timeout=30,
+    )
+    assert killed.returncode == -signal.SIGKILL
+    async with client.subscribe("workflow", states=[State.QUEUED], types=["source"]) as feed:
+        batch = await pull(feed)
+        assert len(batch.events) == 1
+        async with batch.run(Document(), "a") as run:
+            assert run.state == {}
+            run.state["seen"] = 1
+        await batch.ack()
+    assert await _documents(client) == {"a": {"seen": 1}}
+    assert await client.list_tasks(type="sleep") == []
 
 
 async def test_rollback_savepoints_and_dedupe_publish_nothing_extra(client, conn, dsn):

@@ -173,6 +173,7 @@ class Gate:
     async def decide_start(self, run, task) -> None: ...
 
 
+@pytest.mark.postgres  # SQLite has no workflow runs yet
 async def test_the_first_view_names_each_type_that_does_not_start(dash, client, conn):
     """`busy` and `shared` have one limit with a free place, and `slow` starts, but late."""
     late = {name: _type(name) for name in ("lonely", "slow", "gated")}
@@ -212,6 +213,7 @@ async def test_the_first_view_names_each_type_that_does_not_start(dash, client, 
     await _text(page, FINDINGS, gone)
 
 
+@pytest.mark.postgres
 async def test_the_headline_follows_the_worst_state(dash, client, conn):
     """Each step adds a state that is worse than those before."""
     page = await dash.page()
@@ -238,6 +240,7 @@ async def test_the_headline_follows_the_worst_state(dash, client, conn):
     await _text(page, VERDICT, "No worker has published a task type so far")
 
 
+@pytest.mark.postgres  # SQLite has no workflow runs yet
 async def test_a_missing_workflow_class_is_named_with_its_events(dash, client, conn):
     async with client.run(Gate(), "a") as run:
         child = await run.enqueue(sleep_task, In())
@@ -252,6 +255,7 @@ async def test_a_missing_workflow_class_is_named_with_its_events(dash, client, c
     await _text(page, FINDINGS, text)
 
 
+@pytest.mark.postgres
 async def test_the_way_from_a_failing_workflow_to_its_run_and_tasks(dash, client, conn):
     """Also for names, a state and an error that are code for a browser or turn the text."""
     attack = "<img src=x onerror=window.hacked=1>\u202egnp.exe"
@@ -324,6 +328,7 @@ async def test_a_name_cannot_turn_the_order_of_a_sentence(dash, client):
     await _text(page, FINDINGS, "No worker has published a\\u202egnp.exe.")
 
 
+@pytest.mark.postgres  # SQLite has no workflow runs yet
 async def test_a_task_of_a_run_says_what_its_workflow_does(dash, client, conn):
     await client.store.publish_types(conn, [sleep_task.spec])
     async with client.run(Gate(), "a") as run:
@@ -355,9 +360,8 @@ async def test_the_text_of_a_task_is_shown_and_never_interpreted(dash, client, c
     failed = await dash.enqueue("hostile", {})
     await conn.execute(
         "UPDATE fronta.tasks SET state = 'failed', reason = 'error', finished_at = now(),"
-        " attempt = 1, error = jsonb_build_object('type', %(x)s::text, 'message', %(x)s::text,"
-        " 'traceback', %(x)s::text, %(x)s::text, 1) WHERE id = %(id)s",
-        {"x": attack, "id": failed},
+        " attempt = 1, error = %s WHERE id = %s",
+        (json.dumps({"type": attack, "message": attack, "traceback": attack, attack: 1}), failed),
     )
     page = await dash.page()
     await _sign_in(page, dash.base)

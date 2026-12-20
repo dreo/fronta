@@ -18,6 +18,8 @@ from fronta.model import Hint
 from tests.conftest import wait_until
 from tests.workers import In, limited_task, sleep_task
 
+pytestmark = pytest.mark.postgres
+
 
 @contextlib.asynccontextmanager
 async def _listening(dsn, *channels):
@@ -133,6 +135,25 @@ async def test_feed_hints_only_wake_subscribers_to_the_changed_states(client, ds
         assert await heard(0.5) == ["task:sleep"]
         client.store.wake([Hint("feed", State.SUCCEEDED)])
         assert await heard(5, 1) == ["fronta_feed"]
+
+
+async def test_only_the_ack_of_a_batch_wakes_for_the_tasks_of_its_runs(client, dsn):
+    class Flow:
+        async def on_events(self, run, events): ...
+
+    async with (
+        _listening(dsn) as heard,
+        client.subscribe("orders", states=["queued"], types=["sleep"]) as feed,
+    ):
+        await client.enqueue(sleep_task, In())
+        assert await heard(5, 1) == ["task:sleep"]
+        for _ in range(2):  # the first time without an ack
+            batch = await asyncio.wait_for(anext(feed), 3)
+            async with batch.run(Flow(), "a") as run:
+                await run.enqueue(limited_task, In())
+            assert await heard(0.3) == []
+        await batch.ack()
+        assert await heard(5, 1) == ["task:limited"]
 
 
 async def test_a_new_limit_and_the_end_of_a_limited_task_wake_the_workers(client, dsn, run_worker):

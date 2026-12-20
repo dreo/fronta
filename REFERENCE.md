@@ -18,7 +18,7 @@ security model. Pre-1.0, minor versions may change any of it; see the [changelog
 - Non-goals: cron; workflows (no DAG engine, dependencies, automatic triggers, durable steps,
   suspend or signals); inline execution; priority aging; tenant fairness; task
   expiry; cancellation propagation to children; exactly-once external effects; global ordering;
-  non-PostgreSQL backends; non-Linux sandboxing; result streaming; multi-tenancy; Windows.
+  other databases than PostgreSQL and SQLite; non-Linux sandboxing; result streaming; multi-tenancy; Windows.
   Task and event tables are unpartitioned; retention deletes old rows in batches.
 
 ## Architecture
@@ -87,6 +87,9 @@ a module can create its client at import time; `dsn` replaces the DSN of the set
 - There is no global registry: `fronta.Worker(client, [...], lifespan=asynccontextmanager)` lists
   the accepted task types explicitly. The lifespan yields application resources (pools,
   clients), exposed to handlers as `ctx.state`. The worker opens the client and closes it again.
+- `await worker.run()` works until SIGTERM. `run(until_idle=True)`, for tests, returns when no task of its
+  types is open, also none that is scheduled or runs in another worker. It raises `ConfigurationError` if
+  only tasks of paused types or of limits that nobody has set remain.
 - On start, a worker checks the installed schema version, then publishes each definition to
   `task_types` (name, executor, JSON schemas, tags, limit name, fingerprint, paused) in one
   transaction. A pause of the name or of a tag holds from the publication on. The same name with a
@@ -182,7 +185,7 @@ same worker accepts wakes it directly.
 | `client.bind(conn)` | the application | of the application | some milliseconds after the commit, [from the client](#wake-up) |
 | `batch` of a [feed](#event-feed) | `batch.ack()` | of the feed | after the commit |
 
-Each gives an object with `enqueue` and `enqueue_many`, with the same options as on the client, and
+The last three give an object with `enqueue`, `enqueue_many` and `run`, as on the client, and
 with `conn`, the psycopg connection for your own SQL. Use it only until its block ends. In a
 `transaction()` or a batch, do not commit or roll back `conn` yourself.
 
@@ -568,9 +571,9 @@ together when the block or the method ends, or not at all.
 - `await run.cancel()` cancels all open tasks and closes the run for good: `on_events` is not called
   any more, and new tasks and retries raise `RunClosed`. Running handlers are asked to stop, like after
   `client.cancel`. `run.cancelled` says if it was done.
-- In a transaction of yours, `run.cancel` and `client.cancel` lock the running tasks until it ends, and a
-  locked task cannot renew its lease: commit soon. After about `lease_s`, the worker stops the handler,
-  and the attempt ends as `worker_lost`, also if you roll back.
+- In a transaction of yours (`tx.run`), `run.cancel` locks the running tasks of the run until the
+  transaction ends, and a locked task cannot renew its lease: commit soon. After about `lease_s`, the
+  worker stops the handler, and the attempt ends as `worker_lost`, also if you roll back.
 
 ### `decide_start`
 
@@ -690,13 +693,32 @@ statements; existing backlog keeps its original filters. Reusing a name updates 
 competing consumers should specify the same filters. Connection failures surface to the caller;
 re-enter `subscribe` with the same name to resume.
 
-Each batch exposes `events` (`TaskEvent(seq, id, type, state, attempt, reason)`), `enqueue()` and
-`conn`, and holds row locks. `reason` says why the last attempt ended; events of a start and of a
+Each batch exposes `events` (`TaskEvent(seq, id, type, state, attempt, reason)`), `enqueue()`,
+`enqueue_many()`, `run()` and `conn`, and holds row locks. `reason` says why the last attempt ended; events of a start and of a
 success have none. `await batch.ack()` deletes its rows and commits, together with the tasks of
 `batch.enqueue()` and any reaction written on `batch.conn`. Advancing the iterator or leaving the context without ack rolls back for
 redelivery; a stale batch cannot be acknowledged. Keep batch handling short and never commit or
 roll back `batch.conn` yourself. Consumer crashes or ambiguous commit responses may cause
 redelivery, while database reactions sharing the acknowledgement transaction stay atomic.
+
+A workflow gets only the events of its own tasks. For tasks that others started, open its
+[run](#workflow-runs) in a batch:
+
+```python
+async with client.subscribe("count-uppercase", types=["uppercase"], states=["succeeded"]) as feed:
+    async for batch in feed:
+        tasks = [await client.get_task(event.id) for event in batch.events]
+        for task in sorted(tasks, key=lambda task: task.metadata["document"]):
+            async with batch.run(Document(), task.metadata["document"]) as run:
+                run.state["texts"] = run.state.get("texts", 0) + 1
+                await run.enqueue(word_count, Text(text=task.result["stdout"]))
+        await batch.ack()
+```
+
+The state and the tasks of the runs commit with `ack()`, so each delivered event counts once. An error in the
+block undoes only this block: let it leave the loop, or the `ack()` deletes the event. A run stays locked
+until the batch ends, and its `on_events` waits. If several consumers share a name, open the runs in one
+order, as `sorted` does here: else two batches can wait for each other, and PostgreSQL ends one with an error.
 
 Events cover enqueue, claim, every end of an attempt, release, queued cancel and manual requeue. Heartbeats, progress, dedupe hits, rejected writes,
 running cancellation requests and rolled-back transitions produce none. A transition inserts one
@@ -1026,7 +1048,7 @@ at startup. Durations are seconds and must be finite; caps are bytes.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FRONTA_DSN` | — | PostgreSQL connection string; required wherever Fronta opens its own connections |
+| `FRONTA_DSN` | — | PostgreSQL connection string or [SQLite address](#sqlite); required wherever Fronta opens its own connections |
 | `FRONTA_CONCURRENCY` | 10 | attempts a worker runs at once (both executors) |
 | `FRONTA_POOL_SIZE` | 4 | ordinary connections of a client, and the most that its open `transaction()` blocks use in addition; renewals have a reserved connection |
 | `FRONTA_CONNECT_TIMEOUT_S` / `FRONTA_STATEMENT_TIMEOUT_S` | 10 / 30 | connection/readiness and statement deadlines; each answer of the database may take the sum of both, so a connection that falls silent cannot hang a worker or a client; your own statements in `transaction()` and `bind()` have only the limit of the server |
@@ -1093,6 +1115,69 @@ has only the tasks of runs, and adds about 10% to their WAL.
 `gate` is the name of the workflow whose `decide_start` must permit the start, or `''`. It is in the queue
 indexes, so a claim does not read tasks that its worker cannot ask for. `claimed_at` is the time of a
 claim that waits for `decide_start`; it is null for all other tasks.
+
+### SQLite
+
+| Address | Database |
+|---|---|
+| `sqlite:///app.db` | a file, relative to the working directory |
+| `sqlite:////srv/app.db` | a file with an absolute path |
+| `sqlite://` | a temporary file of this client, for tests; it goes with the client |
+
+There is no `:memory:` mode and there are no parameters in the address. `fronta db init` or
+`await client.init()` creates the tables `fronta_tasks`, `fronta_limits` and others, also in a file that
+has the tables of your application. Workers, the server and the CLI take the same address. Psycopg is
+not imported. SQLite 3.37 or later is necessary.
+
+**What is different.** Tasks, limits, pauses, retries, leases and the server work as on PostgreSQL.
+`client.subscribe()`, `client.run()` and a worker with `workflows` raise `ConfigurationError`. All processes must run on one machine, on a local
+disk. The file is in WAL mode: a backup needs `VACUUM INTO` or the backup call of SQLite, not a copy of
+the file while a process uses it.
+
+**Wake-up.** There is no NOTIFY. Each worker looks every 50 ms if the file has a new commit, so it also
+hears of your own commit after `bind`. It starts scheduled tasks, retries and the tasks of a rate exactly on
+time, [as on PostgreSQL](#wake-up).
+
+**One writer.** SQLite permits one write transaction at a time for the whole file:
+
+- Keep your own write transactions shorter than a third of the lease. During this time no task starts,
+  ends or renews its lease. A `client.transaction()` takes the write lock at its begin.
+- Inside `async with client.transaction() as tx`, use `tx.enqueue`. A `client.enqueue` in the same asyncio
+  task would wait for itself, so it raises `RuntimeError`.
+- A write that gets no lock within `FRONTA_STATEMENT_TIMEOUT_S` raises `sqlite3.OperationalError` with the
+  path and the reason. The same is true for a full disk. Workers go on when the cause has gone.
+- Fronta calls SQLite only from its own threads, never on the event loop. Calls that wait at the same
+  moment share one commit. Busy workers leave the lock free for a fifth of the time, so that your own
+  connections get it within their usual 5 s.
+- `enqueue_many` is one statement, with the [same promises](#enqueue). What is said there about
+  savepoints, deadlocks and rights is about PostgreSQL only. The call holds the lock until all its tasks
+  are stored: for 10,000 tasks 0.1 to 0.4 s, for 100,000 tasks 1 to 4 s (the most if each has a `key` and
+  a `limit_key`; on a machine with much other work). If this is too long for the others, use several
+  calls.
+
+**Commits.** A file uses `synchronous=FULL`: an answer means that the commit survives a power loss.
+`sqlite://` does not wait for the disk.
+
+**`tx.conn`** runs your SQL in the dialect of the database: `?` on SQLite, `%s` on PostgreSQL.
+`await tx.conn.execute(sql, params)` gives a cursor with `fetchone`, `fetchall` and `async for`.
+
+**`client.bind(conn)`** takes a `sqlite3.Connection`, an `aiosqlite.Connection` or the driver connection of a
+SQLAlchemy session over aiosqlite ([same lines](#transactions) as for PostgreSQL). The task commits with your
+transaction. In the default mode of these drivers the enqueue opens it. If a connection commits each
+statement by itself (`isolation_level=None`, `autocommit=True`), `bind` raises `ConfigurationError` before it
+writes; execute `BEGIN IMMEDIATE` first. Three traps:
+
+- If your transaction reads before it writes, begin it with `BEGIN IMMEDIATE`. Else the write fails with
+  "database is locked" when another process has written in between.
+- With an SQLAlchemy `AsyncConnection`, call `begin()` before you take the driver connection. Without it,
+  SQLAlchemy does not know about the transaction and its `commit()` does nothing.
+- A plain `sqlite3` connection blocks your event loop while it waits for the lock. If a
+  `client.transaction()` of the same process holds the lock, both wait until "database is locked".
+
+**Speed**, on a machine with much other work (fsync 9 ms): 1,100 tasks without work per second with
+`FRONTA_CONCURRENCY=64` and 650 with 20, with four processes not more; 65 enqueues per second one after
+another, 6,000 at the same time; from the enqueue to the start 30 ms. An idle worker writes nothing and
+looks at the file every 50 ms (2% of a core).
 
 ### PostgreSQL configuration
 

@@ -15,6 +15,8 @@ from fronta.model import Hint
 from tests.conftest import running, wait_until
 from tests.workers import In, sleep_task
 
+pytestmark = pytest.mark.postgres
+
 _FULL = b"SFATAL\0VFATAL\0C53300\0Msorry, too many clients already\0\0"
 _READY = b"Z\0\0\0\5"
 
