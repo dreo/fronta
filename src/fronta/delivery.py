@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 from fronta import codec
 from fronta.client import LOOK_S
 from fronta.model import Completion, Hint, Reason, State
+from fronta.store import RunChanged
 from fronta.workflow import Run, RunAt, Stop, decide_start
 
 if TYPE_CHECKING:
@@ -127,6 +128,8 @@ class Deliveries:
                     if events and not run.cancelled:
                         await self.code.call(self.workflows[name].on_events(run, events))
                     in_code = False
+        except RunChanged:
+            log.debug("a run of %s has changed during on_events: called again", name)
         except Exception as exc:  # the transaction is rolled back, and the events stay
             if row is None or (isinstance(exc, store.TEMPORARY_ERRORS) and not in_code):
                 log.warning("delivery of run events failed (%s); trying again", exc)
@@ -267,6 +270,9 @@ class Decisions:
                 if answers:
                     applied = await store.complete(tx.conn, list(answers.values()))
                     tx._hints |= self.client._news(applied)
+        except RunChanged:
+            log.debug("a run of %s has changed during decide_start: called again", name)
+            return await self._ask(questions)
         except Exception as exc:  # the transaction is rolled back
             return await self._failed(questions, exc, in_code=in_code, late=limit.expired())
         for question in questions:

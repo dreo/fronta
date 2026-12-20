@@ -21,9 +21,9 @@ from fronta.model import Applied, Completion, Reason, State, TaskRow, Waiting
 
 if TYPE_CHECKING:
     import sqlite3
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Iterable, Iterator, Sequence
 
-TASK_COLUMNS = [f.name for f in fields(TaskRow) if f.name not in ("waiting", "run_id", "workflow")]
+TASK_COLUMNS = [f.name for f in fields(TaskRow) if f.name != "waiting"]
 _RETURNING = ", ".join(TASK_COLUMNS)
 
 _CLAIM_TASKS = 256
@@ -33,16 +33,19 @@ _PARK_KEYS = 100
 """What one claim does at most. The other writers wait for it."""
 
 _FINAL = {Reason.NON_RETRYABLE, Reason.INVALID_INPUT, Reason.INVALID_RESULT}
+_UNSTARTED = {"release", "stop", "postpone"}
+"""Kinds of a completion that say: the handler did not run."""
 
 # One statement adds the tasks and finds the owners of taken keys, so it is also complete on a
 # connection of the application. A key can come back as bytes there, so it always does.
 _ENQUEUE = """
 INSERT INTO fronta_tasks (type, state, priority, max_attempts, metadata, created_at, run_at,
-    key, limit_key, input)
-SELECT :type, 'queued', :priority, :max_attempts, :metadata, :now, coalesce(:run_at, :now), {task}
+    run_id, workflow, gate, key, limit_key, input)
+SELECT :type, 'queued', :priority, :max_attempts, :metadata, :now, coalesce(:run_at, :now),
+    :run_id, :workflow, coalesce(:gate, ''), {task}
 ON CONFLICT (type, key) WHERE key IS NOT NULL AND state IN ('queued', 'running')
     DO UPDATE SET max_attempts = max_attempts  -- no index has this column: the cheapest change
-RETURNING id, CAST(key AS BLOB)
+RETURNING id, CAST(key AS BLOB), run_id
 """
 ENQUEUE = _ENQUEUE.format(task=":key, :limit_key, :input WHERE true")
 ENQUEUE_MANY = _ENQUEUE.format(
@@ -53,25 +56,32 @@ ENQUEUE_MANY = _ENQUEUE.format(
 # The planner has no statistics and the application can create some, so INDEXED BY fixes the index.
 _NEXT_PRIORITY = """
 SELECT priority FROM fronta_tasks INDEXED BY fronta_tasks_type_queue_idx
-WHERE type = ? AND state = 'queued' AND NOT parked AND priority < ? ORDER BY priority DESC LIMIT 1
+WHERE type = ? AND gate = ? AND state = 'queued' AND NOT parked AND priority < ?
+ORDER BY priority DESC LIMIT 1
 """
 _DUE = """
 SELECT -priority, run_at, id, type, limit_key, length(input)
 FROM fronta_tasks INDEXED BY fronta_tasks_type_queue_idx
-WHERE type = ? AND state = 'queued' AND NOT parked AND priority = ?
+WHERE type = ? AND gate = ? AND state = 'queued' AND NOT parked AND priority = ?
     AND (run_at, id) > (?, ?) AND run_at <= ?
 ORDER BY run_at, id LIMIT ?
 """
 _FIRST_AFTER = """
 SELECT run_at FROM fronta_tasks INDEXED BY fronta_tasks_type_queue_idx
-WHERE type = ? AND state = 'queued' AND NOT parked AND priority = ? AND run_at > ?
+WHERE type = ? AND gate = ? AND state = 'queued' AND NOT parked AND priority = ? AND run_at > ?
 ORDER BY run_at LIMIT 1
 """
+# With a gate it is only claimed: `mark_started()` follows when `decide_start` permits it.
 _START = f"""
-UPDATE fronta_tasks SET state = 'running', attempt = attempt + 1, token = :token,
-    lease_until = :now + :lease_s, started_at = :now, worker = :worker, progress = NULL
+UPDATE fronta_tasks SET state = 'running', attempt = attempt + (gate = ''), token = :token,
+    lease_until = :now + :lease_s, claimed_at = iif(gate = '', NULL, :now),
+    started_at = iif(gate = '', :now, NULL), worker = :worker, progress = NULL
 WHERE id = :id RETURNING {_RETURNING}
 """  # noqa: S608  # our own column names
+_MARK_STARTED = """
+UPDATE fronta_tasks SET attempt = attempt + 1, started_at = :now, lease_until = :now + :lease_s
+WHERE id = :id AND token = :token AND started_at IS NULL AND cancel_requested_at IS NULL
+"""
 _RUNNING = """
 SELECT count(*) FROM fronta_tasks INDEXED BY fronta_tasks_running_key_idx
 WHERE state = 'running' AND type IN (SELECT name FROM fronta_task_types WHERE limit_name = ?)
@@ -85,25 +95,32 @@ _PARK = """
 UPDATE fronta_tasks SET parked = 1 WHERE id IN (
     SELECT id FROM fronta_tasks INDEXED BY fronta_tasks_limit_key_idx
     WHERE type = ? AND limit_key = ? AND state = 'queued' AND NOT parked AND run_at <= ?
-    ORDER BY priority DESC, run_at, id LIMIT ?)
+    ORDER BY gate, priority DESC, run_at, id LIMIT ?)
 """
-_IS_PARKED = """
-SELECT 1 FROM fronta_tasks INDEXED BY fronta_tasks_parked_idx
-WHERE type = ? AND limit_key = ? AND state = 'queued' AND parked LIMIT 1
+# One index step for each gate, however many tasks wait.
+_PARKED_GATES = """
+WITH RECURSIVE gates(gate) AS (
+    SELECT min(gate) FROM fronta_tasks INDEXED BY fronta_tasks_parked_idx
+    WHERE type = :type AND limit_key = :key AND state = 'queued' AND parked
+    UNION ALL
+    SELECT (SELECT min(gate) FROM fronta_tasks INDEXED BY fronta_tasks_parked_idx
+        WHERE type = :type AND limit_key = :key AND state = 'queued' AND parked AND gate > g.gate)
+    FROM gates g WHERE g.gate IS NOT NULL)
+SELECT gate FROM gates WHERE gate IS NOT NULL
 """
-# The best waiting tasks of a key: those that are parked return to the queue.
+# The best waiting tasks of a key and gate: those that are parked return to the queue.
 _UNPARK = """
 UPDATE fronta_tasks SET parked = 0 WHERE parked AND id IN (
     SELECT id FROM (
         SELECT * FROM (
             SELECT id, priority, run_at FROM fronta_tasks INDEXED BY fronta_tasks_parked_idx
-            WHERE type = :type AND limit_key = :key AND state = 'queued' AND parked
+            WHERE type = :type AND limit_key = :key AND gate = :gate AND state = 'queued' AND parked
             ORDER BY priority DESC, run_at, id LIMIT :slots)
         UNION ALL
         SELECT * FROM (
             SELECT id, priority, run_at FROM fronta_tasks INDEXED BY fronta_tasks_limit_key_idx
-            WHERE type = :type AND limit_key = :key AND state = 'queued' AND NOT parked
-                AND run_at <= :now
+            WHERE type = :type AND limit_key = :key AND gate = :gate AND state = 'queued'
+                AND NOT parked AND run_at <= :now
             ORDER BY priority DESC, run_at, id LIMIT :slots)
         ) ORDER BY priority DESC, run_at, id LIMIT :slots)
 """
@@ -233,7 +250,7 @@ def waiting(db: sqlite3.Connection, task: dict[str, Any], now: float) -> Waiting
             and running(db, limit.name, task["limit_key"]) >= limit.running_per_key
         ):
             return Waiting.KEY_LIMIT
-    return reason
+    return Waiting.WORKFLOW if reason is None and task["gate"] else reason
 
 
 # ---------------------------------------------------------------------- claim
@@ -273,23 +290,24 @@ type _Due = tuple[int, float, int, str, str | None, int]
 """Negative priority, run_at, id: the queue order. Then type, limit_key, length of the input."""
 
 
-def _due(
-    db: sqlite3.Connection, task_type: str, limit: Limit | None, now: float, size: int
+def _due(  # noqa: PLR0913  # one range of the queue, and how much of it
+    db: sqlite3.Connection, task_type: str, gate: str, limit: Limit | None, now: float, *, size: int
 ) -> Iterator[_Due]:
-    """The due tasks of a type, best first, until its limit is used up.
+    """The due tasks of a type and gate, best first, until its limit is used up.
 
     One index range for each priority, so scheduled tasks of a higher priority cost nothing. No
     cursor stays open between two parts, so the claim can change the rows meanwhile.
     """
     priority: float = math.inf
     while True:
-        row = db.execute(_NEXT_PRIORITY, (task_type, priority)).fetchone()
+        row = db.execute(_NEXT_PRIORITY, (task_type, gate, priority)).fetchone()
         if row is None:
             return
         priority = row[0]
         run_at, task_id, part = -math.inf, 0, size
         while part == size:
-            rows = db.execute(_DUE, (task_type, priority, run_at, task_id, now, size)).fetchall()
+            values = (task_type, gate, priority, run_at, task_id, now, size)
+            rows = db.execute(_DUE, values).fetchall()
             for task in rows:
                 if limit is not None and limit.left <= 0:
                     return
@@ -299,12 +317,13 @@ def _due(
                 _, run_at, task_id, *_ = rows[-1]
 
 
-def can_start(db: sqlite3.Connection, types: list[str]) -> bool:
+def can_start(db: sqlite3.Connection, types: list[str], workflows: Sequence[str]) -> bool:
     """A look without the write lock: most wake-ups find nothing to start."""
     now = time.time()
     return any(
-        next(_due(db, name, limit, now, 1), None) is not None
+        next(_due(db, name, gate, limit, now, size=1), None) is not None
         for name, limit in _startable(db, types, now).items()
+        for gate in ("", *workflows)
     )
 
 
@@ -324,6 +343,7 @@ class Claimed(NamedTuple):
 def claim(  # noqa: PLR0913  # the inputs of `Store.claim`
     db: sqlite3.Connection,
     types: list[str],
+    workflows: Sequence[str],
     count: int,
     *,
     worker: str,
@@ -337,7 +357,11 @@ def claim(  # noqa: PLR0913  # the inputs of `Store.claim`
     rows: list[tuple[Any, ...]] = []
     size = parked = full_keys = 0
     again = False
-    queues = [_due(db, name, limit, now, most) for name, limit in limits.items()]
+    queues = [
+        _due(db, name, gate, limit, now, size=most)
+        for name, limit in limits.items()
+        for gate in ("", *workflows)
+    ]
     for _, _, task_id, task_type, key, length in heapq.merge(*queues) if most > 0 else ():
         limit = limits[task_type]
         if limit is not None:
@@ -376,6 +400,17 @@ def _set_empty_at(db: sqlite3.Connection, limit: str, empty_at: float) -> None:
     db.execute("UPDATE fronta_limits SET empty_at = ? WHERE name = ?", (empty_at, limit))
 
 
+def mark_started(
+    db: sqlite3.Connection, leases: Iterable[tuple[int, UUID]], lease_s: float
+) -> set[int]:
+    values = {"now": time.time(), "lease_s": lease_s}
+    return {
+        task_id
+        for task_id, token in leases
+        if db.execute(_MARK_STARTED, {**values, "id": task_id, "token": str(token)}).rowcount
+    }
+
+
 # ---------------------------------------------------------------------- the end of attempts
 
 
@@ -384,6 +419,7 @@ class _Ended(NamedTuple):
     type: str
     limit_key: str | None
     state: State
+    workflow: str | None
     unstarted: float | None  # the time of the claim, if the handler never started
 
 
@@ -395,33 +431,30 @@ def complete(
     ended = []
     for done in completions:
         row = db.execute(
-            "SELECT type, limit_key, reason, attempt, max_attempts, started_at, run_at,"
-            " cancel_requested_at FROM fronta_tasks WHERE id = ? AND token = ?",
+            "SELECT type, limit_key, reason, attempt, max_attempts, run_at, cancel_requested_at,"
+            " workflow, started_at, claimed_at FROM fronta_tasks WHERE id = ? AND token = ?",
             (done.id, str(done.token)),
         ).fetchone()
         if row is None:
             continue
-        task_type, key, reason, attempt, max_attempts, started_at, run_at, cancel = row
-        released = done.kind == "release"
+        task_type, key, reason, attempt, max_attempts, run_at, cancel, workflow, *since = row
+        started_at, claimed_at = since
+        released, unstarted = done.kind == "release", done.kind in _UNSTARTED
         if done.kind == "succeed":
             state = State.SUCCEEDED
         elif done.reason in _FINAL:
             state = State.FAILED
-        elif cancel is not None:
+        elif cancel is not None or done.kind == "stop":
             state = State.CANCELLED
-        elif released or attempt < max_attempts:
+        elif unstarted or attempt < max_attempts:
             state = State.QUEUED
         else:
             state = State.FAILED
         if state is State.QUEUED and not released:
-            run_at = now
-            if done.reason not in (Reason.SHUTDOWN, Reason.WORKER_LOST):
-                # Doubled with each attempt, at most one hour, with jitter.
-                wait = min(3600, backoff_s * 2 ** min(attempt - 1, 64))
-                run_at += wait * random.uniform(0.5, 1)  # noqa: S311
+            run_at = _next_try(done, attempt, now, backoff_s)
         if state is State.CANCELLED:
-            reason = Reason.CANCELLED
-        elif not released:
+            reason = Reason.STOPPED if cancel is None else Reason.CANCELLED
+        elif not unstarted:
             reason = done.reason
         db.execute(
             _END,
@@ -430,21 +463,35 @@ def complete(
                 "state": state,
                 "reason": reason,
                 "result": done.data if done.kind == "succeed" else None,
-                "error": done.data if done.kind == "fail" else None,
+                "error": None if done.kind == "succeed" else done.data,
                 # A released task never started: its attempt and its place in the queue come back.
-                "attempt": attempt - 1 if released else attempt,
+                # If it still waited for `decide_start`, it has not used an attempt.
+                "attempt": attempt - 1 if released and started_at is not None else attempt,
                 "started_at": None if released else started_at,
                 "run_at": run_at,
                 "now": now,
             },
         )
-        ended.append(_Ended(done.id, task_type, key, state, started_at if released else None))
+        told = None if state is State.QUEUED else workflow
+        claimed = (claimed_at or started_at) if unstarted else None
+        ended.append(_Ended(done.id, task_type, key, state, told, claimed))
     limit_of = limits_of(db, {task.type for task in ended})
     woken = _after_stop(db, [(limit_of[t.type], t) for t in ended if t.type in limit_of], now)
-    return [
-        Applied(t.id, t.type, t.state, limit if (limit := limit_of.get(t.type)) in woken else None)
-        for t in ended
-    ]
+    free = {t.id: limit for t in ended if (limit := limit_of.get(t.type)) in woken}
+    return [Applied(t.id, t.type, t.state, free.get(t.id), t.workflow) for t in ended]
+
+
+def _next_try(done: Completion, attempt: int, now: float, backoff_s: float) -> float:
+    if done.run_at is not None and done.run_at.timestamp() > now:
+        return done.run_at.timestamp()
+    if done.kind == "postpone":
+        # A time that has passed comes from a clock that is behind: it must not ask again at once.
+        return now + (10 if done.run_at is None else 1)
+    if done.reason in (Reason.SHUTDOWN, Reason.WORKER_LOST):
+        return now
+    # Doubled with each attempt, at most one hour, with jitter.
+    wait: float = min(3600, backoff_s * 2 ** min(attempt - 1, 64))
+    return now + wait * random.uniform(0.5, 1)  # noqa: S311
 
 
 def _after_stop(
@@ -486,24 +533,29 @@ def _give_back(db: sqlite3.Connection, limit: Limit, claimed: list[float], now: 
 def unpark(db: sqlite3.Connection, keys: Iterable[tuple[str, str]]) -> Counter[str]:
     """Return the first waiting tasks of these (limit, limit_key): limit -> number.
 
-    For each type of the limit as many as the key has free slots, so no type can stop the others,
-    also if it is paused or has no worker.
+    For each type and gate as many as the key has free slots, so none can stop the others, also if
+    it is paused or has no worker.
     """
     returned: Counter[str] = Counter()
     for name, key in keys:
-        types = [t for t in _types_of(db, name) if db.execute(_IS_PARKED, (t, key)).fetchone()]
-        limit = get_limit(db, name) if types else None
+        queues = [
+            {"type": task_type, "key": key, "gate": gate}
+            for task_type in _types_of(db, name)
+            for (gate,) in db.execute(_PARKED_GATES, {"type": task_type, "key": key}).fetchall()
+        ]
+        limit = get_limit(db, name) if queues else None
         if limit is None or limit.running_per_key is None:
             continue
         slots = limit.running_per_key - running(db, name, key)
-        for task_type in types if slots > 0 else ():
-            values = {"type": task_type, "key": key, "slots": slots, "now": time.time()}
+        for parked in queues if slots > 0 else ():
+            values = {**parked, "slots": slots, "now": time.time()}
             returned[name] += db.execute(_UNPARK, values).rowcount
     return +returned
 
 
 EXPIRED = (
-    "SELECT id, token, worker FROM fronta_tasks WHERE state = 'running' AND lease_until < ?"
+    "SELECT id, token, worker, started_at FROM fronta_tasks"
+    " WHERE state = 'running' AND lease_until < ?"
     " ORDER BY lease_until LIMIT ?"
 )
 
@@ -511,7 +563,10 @@ EXPIRED = (
 def reap(db: sqlite3.Connection, most: int, backoff_s: float) -> list[Applied]:
     rows = db.execute(EXPIRED, (time.time(), most)).fetchall()
     lost = []
-    for task_id, token, worker in rows:
+    for task_id, token, worker, started_at in rows:
+        if started_at is None:  # `decide_start` had not answered: no handler ran
+            lost.append(Completion(task_id, UUID(token), "release"))
+            continue
         message = f"worker {worker} did not renew its lease; perhaps the handler ran"
         error = codec.encode({"message": message})
         lost.append(Completion(task_id, UUID(token), "fail", Reason.WORKER_LOST, error))
@@ -528,8 +583,10 @@ def release_claim(db: sqlite3.Connection, token: UUID, backoff_s: float) -> list
 # ---------------------------------------------------------------------- waiting for work
 
 
-def next_wake(db: sqlite3.Connection, types: list[str], since_s: float) -> float | None:
-    """One index step for each priority of each type, as in a claim.
+def next_wake(
+    db: sqlite3.Connection, types: list[str], workflows: Sequence[str], since_s: float
+) -> float | None:
+    """One index step for each priority of each type and gate, as in a claim.
 
     It goes to the first task later than the last look, or, while the limit of the type has no
     token, to its first task at all. A limit without a free slot is left out: the end of a running
@@ -546,10 +603,11 @@ def next_wake(db: sqlite3.Connection, types: list[str], since_s: float) -> float
             if limit.rate is not None:
                 token_at = limit.empty_at + limit.interval_s
         after = now - since_s if token_at <= now - since_s else -math.inf
-        priority: float = math.inf
-        while (row := db.execute(_NEXT_PRIORITY, (name, priority)).fetchone()) is not None:
-            (priority,) = row
-            first = db.execute(_FIRST_AFTER, (name, priority, after)).fetchone()
-            if first is not None:
-                times.append(max(first[0], token_at))
+        for gate in ("", *workflows):
+            priority: float = math.inf
+            while row := db.execute(_NEXT_PRIORITY, (name, gate, priority)).fetchone():
+                (priority,) = row
+                first = db.execute(_FIRST_AFTER, (name, gate, priority, after)).fetchone()
+                if first is not None:
+                    times.append(max(first[0], token_at))
     return min(times) - now if times else None

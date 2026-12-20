@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections import Counter
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
@@ -30,8 +30,6 @@ from fronta import (
 from fronta.config import Settings
 from tests.conftest import FAST, wait_until
 from tests.workers import In, Ledger, sleep_task
-
-pytestmark = pytest.mark.postgres  # SQLite has no workflow runs yet
 
 
 class Job(BaseModel):
@@ -192,6 +190,7 @@ async def test_a_run_has_one_holder_at_a_time(client, settings):
     assert len(await client.list_tasks()) == 2
 
 
+@pytest.mark.postgres  # on SQLite the second transaction waits for the whole file
 async def test_a_run_in_use_for_too_long_is_an_error(client, conn):
     c = Client(settings=client.settings.model_copy(update={"statement_timeout_s": 0.5}))
     workflow = Recorder()
@@ -477,7 +476,8 @@ async def test_an_old_failure_does_not_mark_a_healthy_run(client, conn):
 
     async with client.transaction() as tx:
         failed, seqs = await deliver(tx)
-        assert await store.fail_run(conn, failed, seqs, error) == 0  # somebody works on it
+        if not client.settings.dsn.startswith("sqlite"):  # there it waits for the transaction
+            assert await store.fail_run(conn, failed, seqs, error) == 0  # somebody works on it
     async with client.transaction() as tx:
         row, delivered = await deliver(tx)
         await store.save_run(tx.conn, row, None, delivered)
@@ -486,6 +486,7 @@ async def test_an_old_failure_does_not_mark_a_healthy_run(client, conn):
     assert (row.failures, row.error) == (0, None)
 
 
+@pytest.mark.postgres  # on SQLite an open run holds up every write
 async def test_open_runs_do_not_hold_up_completions(client, run_worker):
     """Who holds a run stops only its own events, not the tasks and not the other runs."""
     workflow = Recorder()
@@ -518,9 +519,13 @@ async def test_a_large_run_does_not_starve_a_small_one(client, conn, run_worker)
             for k in range(n):
                 await run.enqueue(job_task, Job(n=k))
     await conn.execute(
-        "WITH done AS (UPDATE fronta.tasks SET state = 'succeeded', attempt = 1, result = '1',"
-        " finished_at = now() RETURNING *) INSERT INTO fronta.run_events"
-        " (workflow, run_id, task_id) SELECT workflow, run_id, id FROM done ORDER BY id"
+        "UPDATE fronta.tasks SET state = 'succeeded', attempt = 1, result = '1',"
+        " finished_at = now()"
+    )
+    await conn.execute(  # on SQLite, a trigger has done it
+        "INSERT INTO fronta.run_events (workflow, run_id, task_id)"
+        " SELECT workflow, run_id, id FROM fronta.tasks"
+        " WHERE id NOT IN (SELECT task_id FROM fronta.run_events) ORDER BY id"
     )
     async with run_worker(Worker(workflow_worker, [], workflows=[workflow])):  # only workflows
         await until_seen(workflow, "large", 1500)
@@ -532,18 +537,20 @@ async def test_a_large_run_does_not_starve_a_small_one(client, conn, run_worker)
 async def test_many_failing_runs_do_not_hold_up_the_others(client, conn):
     """A class can fail for thousands of runs. Each search for the next run passes all of them."""
     await conn.execute(
-        "WITH r AS (INSERT INTO fronta.runs (workflow, key, failures, not_before)"
-        " SELECT 'W', n::text, 1, CASE WHEN n NOT IN (3, 1500, 1501, 2000) THEN"
-        " now() + interval '1 hour' END FROM generate_series(1, 2000) n RETURNING *)"
-        " INSERT INTO fronta.run_events (workflow, run_id, task_id) SELECT workflow, id, 1 FROM r"
-        " WHERE key <> '2000'"  # without news
+        "INSERT INTO fronta.runs (workflow, key, failures, not_before)"
+        " SELECT 'W', g::text, 1, CASE WHEN g NOT IN (3, 1500, 1501, 2000) THEN"
+        " now() + interval '1 hour' END FROM generate_series(1, 2000) g"
     )
-    query = "SELECT key FROM fronta.next_run('W', %s)"
-    async with conn.transaction():
-        found = []
-        for after in (0, 3, 1500, 1501):
-            found += await (await conn.execute(query, (after,))).fetchall()
-        assert found == [("3",), ("1500",), ("1501",), ("3",)]
+    await conn.execute(
+        "INSERT INTO fronta.run_events (workflow, run_id, task_id)"
+        " SELECT workflow, id, 1 FROM fronta.runs WHERE key <> '2000'"  # without news
+    )
+    async with client.transaction() as tx:
+        found = [await client.store.next_run(tx.conn, "W", n) for n in (0, 3, 1500, 1501)]
+        assert [run.key for run in found] == ["3", "1500", "1501", "3"]
+        if client.settings.dsn.startswith("sqlite"):
+            return
+        query = "SELECT key FROM fronta.next_run('W', %s)"
         async with client.store.short() as other:  # they are locked now
             assert await (await other.execute(query, (0,))).fetchall() == []
     for _ in range(3):  # the first calls of a connection also read the catalog
@@ -590,8 +597,8 @@ async def test_events_wait_for_a_worker_with_the_class(
         assert (backlog.events, backlog.failing_runs) == (1, 0)
         assert backlog.oldest_event_age_s > 1
         # No retention time removes what is not delivered.
-        await conn.execute("UPDATE fronta.tasks SET finished_at = now() - interval '1 year'")
-        await conn.execute("UPDATE fronta.runs SET updated_at = now() - interval '1 year'")
+        await conn.execute("UPDATE fronta.tasks SET finished_at = now() - interval '9000 hour'")
+        await conn.execute("UPDATE fronta.runs SET updated_at = now() - interval '9000 hour'")
         assert await client.store.purge_tasks(conn, 60, 10) == 0
         assert await client.store.purge_runs(conn, 60, 60, 10) == 0
     async with run_worker(Worker(client, [], workflows=[workflow])):
@@ -700,6 +707,7 @@ async def test_a_retry_is_for_one_end_of_a_task(client, conn, run_worker):
     assert await count(conn, "SELECT count(*) FROM fronta.run_events") == 1
 
 
+@pytest.mark.postgres  # on SQLite an open transaction holds up every write
 async def test_a_refused_retry_does_not_hold_up_the_task(client, run_worker):
     workflow = Recorder()
     async with run_worker(Worker(client, [job_task], workflows=[workflow])):
@@ -716,14 +724,14 @@ async def test_a_refused_retry_does_not_hold_up_the_task(client, run_worker):
             await wait_until(finished, timeout=5)
 
 
-async def test_the_delay_of_a_retry_begins_with_the_call(client, conn):
+async def test_the_delay_of_a_retry_begins_with_the_call(client):
     """Not with the transaction, which can have waited for the run."""
     async with client.run(Recorder(), "a") as run:
         one = await run.enqueue(job_task, Job())
     await client.cancel(one)
     async with client.run(Recorder(), "a") as run:
         await asyncio.sleep(0.5)
-        (now,) = await (await conn.execute("SELECT clock_timestamp()")).fetchone()
+        now = datetime.now(UTC)
         assert await run.retry(one, delay=0.4)
     assert (await client.get_task(one)).run_at >= now + timedelta(seconds=0.4)
 
@@ -838,15 +846,15 @@ async def test_the_purge_deletes_closed_and_idle_runs(client, conn):
     await client.cancel(ids["events"])
     await client.cancel(ids["recent"])
     await conn.execute(
-        "DELETE FROM fronta.run_events e USING fronta.runs r"
-        " WHERE r.id = e.run_id AND r.key = 'recent'"
+        "DELETE FROM fronta.run_events"
+        " WHERE run_id IN (SELECT id FROM fronta.runs WHERE key = 'recent')"
     )
     await conn.execute(
-        "UPDATE fronta.runs SET created_at = now() - interval '30 days',"
-        " updated_at = now() - interval '30 days' WHERE key <> 'recent'"
+        "UPDATE fronta.runs SET created_at = now() - interval '720 hour',"
+        " updated_at = now() - interval '720 hour' WHERE key <> 'recent'"
     )
     await conn.execute(
-        "UPDATE fronta.runs SET cancelled_at = now() - interval '8 days' WHERE key = 'closed'"
+        "UPDATE fronta.runs SET cancelled_at = now() - interval '192 hour' WHERE key = 'closed'"
     )
     day = 86400.0
     assert await client.store.purge_runs(conn, 7 * day, 90 * day, 10) == 1
@@ -861,7 +869,7 @@ async def test_the_purge_deletes_closed_and_idle_runs(client, conn):
         pass
     assert await client.store.purge_runs(conn, 7 * day, 20 * day, 10) == 0
     await conn.execute(
-        "UPDATE fronta.runs SET updated_at = now() - interval '30 days' WHERE key = 'idle'"
+        "UPDATE fronta.runs SET updated_at = now() - interval '720 hour' WHERE key = 'idle'"
     )
     assert await client.store.purge_runs(conn, 7 * day, 20 * day, 1) == 1
     assert {r.key for r in await client.list_runs()} == {

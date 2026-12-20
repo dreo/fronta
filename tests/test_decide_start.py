@@ -25,8 +25,6 @@ from fronta import (
 from tests.conftest import running, wait_until
 from tests.test_operators import run_cli
 
-pytestmark = pytest.mark.postgres  # SQLite has no workflow runs yet
-
 
 class Job(BaseModel):
     n: int = 0
