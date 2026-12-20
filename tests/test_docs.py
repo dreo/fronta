@@ -69,6 +69,7 @@ def blocks(text: str) -> list[str]:
 
 async def execute(code: str, names: dict[str, Any]) -> None:
     """Run it with `await` outside of a function, like `python -m asyncio`."""
+    code = re.sub("(?m)^asyncio.run\\((.*)\\)$", r"await \1", code)  # a loop runs already
     compiled = compile(code, "<example>", "exec", ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
     result = eval(compiled, names)  # noqa: S307  # our own documents
     if inspect.isawaitable(result):
@@ -128,16 +129,17 @@ async def test_readme(names, client, conn, capsys):
             async with consuming(code, names, client):
                 pass
             continue
-        await execute(code, names)
+        async with running(Worker(client, [names["word_count"]])):
+            await execute(code, names)
         if test := names.pop("test_word_count", None):
             await test()
-        if program := names.pop("main", None):
-            async with running(Worker(client, [names["word_count"]])):
-                await program()
     out = capsys.readouterr().out
     assert "succeeded {'words': 3} None" in out
     assert "words: 5" in out
-    assert await (await conn.execute("SELECT body FROM documents")).fetchall() == [("hello world",)]
+    assert await (await conn.execute("SELECT body FROM documents")).fetchall() == [
+        ("hello world",),
+        ("one two",),
+    ]
 
 
 @pytest.mark.postgres

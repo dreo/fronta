@@ -283,7 +283,8 @@ await client.set_limit(
   is two keys.
 - **Until somebody sets the limit, its tasks wait.** So a wrong name cannot start tasks without their limit.
   The worker warns at its start.
-- Each call replaces all numbers. A limit without numbers holds nothing back.
+- **Each call replaces all numbers**, also `fronta limit set`: what you leave out is no limit any more. A limit
+  without numbers holds nothing back.
 - Call it from a deployment script, or use `fronta limit set website --rate 50 --per 1 --burst 5 --running 10
   --running-per-key 3`. At each start of the application it would overwrite what an operator has changed.
 - A change is exact from the return of the call. It stops no running tasks.
@@ -341,7 +342,7 @@ limits and between workers. A type that starts some tasks, but too few, has null
 | `list_runs(...)`, `cancel_run(id)` | `fronta run list`, `get`, `cancel` | [runs](#look-at-a-run) |
 | `stats()` | `fronta stats` | what runs, what waits and why |
 
-`stats()` reads everything at one moment:
+The commands need the address of the database in `FRONTA_DSN` or `--dsn`. `stats()` reads everything at one moment:
 
 - `types`: for each type `tags`, `limit`, `waiting`, `workflow`, `queued_due`, `queued_scheduled`,
   `queued_parked` (the part of `queued_due` whose key is full), `running`, `oldest_due_age_s`, and
@@ -360,8 +361,8 @@ exit status. `fronta worker module:attr` does the same for a `Worker` in your mo
 thread. `FRONTA_CONCURRENCY` tasks run at once; one claim takes at most 256 tasks and 512 KiB of inputs. With
 `until_idle=True` it ends by itself, for [tests](#test-your-application).
 
-Each worker also takes over the tasks of dead workers (every `FRONTA_REAPER_INTERVAL_S`, up to 100 each time)
-and deletes [what is too old](#retention-and-transaction-hygiene).
+Each worker also looks for the tasks of dead workers, about every `FRONTA_REAPER_INTERVAL_S` and up to 100 each
+time, so such a task ends as `worker_lost` up to 50 s after its worker with the default settings. And it deletes [what is too old](#retention-and-transaction-hygiene).
 
 ### Stop a worker
 
@@ -422,7 +423,8 @@ together at the end, or nothing after an error.
   belongs to an active task outside of this run, they raise `KeyInUse`, because the run would never hear of
   its end.
 - `await run.retry(event or id, delay=0)` starts a failed or cancelled task of this run once more, without
-  further retries. It returns False if the task already runs again or has ended again since this event.
+  further retries. Use it if the class must decide; `retries=` in `run.enqueue` repeats without asking it. It
+  returns False if the task already runs again or has ended again since this event.
   `NotRequeueable`: the task has succeeded. `TaskNotFound`: it is not of this run, or it was deleted after
   `retention_s`; then add a new task.
 - `await run.cancel()` cancels all open tasks and closes the run for good: `on_events` is not called any more,
@@ -501,7 +503,7 @@ class Budget:
 `await client.list_runs(workflow=, id=, before=, limit=50)` returns the runs, newest first, with `id`, `key`, `state`,
 `cancelled_at`, `failures`, `error`, `not_before` and times. It locks and creates nothing. Here `key` is the id that
 your code gave (`"monday"`), and `id` is the number of the row, as in the dashboard, REST, MCP and the terminal:
-two workflows can use the same `key`.
+two workflows can use the same `key`. A run whose tasks have all ended stays `open`; nothing must close it.
 
 `await client.cancel_run(id)` takes the number and does the same as `run.cancel()`, so it also ends a run whose
 class is gone or fails. It waits for others who have the run open; after `statement_timeout_s` it raises

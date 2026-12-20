@@ -31,7 +31,7 @@ import asyncio
 import fronta
 from pydantic import BaseModel
 
-client = fronta.Client("sqlite:///words.db")
+client = fronta.Client("sqlite:///words.db")  # a file in the current directory
 
 
 class Text(BaseModel):
@@ -58,7 +58,9 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-The input of a task is a Pydantic model, the result is JSON.
+The input of a task is a Pydantic model, the result is JSON. `ctx` has the `task_id`, the `attempt` (1 for the
+first), a `log`, and the `client` of the worker: use this one in a task, for your own SQL and for new tasks. What
+the task stores with `await ctx.progress({"page": 3})`, others can read while it runs.
 
 ## The same on PostgreSQL
 
@@ -68,15 +70,17 @@ Change one line in `words.py`. The client then reads its address from `FRONTA_DS
 client = fronta.Client()
 ```
 
-In production, the workers are processes of their own:
+In production, the workers are processes of their own. With a SQLite file this works too, on one machine:
 
 ```bash
 export FRONTA_DSN=postgresql://user:password@localhost/app  # PostgreSQL 16 or later
 fronta db init              # once for each database, in place of client.init()
 fronta worker words:worker  # in a second terminal; as many as you want, also on other machines
+fronta stats                # what runs, what waits and why
 ```
 
-The application only enqueues. It opens the client once, at its start, and closes it at its end:
+The worker has the address from its client; the other commands need `FRONTA_DSN` or `--dsn`, also for SQLite
+(`sqlite:///words.db`). The application only enqueues. It opens the client at its start and closes it at its end:
 
 ```python
 # app.py
@@ -93,12 +97,11 @@ async def main() -> None:
         print(task.state, task.result, task.error)
 
 
-if __name__ == "__main__":
-    asyncio.run(main())
+asyncio.run(main())
 ```
 
-`get_task` also has the progress, which a task reports with `await ctx.progress({"page": 3})`. To react to
-the end of tasks without asking for each one, use a [workflow](#workflows) or the [event feed](#event-feed).
+To react to the end of tasks without asking for each one, use a [workflow](#workflows) or the
+[event feed](#event-feed).
 
 ## Test your application
 
@@ -119,8 +122,8 @@ async def test_word_count() -> None:
         assert (await client.get_task(task_id)).result == {"words": 2}
 ```
 
-Retries, limits, transactions and workflows work here as in production.
-[More about tests](REFERENCE.md#test-your-application).
+Retries, limits, transactions and workflows work here as in production. Set `FRONTA_BACKOFF_S=0` for the tests, so
+that they do not wait before a retry. [More about tests](REFERENCE.md#test-your-application).
 
 ## Retries, limits and pauses
 
@@ -143,12 +146,13 @@ than once, so a repetition must do no harm. A task raises `fronta.NonRetryableEr
 no sense. After a failure, `task.reason` says why: `error`, `timeout`, `worker_lost` ("perhaps it ran") and
 [others](REFERENCE.md#retries-and-reasons). `await client.requeue(task_id)` starts the task once more.
 
-**Limits** have a name and belong to the database. Here at most 50 tasks start in a second, and 3 run at once
-for each customer; the others wait and do not hold up other customers. Until somebody sets the limit, its
-tasks wait. An operator can change it at any time: `fronta limit set website --rate 20`.
+**Limits** have a name and belong to the database. Here 50 tasks start per second (after a quiet time, up to 5 of
+them at once: `burst=`), and 3 run at once for each customer. The others wait and do not hold up other customers.
+**Until somebody sets the limit, its tasks wait.** Each change sets all values again, also in the terminal:
+`fronta limit set website --rate 20 --running-per-key 3`.
 
-**Pauses** are for incidents: after `fronta pause --tag external`, or `await client.pause(tag="external")`, no
-worker starts a task with this tag, until `resume`. `fronta stats` says what runs, what waits and why.
+**Pauses** are for incidents: after `fronta pause --tag external` or `await client.pause(task="fetch")`, no worker
+starts such a task, until `resume`.
 
 Other options of `enqueue` are `run_at` (a `datetime` with a time zone), `priority` (higher first) and `key`:
 while a task with this key waits or runs, a second call adds nothing and returns its id. `enqueue_many` adds
@@ -206,14 +210,30 @@ async def main() -> None:
         await fronta.Worker(client, [word_count], workflows=[Report()]).run(until_idle=True)
 
 
-if __name__ == "__main__":
-    asyncio.run(main())
+asyncio.run(main())
 ```
 
-The state, the new tasks and the repetitions commit together with the events, so each result counts once, also
-after a crash. But the method itself can be called again for the same events: do not call other services in
-it, enqueue a task that does. A second method, `decide_start`, can delay or stop each task, for example for a
-budget. [All rules](REFERENCE.md#workflow-runs).
+- An event has the `id`, `type`, `state`, `reason`, `attempt`, `input`, `result` and `error` of a task that has
+  ended for good. With `retries=` in `run.enqueue`, the worker repeats without asking the class; use `run.retry`
+  if the class must decide.
+- The state, the new tasks and the repetitions commit together with the events, so each result counts once, also
+  after a crash. The same is true for your own SQL on `run.conn`. But the method itself can be called again for
+  the same events: do not call other services in it, enqueue a task that does.
+- The events wait until a worker has the class in `workflows=[...]`. A run needs no end: without activity, it is
+  deleted after 90 days.
+- A second method, `decide_start`, can delay or stop each task, for example for a budget.
+
+Your own rows, a run and its tasks can commit together:
+
+```python
+async with client.transaction() as tx:
+    await tx.conn.execute("INSERT INTO documents (body) VALUES (%s)", ("one two",))
+    async with tx.run(Report(), "tuesday") as run:  # `run.id` is "tuesday"
+        run.state.update(left=1, words=0)
+        await run.enqueue(word_count, Text(text="one two"))
+```
+
+[All rules](REFERENCE.md#workflow-runs).
 
 ### Event feed
 
@@ -228,13 +248,13 @@ async with client.subscribe("failures", states=["failed"]) as feed:
         await batch.ack()  # without it, the same events come again
 ```
 
-The database collects the events also while this program does not run, and keeps them for 7 days.
-[All rules](REFERENCE.md#event-feed).
+From the first `subscribe` with this name on, the database collects the events, also while this program does not run,
+and keeps them for 7 days. `backfill=True` also brings what happened before. [All rules](REFERENCE.md#event-feed).
 
 ## Programs in a sandbox
 
 A worker on Linux can run any program, for example code that a model wrote. You define the command; the
-caller gives only the input, which the program reads as JSON from stdin:
+caller gives only the input. The program reads it as JSON from stdin, here `{"text": "hello world"}`:
 
 ```python
 uppercase = fronta.process_task(
@@ -248,7 +268,8 @@ uppercase = fronta.process_task(
 Add it to the list of the `Worker` and enqueue it like other tasks. The result has `exit_code`, `stdout`,
 `stderr` and `truncated`; an exit code other than 0 is an error. The program sees only the system directories and
 writes only to private directories in memory. It reaches only the hosts on the list (default: none), through the
-proxy in `HTTPS_PROXY`. Memory, time, processes and output have limits. This needs `bwrap` from the package
+proxy in `HTTPS_PROXY`. Memory, time, processes and output have limits; for the whole sandbox and not only for each
+process if the worker has [a cgroup of its own](REFERENCE.md#limits-of-a-sandbox). This needs `bwrap` from the package
 `bubblewrap` of your Linux distribution.
 
 The sandbox shares the kernel with the host: read
@@ -286,11 +307,11 @@ All functions exist on both. [The rules for SQLite](REFERENCE.md#sqlite).
 ## Before production
 
 - Let systemd or your container platform restart the workers. After SIGTERM, a worker gives its tasks 30 s
-  to end ([how long a stop can take](REFERENCE.md#stop-a-worker)).
+  to end ([how long a stop can take](REFERENCE.md#stop-a-worker)). If a worker dies, the others find its tasks
+  after up to 50 s.
 - All functions of a worker share one event loop. Put blocking calls into `asyncio.to_thread`, and let
   `asyncio.CancelledError` pass.
-- Finished tasks are deleted after 7 days, runs without activity after 90 days.
-  [All settings](REFERENCE.md#configuration) are `FRONTA_*` variables.
+- Finished tasks are deleted after 7 days. [All settings](REFERENCE.md#configuration) are `FRONTA_*` variables.
 - A new release with other tables needs a new, empty database. [How to change over](REFERENCE.md#initialization-and-upgrades).
 
 ## Development
