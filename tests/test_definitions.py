@@ -323,6 +323,7 @@ def test_the_text_of_settings_does_not_show_a_secret():
         "postgresql://u:secret%zz@h/db",
         "postgresql://u:secret@[::1/db",
         "host=h password='secret",
+        "postgresql://u:secret@h/db?sslmod=require",
     ],
 )
 async def test_an_invalid_address_fails_at_once_and_is_not_shown(address, caplog):

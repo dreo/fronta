@@ -727,8 +727,9 @@ class PostgresStore(PostgresRuns):
             conninfo_to_dict(self.settings.dsn)
         except psycopg.ProgrammingError:  # its text can show the password
             msg = (
-                "FRONTA_DSN is no valid address: use `postgresql://user:password@host/database`,"
-                " with %XX for special characters, or `sqlite:///file`"
+                "FRONTA_DSN is no valid address or has an unknown option: use"
+                " `postgresql://user:password@host/database`, with %XX for special characters,"
+                " or `sqlite:///file`"
             )
             raise ConfigurationError(msg) from None
         return self.settings.dsn
