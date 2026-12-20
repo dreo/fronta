@@ -491,7 +491,6 @@ async def test_a_held_back_task_gives_its_token_back(client, run_worker):
     assert {r.waiting for r in left if r.state == "queued"} == {"rate_limit"}
 
 
-@pytest.mark.postgres
 async def test_feeds_hear_of_a_start_and_not_of_a_claim(client, run_worker):
     gate = Gate({1: [_soon, _raise], 2: [Stop("no")]})
     events = []

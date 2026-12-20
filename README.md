@@ -210,7 +210,7 @@ async def test_fetch():
 ```
 
 In production, `FRONTA_DSN=sqlite:///app.db` is a file that several worker processes on one machine can
-share, also together with the tables of your application. It has no [event feed](#event-feed-and-workflows).
+share, also together with the tables of your application.
 Use PostgreSQL for more than some hundred tasks per second or for a second machine.
 [All rules](REFERENCE.md#sqlite).
 

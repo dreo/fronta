@@ -117,3 +117,53 @@ CREATE TRIGGER IF NOT EXISTS fronta_tasks_finished AFTER UPDATE OF state ON fron
 BEGIN
     INSERT INTO fronta_run_events (workflow, run_id, task_id) VALUES (NEW.workflow, NEW.run_id, NEW.id);
 END;
+
+CREATE TABLE IF NOT EXISTS fronta_subscriptions (
+    name          TEXT PRIMARY KEY NOT NULL,
+    states        TEXT NOT NULL,
+    types         TEXT,                                         -- NULL = every type
+    backfill      TEXT,                                         -- what is left of it
+    generation    TEXT NOT NULL,                                -- not the same after an unsubscribe
+    closing_until REAL,                                         -- an unsubscribe waits: no new deliveries
+    created_at    REAL NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS fronta_events (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    subscription TEXT NOT NULL,
+    task_id      INTEGER NOT NULL,
+    type         TEXT NOT NULL,
+    state        TEXT NOT NULL,
+    attempt      INTEGER NOT NULL,
+    reason       TEXT,
+    batch        TEXT,                                          -- the batch of a consumer that has it
+    held_until   REAL,                                          -- then it comes again, if nobody renews this
+    created_at   REAL NOT NULL DEFAULT ((julianday('now') - 2440587.5) * 86400)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS fronta_events_subscription_idx ON fronta_events (subscription, seq);
+CREATE INDEX IF NOT EXISTS fronta_events_batch_idx ON fronta_events (batch) WHERE batch IS NOT NULL;
+CREATE INDEX IF NOT EXISTS fronta_events_created_idx ON fronta_events (created_at);
+
+-- Triggers see each writer, also an application that enqueues with its own connection. The row of a
+-- running task keeps the reason of the attempt before; it does not explain the start.
+CREATE TRIGGER IF NOT EXISTS fronta_tasks_added AFTER INSERT ON fronta_tasks
+BEGIN
+    INSERT INTO fronta_events (subscription, task_id, type, state, attempt, reason)
+    SELECT name, NEW.id, NEW.type, NEW.state, NEW.attempt, NEW.reason FROM fronta_subscriptions
+    WHERE EXISTS (SELECT 1 FROM json_each(states) WHERE value = NEW.state)
+        AND (types IS NULL OR EXISTS (SELECT 1 FROM json_each(types) WHERE value = NEW.type));
+END;
+-- Feeds hear of a start, not of a claim that waits for `decide_start`: it has no `started_at`.
+CREATE TRIGGER IF NOT EXISTS fronta_tasks_changed AFTER UPDATE OF state, started_at ON fronta_tasks
+    WHEN CASE NEW.state
+        WHEN 'running' THEN NEW.started_at IS NOT NULL AND (OLD.state <> 'running' OR OLD.started_at IS NULL)
+        WHEN 'queued' THEN OLD.state <> 'queued' AND (OLD.state <> 'running' OR OLD.started_at IS NOT NULL)
+        ELSE OLD.state <> NEW.state END
+BEGIN
+    INSERT INTO fronta_events (subscription, task_id, type, state, attempt, reason)
+    SELECT name, NEW.id, NEW.type, NEW.state, NEW.attempt, CASE WHEN NEW.state <> 'running' THEN NEW.reason END
+    FROM fronta_subscriptions
+    WHERE EXISTS (SELECT 1 FROM json_each(states) WHERE value = NEW.state)
+        AND (types IS NULL OR EXISTS (SELECT 1 FROM json_each(types) WHERE value = NEW.type));
+END;

@@ -293,7 +293,7 @@ async def test_a_client_call_in_workflow_code_says_what_to_use(client, first):
 
         await wait_until(failed)
         (row,) = await client.list_runs()
-    assert "Use the transaction object or the run" in row.error["message"]
+    assert "in a workflow: `run.enqueue`" in row.error["message"]
     assert len(await client.list_tasks()) == 1
 
 

@@ -2,27 +2,38 @@
 
 import asyncio
 import contextlib
+import json
 import signal
+import sqlite3
 import subprocess
 import sys
 from datetime import timedelta
+from uuid import UUID
 
 import psycopg
 import pytest
 
-from fronta import Client, ConfigurationError, Reason, State, TaskNotFound, Worker, postgres
+from fronta import (
+    Client,
+    ConfigurationError,
+    Reason,
+    State,
+    TaskNotFound,
+    Worker,
+    postgres,
+    sqlite_feed,
+)
 from fronta.model import NewTask
 from tests.conftest import REPO, settle, wait_until, worker_env
 from tests.stress.backfill import feed_backfill_soak
 from tests.workers import In, sleep_task
-
-pytestmark = pytest.mark.postgres
 
 
 async def pull(feed):
     return await asyncio.wait_for(anext(feed), 3)
 
 
+@pytest.mark.postgres
 async def test_buffered_hints_coalesce_before_querying_empty_backlog(client, conn, monkeypatch):
     queries = []
     execute = psycopg.AsyncConnection.execute
@@ -201,6 +212,20 @@ async def test_an_error_in_a_run_of_a_batch_undoes_only_that_run(client, conn):
     assert await backlog(conn) == []
 
 
+async def test_an_ack_in_the_block_of_a_run_is_refused(client):
+    """The run saves its state at the end of the block: the commit would be too early."""
+    async with client.subscribe("workflow", states=[State.QUEUED]) as feed:
+        task_id = await client.enqueue(sleep_task, In())
+        batch = await pull(feed)
+        async with batch.run(Document(), "a") as run:
+            run.state["seen"] = 1
+            with pytest.raises(RuntimeError, match="after the block"):
+                await batch.ack()
+        await batch.ack()
+    assert await _documents(client) == {"a": {"seen": 1}}
+    assert [t.id for t in await client.list_tasks()] == [task_id]
+
+
 async def test_a_consumer_killed_before_the_ack_leaves_nothing_of_its_run(client, conn, settings):
     consumer = """
 import asyncio, os, signal
@@ -239,6 +264,7 @@ asyncio.run(main())
     assert await client.list_tasks(type="sleep") == []
 
 
+@pytest.mark.postgres
 async def test_rollback_savepoints_and_dedupe_publish_nothing_extra(client, conn, dsn):
     async with client.subscribe("workflow", states=list(State)):
         async with await psycopg.AsyncConnection.connect(dsn) as caller:
@@ -256,6 +282,7 @@ async def test_rollback_savepoints_and_dedupe_publish_nothing_extra(client, conn
         assert await backlog(conn) == [(first, "queued", 0)]
 
 
+@pytest.mark.postgres
 async def test_delayed_commit_with_lower_sequence_is_never_skipped(client, conn, dsn):
     async with (
         client.subscribe("workflow", states=[State.QUEUED]) as feed,
@@ -301,7 +328,7 @@ async def test_terminal_paths_and_retry_sequences(client, conn, outcome):
                 ]
             else:
                 if outcome == "reap":
-                    await conn.execute("UPDATE fronta.tasks SET lease_until=now()-interval '1s'")
+                    await conn.execute("UPDATE fronta.tasks SET lease_until=now()-interval '1 s'")
                     await client.store.reap(conn)
                 else:
                     await settle(client, conn, row, Reason.ERROR, "{}")
@@ -327,6 +354,7 @@ async def test_unsubscribe_removes_backlog(client, conn):
     assert await backlog(conn) == []
 
 
+@pytest.mark.postgres
 async def test_unsubscribe_waits_for_its_batch_without_blocking_other_subscriptions(client, conn):
     async with (
         client.subscribe("workflow", states=[State.QUEUED], types=["sleep"]) as feed,
@@ -365,6 +393,7 @@ async def test_unsubscribe_waits_for_its_batch_without_blocking_other_subscripti
             await anext(feed)
 
 
+@pytest.mark.postgres
 async def test_old_snapshot_cannot_publish_after_subscription_deletion(client, conn, dsn):
     async with client.subscribe("workflow", states=[State.QUEUED]):
         async with await psycopg.AsyncConnection.connect(dsn) as deleting:
@@ -396,7 +425,7 @@ async def test_purge_warns_for_stale_unacknowledged_events(
 ):
     async with client.subscribe("workflow", states=[State.QUEUED]):
         await seed(client, conn)
-        await conn.execute("UPDATE fronta.events SET created_at = now()-interval '8 days'")
+        await conn.execute("UPDATE fronta.events SET created_at = now()-interval '8 day'")
         tidy = Client(settings=settings.model_copy(update={"purge_interval_s": 0.05}))
         async with run_worker(Worker(tidy, [sleep_task])):
 
@@ -413,18 +442,22 @@ async def test_get_task_unknown_raises(client):
         await client.get_task(999)
 
 
+def feeds(client):
+    """The module with the feed of the store."""
+    return postgres if isinstance(client.store, postgres.PostgresStore) else sqlite_feed
+
+
 async def retained(conn, count=20, *, states=("succeeded",), types=("sleep",)):
     """Bulk snapshots with every state/type combination and nontrivial attempt numbers."""
-    return await (
-        await conn.execute(
-            "INSERT INTO fronta.tasks (type, state, input, attempt, max_attempts, "
-            "finished_at) "
-            "SELECT (%s::text[])[1 + ((g-1) / %s) %% %s], "
-            "(%s::text[])[1 + (g-1) %% %s], '{}', g %% 3, 3, now() "
-            "FROM generate_series(1, %s) g RETURNING id, type, state, attempt",
-            (list(types), len(states), len(types), list(states), len(states), count),
-        )
-    ).fetchall()
+    insert = (
+        "INSERT INTO fronta.tasks (type, state, input, attempt, max_attempts, finished_at)"
+        " VALUES (%s, %s, '{}', %s, 3, now()) RETURNING id, type, state, attempt"
+    )
+    rows = []
+    for i in range(count):
+        typ, state = types[i // len(states) % len(types)], states[i % len(states)]
+        rows.append(await (await conn.execute(insert, (typ, state, (i + 1) % 3))).fetchone())
+    return rows
 
 
 def snapshots(rows):
@@ -452,7 +485,7 @@ async def paused_backfill(client, monkeypatch, *, after=1):
         return result
 
     with monkeypatch.context() as patch:
-        patch.setattr(postgres, "_BACKFILL_CHUNK", 7)
+        patch.setattr(feeds(client), "_BACKFILL_CHUNK", 7)
         patch.setattr(client.store, "_backfill_chunk", chunk)
         try:
             yield entered, release, results
@@ -465,7 +498,7 @@ async def pending_marker(conn, name="workflow"):
         await conn.execute("SELECT backfill FROM fronta.subscriptions WHERE name=%s", (name,))
     ).fetchone()
     assert row is not None
-    return row[0]
+    return json.loads(row[0]) if isinstance(row[0], str) else row[0]
 
 
 async def subscription_generation(conn, name="workflow"):
@@ -473,9 +506,10 @@ async def subscription_generation(conn, name="workflow"):
         await conn.execute("SELECT generation FROM fronta.subscriptions WHERE name=%s", (name,))
     ).fetchone()
     assert row is not None
-    return row[0]
+    return UUID(str(row[0]))
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("backfill", [None, False])
 async def test_backfill_off_matches_release_semantics(client, conn, dsn, monkeypatch, backfill):
     await retained(conn, 1)
@@ -513,8 +547,8 @@ async def test_backfill_true_projects_matching_rows(client, conn):
 async def test_backfill_window_bounds_terminal_rows(client, conn, window):
     rows = await retained(conn, 10, states=list(State))
     await conn.execute(
-        "UPDATE fronta.tasks SET created_at=now()-interval '3h', "
-        "finished_at=now()-CASE WHEN id <= 5 THEN interval '3h' ELSE interval '30m' END"
+        "UPDATE fronta.tasks SET created_at=now()-interval '3 hour', "
+        "finished_at=now()-CASE WHEN id <= 5 THEN interval '3 hour' ELSE interval '1800 s' END"
     )
     await register(client, states=list(State), backfill=window)
     expected = [r for r in rows if r[0] > 5 or r[2] in ("queued", "running")]
@@ -577,16 +611,18 @@ async def test_backfill_chunks_and_marker_lifecycle(client, conn, monkeypatch):
 async def test_backfill_resumes_after_connection_loss(client, conn, monkeypatch, resume):
     rows = await retained(conn)
     original = client.store._backfill_chunk
-    monkeypatch.setattr(postgres, "_BACKFILL_CHUNK", 7)
+    monkeypatch.setattr(feeds(client), "_BACKFILL_CHUNK", 7)
 
     async def disconnect(c, *args):
         result = await original(c, *args)
+        if feeds(client) is sqlite_feed:
+            raise sqlite3.OperationalError
         await c.close()
         return result
 
     with monkeypatch.context() as patch:
         patch.setattr(client.store, "_backfill_chunk", disconnect)
-        with pytest.raises(psycopg.OperationalError):
+        with pytest.raises((psycopg.OperationalError, sqlite3.OperationalError)):
             await register(client, states=[State.SUCCEEDED], backfill=3600)
     marker = await pending_marker(conn)
     assert marker["pending"] == {"succeeded": 7}
@@ -594,7 +630,7 @@ async def test_backfill_resumes_after_connection_loss(client, conn, monkeypatch,
     # Make a remaining row older than the persisted boundary: a resume with True must still
     # apply the original window; a resume with zero must not move that boundary to now.
     await conn.execute(
-        "UPDATE fronta.tasks SET finished_at=%s::timestamptz-interval '1s' WHERE id=20",
+        "UPDATE fronta.tasks SET finished_at=%s::timestamptz-interval '1 s' WHERE id=20",
         (marker["since"],),
     )
     await register(client, backfill=resume)
@@ -651,6 +687,7 @@ async def test_concurrent_resumers_do_not_duplicate(client, conn, monkeypatch):
     assert await pending_marker(conn) is None
 
 
+@pytest.mark.postgres
 async def test_unsubscribe_during_backfill_leaves_no_orphans(client, conn, monkeypatch, caplog):
     caplog.set_level("INFO", logger="fronta.postgres")
     await retained(conn)
@@ -700,11 +737,11 @@ async def test_unsubscribe_during_backfill_leaves_no_orphans(client, conn, monke
 
 async def test_backfilled_events_get_fresh_retention(client, conn):
     await retained(conn, 3)
-    await conn.execute("UPDATE fronta.tasks SET finished_at=now()-interval '2h'")
+    await conn.execute("UPDATE fronta.tasks SET finished_at=now()-interval '2 hour'")
     await register(client, backfill=True)
     assert await client.store.purge_events(conn, 3600, 1000) == {}
     assert len(await backlog(conn)) == 3
-    await conn.execute("UPDATE fronta.events SET created_at=now()-interval '2h'")
+    await conn.execute("UPDATE fronta.events SET created_at=now()-interval '2 hour'")
     assert await client.store.purge_events(conn, 3600, 1000) == {"workflow": 3}
     assert await backlog(conn) == []
 
@@ -740,6 +777,7 @@ async def test_another_schema_version_is_refused_before_registration(client, con
         pytest.param(10**1000, id="large-positive"),
     ],
 )
+@pytest.mark.postgres
 async def test_backfill_argument_validation(client, monkeypatch, backfill):
     async def unexpected_connect(*_args, **_kwargs):
         pytest.fail("invalid backfill opened a connection")
@@ -772,6 +810,7 @@ async def test_backfill_reads_current_types_between_chunks(client, conn, monkeyp
     assert set(await backlog(conn)) == snapshots([r for r in rows if r[0] <= 7 or r[1] == "b"])
 
 
+@pytest.mark.postgres
 async def test_backfill_statement_timeout_rolls_back_events_and_marker(
     client, conn, settings, monkeypatch
 ):
@@ -830,6 +869,7 @@ async def test_live_backfill_duplicates_have_distinct_sequences(client, conn, mo
     assert duplicate[0][3] != duplicate[1][3]
 
 
+@pytest.mark.postgres
 async def test_chunk_lock_allows_publishers_and_pullers(client, conn, monkeypatch):
     await retained(conn, 20)
     live_id = await seed(client, conn)
@@ -869,6 +909,7 @@ async def test_chunk_lock_allows_publishers_and_pullers(client, conn, monkeypatc
     assert len(await backlog(conn)) == 14  # remaining snapshots, including the concurrent live row
 
 
+@pytest.mark.postgres  # on SQLite: three seeds in test_sqlite_feed.py
 @pytest.mark.slow
 @pytest.mark.parametrize("seed_value", range(50 if sys.platform == "linux" else 10))
 async def test_creating_registration_has_no_gap_under_load(

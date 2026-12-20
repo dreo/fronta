@@ -51,6 +51,9 @@ _BATCH_HOLD_S = 0.02
 _FREE = 0.2
 """The part of the time that a writer leaves to others. Of a second, it must be more than 100 ms."""
 
+LOOK_S = 0.05
+"""The interval of the looks for commits of other processes. One look costs some microseconds."""
+
 _BUSY_S = 0.5
 """A thread that wrote, or waited for the lock, for a longer part of the last second is busy."""
 

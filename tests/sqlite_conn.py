@@ -22,6 +22,7 @@ _DIALECT = {
     r"interval '(\d+) s\w*'": r"\1",
     r"interval '(\d+) minutes'": r"\1 * 60",
     r"interval '(\d+) hour'": r"\1 * 3600",
+    r"interval '(\d+) day'": r"\1 * 86400",
     r"extract\(epoch FROM": "(",
     r"make_interval\(secs => ": "(",
     r"\((random\(\) \* %\(\w+\)s)\)::int": r"CAST(\1 AS INTEGER)",

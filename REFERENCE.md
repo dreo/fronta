@@ -497,6 +497,7 @@ How it works:
   `run_id` the number of a [run](#look-at-a-run).
 - `await client.cancel(id)` cancels a queued task at once or asks a running one to stop, and returns
   the state; a finished task raises `NotCancellable`.
+- `await client.cancel_run(id)` cancels a [run](#look-at-a-run).
 - `pause`, `resume`, `set_limit` and `limits`: [limits and pauses](#limits-and-pauses).
 - `await client.requeue(id)` starts a failed or cancelled task once more, now. This start has no
   retries: if it fails, the task is `failed` again. The last error and the attempt count stay; the
@@ -514,7 +515,7 @@ How it works:
   looks for such tasks, so if it grows over a minute, no worker runs. These scan active tasks and
   unacknowledged events; cost grows with both backlogs.
 - The CLI does the same for an operator: `fronta stats`, `fronta task list --state failed`, `fronta task
-  get ID`, `fronta run list`, `fronta run get ID`, `fronta limit list`. It never prints the token of an attempt, and shows control characters in
+  get ID`, `fronta run list`, `fronta run get ID`, `fronta run cancel ID`, `fronta limit list`. It never prints the token of an attempt, and shows control characters in
   the data of a task as `�`.
 
 ## Workflow runs
@@ -686,8 +687,14 @@ workflows can use the same `key`. The list has no `state` and no traceback. The 
 and also `events` (not delivered yet) and `tasks` (how many in each state). Nothing here locks a run or
 creates one, so you see the last commit, also while `on_events` works.
 
-An operator cannot change a run. Only the code of the workflow starts a task of it again, with `run.retry`
-(`requeue` refuses such a task), and only your code stops it, with `run.cancel`.
+`await client.cancel_run(id)` takes the number and does the same as `run.cancel` in a transaction of its own,
+so it also stops a run whose class is gone or fails. It first waits for `on_events` and for others who have
+opened the run; after `statement_timeout_s` it raises `TimeoutError` (REST: 503) and has changed nothing. A
+run that is cancelled already is no error; an unknown number raises `RunNotFound`. A cancelled run takes no
+new tasks, so the dashboard asks first.
+
+This is the only change that an operator can make to a run. Only the code of the workflow starts a task of it
+again, with `run.retry`: `requeue` refuses such a task.
 
 ### Retention of runs
 
@@ -709,7 +716,8 @@ Each batch exposes `events` (`TaskEvent(seq, id, type, state, attempt, reason)`)
 `enqueue_many()`, `run()` and `conn`, and holds row locks. `reason` says why the last attempt ended; events of a start and of a
 success have none. `await batch.ack()` deletes its rows and commits, together with the tasks of
 `batch.enqueue()` and any reaction written on `batch.conn`. Advancing the iterator or leaving the context without ack rolls back for
-redelivery; a stale batch cannot be acknowledged. Keep batch handling short and never commit or
+redelivery; a stale batch cannot be acknowledged. In a batch, first read and do the slow work, then write,
+then call `ack()`: what you write holds locks until the batch ends. Never commit or
 roll back `batch.conn` yourself. Consumer crashes or ambiguous commit responses may cause
 redelivery, while database reactions sharing the acknowledgement transaction stay atomic.
 
@@ -719,6 +727,7 @@ A workflow gets only the events of its own tasks. For tasks that others started,
 ```python
 async with client.subscribe("count-uppercase", types=["uppercase"], states=["succeeded"]) as feed:
     async for batch in feed:
+        # First read and do slow work. From the first write to ack(), others can wait for you.
         tasks = [await client.get_task(event.id) for event in batch.events]
         for task in sorted(tasks, key=lambda task: task.metadata["document"]):
             async with batch.run(Document(), task.metadata["document"]) as run:
@@ -986,6 +995,7 @@ Without an extra, the command or `/mcp` (404) says which one to install.
 | list tasks | `GET /api/v1/tasks?type&state&key&run_id&before&limit` → `{items, next}` | `list_tasks` |
 | list runs | `GET /api/v1/runs?workflow&key&before&limit` → `{items, next}` | `list_runs` |
 | get [run](#look-at-a-run) | `GET /api/v1/runs/{id}` | `get_run` |
+| cancel a run | `POST /api/v1/runs/{id}/cancel` → `{id, cancelled}` | `cancel_run` |
 | cancel | `POST /api/v1/tasks/{id}/cancel` → `{id, state}` | `cancel` |
 | pause / resume | `POST /api/v1/pause` or `/resume` `{task}` or `{tag}` → `{paused_types}`: all types that are paused now | `pause` / `resume` |
 | requeue | `POST /api/v1/tasks/{id}/requeue` → `{id, state}` | `requeue` |
@@ -1021,8 +1031,7 @@ minute, a workflow whose class no worker has or whose code fails, no worker at a
 and if the events of a subscription or a workflow wait, and for how long. Pauses and the last failures are
 below. The other views show the tasks with filters, one task with why it waits or why its last attempt
 ended, the [runs](#look-at-a-run) with their state, error and tasks, all limits with their use, all pauses,
-and an enqueue form. An operator can set a limit, pause,
-resume and cancel. The address holds the view, so a link to a task works. It is one static page with the
+and an enqueue form. An operator can set a limit, pause, resume, and cancel a task or a run. The address holds the view, so a link to a task works. It is one static page with the
 vendored Alpine.js over the REST endpoints. Every control is labelled and keyboard-operable, and the page
 fits a 375 px viewport.
 
@@ -1139,32 +1148,46 @@ claim that waits for `decide_start`; it is null for all other tasks.
 There is no `:memory:` mode and there are no parameters in the address. `fronta db init` or
 `await client.init()` creates the tables `fronta_tasks`, `fronta_limits` and others, also in a file that
 has the tables of your application. Workers, the server and the CLI take the same address. Psycopg is
-not imported. SQLite 3.37 or later is necessary.
+not imported. Fronta is tested with SQLite 3.50.4, and with 3.46.1 for an application that writes to the same
+file. It refuses versions before 3.37, the first one with `STRICT` tables.
 
 **What is different.** Tasks, limits, pauses, retries, leases and the server work as on PostgreSQL.
-[Workflow runs](#workflow-runs) keep the same promises, with the rules below. `client.subscribe()` raises
-`ConfigurationError`. All processes must run on one machine, on a local disk. The file is in WAL mode: a
-backup needs `VACUUM INTO` or the backup call of SQLite, not a copy of the file while a process uses it. Do
-not delete, move or replace the file while a process uses it: from then on each call raises
-`sqlite3.OperationalError`, until you restart the processes.
+[Workflow runs](#workflow-runs) keep the same promises, with the rules below. All processes must run on one
+machine, on a local disk. The file is in WAL mode: a backup needs `VACUUM INTO` or the backup call of SQLite,
+not a copy of the file while a process uses it. Do not delete, move or replace the file while a process uses
+it: from then on each call raises `sqlite3.OperationalError`, until you restart the processes.
 
 **Wake-up.** There is no NOTIFY. Each worker looks every 50 ms if the file has a new commit, so it also
 hears of your own commit after `bind`. It starts scheduled tasks, retries and the tasks of a rate exactly on
 time, [as on PostgreSQL](#wake-up).
 
+**Feeds.** `client.subscribe()` keeps the promises of the [event feed](#event-feed). Its batches are different,
+because the only lock is the one for the whole file:
+
+| | PostgreSQL | SQLite |
+|---|---|---|
+| An open batch | locks its events | marks its events for `lease_s` and renews the mark every `heartbeat_s` |
+| The events of a consumer that was killed (`kill -9`, power loss) come again | at once | after at most `lease_s` (30 s); newer events can come before them |
+| From the first `batch.enqueue`, `batch.run` or `batch.conn.execute`, also of a `SELECT`, to the end of the batch | others work on | all other writers of the file wait |
+
+On both, the end of the loop, an error and a cancellation give the events back at once. `client.close()` does
+this on SQLite; on PostgreSQL an open batch can still be acknowledged after it. If a consumer stood still for longer than `lease_s` and another one has its events, the first use of the batch or
+`ack()` raises `RuntimeError`, and nothing of the batch is stored. A backfill waits for no older transactions.
+
 **One writer.** SQLite permits one write transaction at a time for the whole file:
 
 - Keep your own write transactions shorter than a third of the lease. During this time no task starts,
   ends or renews its lease. A `client.transaction()` takes the write lock at its begin.
-- Inside `async with client.transaction() as tx`, use `tx.enqueue`. A `client.enqueue` in the same asyncio
-  task would wait for itself, so it raises `RuntimeError`.
+- Inside `async with client.transaction() as tx`, use `tx.enqueue`, and in a feed batch `batch.enqueue`. A
+  `client.enqueue` in the same asyncio task would wait for itself, so it raises `RuntimeError`.
 - A write that has no lock or no end within `FRONTA_STATEMENT_TIMEOUT_S` raises `sqlite3.OperationalError`
   with the path and the reason, and nothing of it is stored. The same is true for a full disk. Workers go on
   when the cause has gone. Only a commit that has begun cannot be stopped: the call waits for it, as long
   again, and then the error says that nobody knows if the write is stored.
 - A failed statement changes nothing, and the transaction can go on. But after an `INSERT OR ROLLBACK` that
   ends the transaction, or a cancelled call in it, each further call in the `transaction()` block and its
-  end raise `sqlite3.OperationalError`, and nothing is stored.
+  end raise `sqlite3.OperationalError`, and nothing is stored. In a feed batch, `ack()` raises it, and the
+  events come again with the next batch.
 - Fronta calls SQLite only from its own threads, never on the event loop. Calls that wait at the same
   moment share one commit. Busy workers leave the lock free for a fifth of the time, so that your own
   connections get it within their usual 5 s.
@@ -1208,7 +1231,8 @@ writes; execute `BEGIN IMMEDIATE` first. Three traps:
 
 **Speed**, on a machine with much other work (fsync 9 ms): 1,100 tasks without work per second with
 `FRONTA_CONCURRENCY=64` and 650 with 20, with four processes not more; 65 enqueues per second one after
-another, 6,000 at the same time; from the enqueue to the start 30 ms. An idle worker writes nothing and
+another, 6,000 at the same time; from the enqueue to the start 30 ms. One consumer gets 70 batches per second,
+that is 14,000 events with `batch_size=256`. An idle worker writes nothing and
 looks at the file every 50 ms (2% of a core).
 
 ### PostgreSQL configuration

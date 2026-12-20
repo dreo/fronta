@@ -52,7 +52,7 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   `Stop(reason)`. New reason `stopped` and new value `workflow` of `waiting`.
   [Rules](REFERENCE.md#decide_start).
 - SQLite: `sqlite:///app.db` for small applications on one machine, also with several worker processes, and
-  `sqlite://` for tests. All operations except event subscriptions work as on PostgreSQL, and `bind`
+  `sqlite://` for tests. It has all operations of PostgreSQL, and `bind`
   takes connections of `sqlite3`, `aiosqlite` and SQLAlchemy. [Rules](REFERENCE.md#sqlite).
 - `Worker.run(until_idle=True)` ends when no task of this worker is open, for tests.
 - The settings `FRONTA_ATTEMPT_TIMEOUT_S` (3600) and `FRONTA_BACKOFF_S` (1) of the worker.
@@ -75,7 +75,8 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - `fronta stats`, `fronta task list` and `fronta task get`.
 - Workflow runs in REST (`GET /api/v1/runs`, `/runs/{id}`), MCP (`list_runs`, `get_run`), the CLI (`fronta run
   list`, `fronta run get`) and the dashboard: the state, the last error with the time of the next try, and
-  the tasks. `list_tasks(run_id=)` lists the tasks of one run.
+  the tasks. `list_tasks(run_id=)` lists the tasks of one run. `client.cancel_run(id)` and the same in REST,
+  MCP, the CLI and the dashboard stop a run, also without its class.
   [Rules](REFERENCE.md#look-at-a-run).
 - The first view of the dashboard says if the system is healthy, and if not, what blocks. Each view and each
   task has its own address.

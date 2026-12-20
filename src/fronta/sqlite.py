@@ -19,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 from functools import cached_property, partial
 from importlib import resources
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, NoReturn
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple
 from uuid import UUID, uuid4
 
 from fronta import sqlite_queue as queue
@@ -39,7 +39,9 @@ from fronta.model import (
     TaskTypeRow,
     Waiting,
 )
+from fronta.sqlite_feed import Consumer, SqliteFeeds, subscriptions
 from fronta.sqlite_file import (
+    LOOK_S,
     Bound,
     Connection,
     File,
@@ -75,9 +77,6 @@ log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 4
 """The number of `fronta.postgres.SCHEMA_VERSION`: a release has one."""
-
-_LOOK_S = 0.05
-"""The interval of the looks for commits of other processes. One look costs some microseconds."""
 
 _LISTEN_RETRY_S = 1.0
 _OPEN_TRANSACTIONS = 2
@@ -162,22 +161,19 @@ class _Connections:
             await connection.close()
 
 
-class _Block:
-    """Application code that has the write lock, or will need it."""
+class _Code:
+    """Workflow code. It will need the write lock, also if it does not have it yet."""
 
-    def __init__(self, path: Path, task: asyncio.Task[Any] | None, outside: _Block | None) -> None:
-        self.path, self.outside, self.is_open = path, outside, True
-        self.task = task  # None: also in all tasks that it creates, such as that of workflow code
-
-    def refuses(self, path: Path) -> bool:
-        here = self.task is None or self.task is asyncio.current_task()
-        return self.is_open and self.path == path and here
+    def __init__(self, path: Path) -> None:
+        self.path, self.runs = path, True
 
 
-_BLOCK: ContextVar[_Block | None] = ContextVar("fronta_sqlite_block", default=None)
+_CODE: ContextVar[_Code | None] = ContextVar(
+    "fronta_sqlite_code", default=None
+)  # also in its tasks
 
 
-class SqliteStore(SqliteRuns):
+class SqliteStore(SqliteFeeds, SqliteRuns):
     """`fronta.store.Store` on SQLite. `tx` is a handle of `fronta.sqlite_file`."""
 
     ERRORS: ClassVar[tuple[type[Exception], ...]] = (sqlite3.Error,)
@@ -187,6 +183,8 @@ class SqliteStore(SqliteRuns):
         super().__init__()
         self.settings = settings
         self._open: _Connections | None = None
+        self._in_transaction: set[asyncio.Task[Any] | None] = set()
+        self._consumers: set[Consumer] = set()
 
     # ------------------------------------------------------------------ connections
 
@@ -233,6 +231,10 @@ class SqliteStore(SqliteRuns):
     async def close(self, *, immediate: bool = False) -> None:
         """If operations or transactions are in flight, the last of them closes the connections."""
         del immediate  # no hints wait here
+        consumers, self._consumers = self._consumers, set()  # from now on no new batch
+        for consumer in consumers:
+            with contextlib.suppress(*self.ERRORS):
+                await self.rollback(consumer)
         connections, self._open = self._open, None
         if connections is None:
             return
@@ -303,16 +305,15 @@ class SqliteStore(SqliteRuns):
             raise self._other_schema(installed)
 
     def _refuse_in_transaction(self) -> None:
-        block = _BLOCK.get()
-        while block is not None:
-            if block.refuses(self._file.path):
-                msg = (
-                    "SQLite has one writer: inside `client.transaction()`, `client.run()` or"
-                    " workflow code, this call would wait for its own transaction. Use the"
-                    " transaction object or the run, or call it after the block"
-                )
-                raise RuntimeError(msg)
-            block = block.outside
+        code = _CODE.get()
+        is_in_code = code is not None and code.runs and code.path == self._file.path
+        if is_in_code or asyncio.current_task() in self._in_transaction:
+            msg = (
+                "SQLite has one writer: this call would wait for the open transaction of its own"
+                " code. Use the transaction object (in a feed batch: `batch.enqueue`, in a"
+                " workflow: `run.enqueue`), or call it after the block"
+            )
+            raise RuntimeError(msg)
 
     @contextlib.asynccontextmanager
     async def short(self, *, fresh: bool = False) -> AsyncIterator[Short]:
@@ -339,24 +340,26 @@ class SqliteStore(SqliteRuns):
         self, *, workflow: bool = False, limit: asyncio.Timeout | None = None
     ) -> AsyncIterator[Open]:
         self._refuse_in_transaction()
-        task = None if workflow else asyncio.current_task()
-        block = _Block(self._file.path, task, _BLOCK.get())
-        _BLOCK.set(block)
-        try:
-            async with self._used() as connections:
-                if workflow:
-                    locked = partial(self._locked, connections.code)
-                    reader = connections.reader
-                    async with self._code_transaction(self.settings, reader, locked, limit) as code:
-                        yield code
-                else:
-                    async with self._locked(connections.long) as connection:
-                        tx = Open(connection)
-                        yield tx
-                        await finish_cleanup(tx.commit())
-        finally:
-            block.is_open = False
-            _BLOCK.set(block.outside)
+        async with self._used() as connections:
+            if workflow:
+                locked, reader = partial(self._locked, connections.code), connections.reader
+                code = _Code(self._file.path)
+                _CODE.set(code)
+                try:
+                    async with self._code_transaction(self.settings, reader, locked, limit) as lazy:
+                        yield lazy
+                finally:
+                    code.runs = False
+                return
+            task = asyncio.current_task()
+            async with self._locked(connections.long) as connection:
+                tx = Open(connection)
+                self._in_transaction.add(task)
+                try:
+                    yield tx
+                finally:
+                    self._in_transaction.discard(task)
+                await finish_cleanup(tx.commit())
 
     @contextlib.asynccontextmanager
     async def _locked(
@@ -446,7 +449,7 @@ class SqliteStore(SqliteRuns):
                 for task_id in news.cancelled - cancelled:
                     on_hint(Hint("cancel", str(task_id)))
                 cancelled = news.cancelled
-            await asyncio.sleep(_LOOK_S)
+            await asyncio.sleep(LOOK_S)
 
     # ------------------------------------------------------------------ tasks
 
@@ -761,22 +764,6 @@ class SqliteStore(SqliteRuns):
         purge = f"DELETE FROM fronta_tasks WHERE id IN ({old})"  # noqa: S608  # constant text
         return await tx.write(lambda db: db.execute(purge, (before, batch)).rowcount)
 
-    async def purge_events(self, tx: Handle, retention_s: float, batch: int) -> dict[str, int]:
-        """There are no events without feeds."""
-        del tx, retention_s, batch
-        return {}
-
-    # ------------------------------------------------------------------ feeds
-
-    def feed(self) -> NoReturn:
-        msg = "client.subscribe() needs PostgreSQL: the SQLite store has no feeds"
-        raise ConfigurationError(msg)
-
-    async def register(self, *_: Any, **__: Any) -> NoReturn:  # noqa: ANN401  # never called
-        self.feed()
-
-    next_events = wait_for_events = ack = rollback = unregister = register
-
 
 def _shared_values(task: NewTask) -> dict[str, Any]:
     """What the tasks of one `enqueue_many` have in common."""
@@ -1037,7 +1024,7 @@ def _stats(db: sqlite3.Connection) -> dict[str, Any]:
     return {
         "types": types,
         "pauses": _pauses(db),
-        "subscriptions": [],
+        "subscriptions": subscriptions(db, now),
         "workflows": [asdict(found) for found in backlog(db, None)],
         "recent_failures": recent,
         "last_failures": [_record(columns, row) for row in last],

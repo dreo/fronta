@@ -80,7 +80,7 @@ def make_mcp(service: Service, body_limit: int) -> tuple[MCPServer[Any], ASGIApp
             async def call(*args: P.args, **kwargs: P.kwargs) -> R:
                 try:
                     return await function(*args, **kwargs)
-                except FrontaError as exc:
+                except (FrontaError, TimeoutError) as exc:
                     raise ToolError(f"{exc.__class__.__name__}: {exc}") from exc
                 except service.client.store.TEMPORARY_ERRORS as exc:
                     log.warning(
@@ -172,6 +172,15 @@ def make_mcp(service: Service, body_limit: int) -> tuple[MCPServer[Any], ASGIApp
     )
     async def get_run(id: Integer) -> dict[str, Any]:
         return await service.get_run(id)
+
+    @tool(
+        name="cancel_run",
+        description="Cancel all open tasks of a workflow run and close it for good: nobody can"
+        " start the run or its tasks again.",
+    )
+    async def cancel_run(id: Integer) -> dict[str, Any]:
+        await service.client.cancel_run(id)
+        return {"id": id, "cancelled": True}
 
     @tool(name="cancel", description="Cancel a queued task at once or a running one soon.")
     async def cancel(id: Integer) -> dict[str, Any]:
