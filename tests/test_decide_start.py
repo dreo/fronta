@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -278,6 +279,27 @@ async def test_cancel_and_shutdown_while_it_decides(client, run_worker):
     back = await client.get_task(two)
     assert (back.state, back.attempt, back.started_at) == (State.QUEUED, 0, None)
     assert STARTED == []
+
+
+async def test_a_shutdown_does_not_wait_for_a_decision(client, run_worker):
+    begun = asyncio.Event()
+
+    async def for_long(run) -> None:
+        run.state["answered"] = True
+        begun.set()
+        await asyncio.sleep(25)
+
+    gate = Gate({1: [for_long]})
+    worker = Worker(client, [job_task], workflows=[gate])
+    async with run_worker(worker):
+        (one,) = await add(client, gate, "a", Job(n=1))
+        await asyncio.wait_for(begun.wait(), 10)
+        before = time.monotonic()
+        worker.request_shutdown()
+    assert time.monotonic() - before < 10
+    back = await client.get_task(one)
+    assert (back.state, back.attempt, back.started_at) == (State.QUEUED, 0, None)
+    assert (await client.list_runs())[0].state == {}
 
 
 async def test_a_claim_without_an_answer_uses_no_attempt(client, conn):

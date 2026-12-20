@@ -184,9 +184,11 @@ class Run:
         if not 0 <= delay_s <= _MAX_DELAY_S:
             msg = f"delay must be between 0 and 10 years, got {delay!r}"
             raise InvalidInput(msg)
-        task_id, attempt = (task, None) if isinstance(task, int) else (task.id, task.attempt)
+        task_id, finished_at = (
+            (task, None) if isinstance(task, int) else (task.id, task.finished_at)
+        )
         task_type = await self._tx._client.store.retry(
-            self._tx.conn, self._row, task_id, attempt=attempt, delay_s=delay_s
+            self._tx.conn, self._row, task_id, finished_at=finished_at, delay_s=delay_s
         )
         if task_type is None:
             return False

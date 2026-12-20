@@ -506,13 +506,17 @@ together when the block or the method ends, or not at all.
   [`client.enqueue_many`](#enqueue). After a `KeyInUse` nothing of the call is stored. Use it for many
   tasks: the run is locked until the block ends, and `on_events` has `workflow_timeout_s`.
 - `await run.retry(event or id, delay=0)` starts a failed or cancelled task of this run once more,
-  without further retries. It returns False if the task already runs again, or did since this event. A
+  without further retries. The delay begins with the call. It returns False if the task already runs
+  again, or has ended again since this event; an event of this task that `on_events` has not seen is void. A
   task that has succeeded raises `NotRequeueable`; one that is not of this run, or was deleted after
   `retention_s`, raises `TaskNotFound`. Only the workflow can do it: `client.requeue` refuses tasks of
   a run.
 - `await run.cancel()` cancels all open tasks and closes the run for good: `on_events` is not called
   any more, and new tasks and retries raise `RunClosed`. Running handlers are asked to stop, like after
   `client.cancel`. `run.cancelled` says if it was done.
+- In a transaction of yours, `run.cancel` and `client.cancel` lock the running tasks until it ends, and a
+  locked task cannot renew its lease: commit soon. After about `lease_s`, the worker stops the handler,
+  and the attempt ends as `worker_lost`, also if you roll back.
 
 ### `decide_start`
 
@@ -538,7 +542,7 @@ each retry. `task` is the row, as from `get_task`; `task.attempt` counts the sta
   after the answer. So a counter in `run.state` counts questions. To count starts, use the events.
 - An error, a wrong return value or more than `workflow_timeout_s` undoes the call. Then the worker asks
   for each of these tasks alone. The bad one waits 10 s, with the error in its row, and is asked again;
-  it never starts without an answer.
+  it never starts without an answer. A shutdown undoes a call that is not ready after `grace_s`.
 - While it decides, the task is `running` with `started_at` null, it uses a slot of the worker and its
   limits, and no event is written. Do not call other services in it: all work on this run waits.
 - A worker asks in one transaction for all tasks of a run that it has claimed until then, and for up to
@@ -555,8 +559,8 @@ each retry. `task` is the row, as from `get_task`; `task.attempt` counts the sta
 ### Delivery
 
 A task that has `succeeded`, or is `failed` or `cancelled` for good, is one `RunEvent`: `id`, `type`,
-`state`, `reason`, `attempt`, `input`, `result`, `error`. Attempts that the engine repeats (`retries=`)
-are no events.
+`state`, `reason`, `attempt`, `finished_at`, `input`, `result`, `error`. Attempts that the engine repeats
+(`retries=`) are no events.
 
 - One delivery brings up to 256 events or 1 MiB of one run, in the order in which they came up. A run
   has one delivery at a time; a worker works on up to `workflow_concurrency` runs at once and takes
@@ -575,7 +579,7 @@ are no events.
 An error in `on_events`, or a state that cannot be stored, undoes the delivery. The same events come
 again after 0.5 s, 1 s, 2 s and so on, at most 60 s. Other runs go on. The log has the error, and
 `await client.list_runs(workflow=, before=, limit=50)` returns it with the `key`, `state`,
-`cancelled_at`, `failures`, `not_before` and the times of each run, newest first. `stats()["workflows"]`
+`cancelled_at`, `failures`, `not_before` and the times of each run, newest first. `workflows` of `stats()`
 has one entry for each workflow with undelivered events, errors, or due tasks that wait for `decide_start`:
 `workflow`, `events`, `oldest_event_age_s`, `failing_runs`, `last_error`, `queued_due` and
 `oldest_due_age_s`. After you have deployed the repaired class, the

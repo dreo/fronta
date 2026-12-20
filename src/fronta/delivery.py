@@ -198,6 +198,12 @@ class Decisions:
         for _ in range(self.settings.concurrency):
             self._places.release()
 
+    def cancel(self) -> None:
+        """Roll back the open questions; their tasks go back when the code has ended."""
+        for asking in self.tasks:
+            if not asking.cancelling():  # a second one would cut the cleanup short
+                asking.cancel()
+
     def ask(self, question: Question) -> None:
         """It joins the next transaction of its run: more of them would only wait for each other."""
         run_id = question.task.run_id

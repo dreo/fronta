@@ -25,9 +25,9 @@ UPDATE fronta.tasks t SET
     attempt = CASE WHEN c.kind = 'release' AND NOT c.undecided THEN t.attempt - 1 ELSE t.attempt END,
     started_at = CASE WHEN c.kind = 'release' THEN NULL ELSE t.started_at END,
     run_at = CASE WHEN c.state <> 'queued' OR c.kind = 'release' THEN t.run_at
-        WHEN c.kind = 'postpone' THEN coalesce(c.run_at, now() + interval '10 seconds')
+        WHEN c.kind = 'postpone' THEN coalesce(c.run_at, clock_timestamp() + interval '10 seconds')
         WHEN c.reason IN ('shutdown', 'worker_lost') THEN now()
-        ELSE now() + make_interval(secs => {backoff}) END,
+        ELSE clock_timestamp() + make_interval(secs => {backoff}) END,
     finished_at = CASE WHEN c.state <> 'queued' THEN now() END,
     token = NULL, lease_until = NULL
 FROM locked c WHERE t.id = c.id AND t.token = c.token

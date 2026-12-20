@@ -709,8 +709,8 @@ class Worker[StateT]:
         for loop_task in loops:
             loop_task.cancel()
         asking = [] if self._decisions is None else list(self._decisions.tasks)
-        for decision in asking:
-            decision.cancel()
+        if self._decisions is not None:
+            self._decisions.cancel()
         await asyncio.gather(*loops, *asking, return_exceptions=True)
 
     async def _drain(self) -> None:
@@ -733,6 +733,8 @@ class Worker[StateT]:
             await self._wait_all(pending, settings.grace_s, stop_on_immediate=True)
         for attempt in list(self.attempts.values()):
             attempt.stop(Reason.SHUTDOWN)
+        if self._decisions is not None:
+            self._decisions.cancel()
         pending = {a.task for a in self.attempts.values() if a.task is not None}
         if not pending:
             return

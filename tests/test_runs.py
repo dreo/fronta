@@ -469,14 +469,36 @@ async def test_a_large_run_does_not_starve_a_small_one(client, conn, run_worker)
     await conn.execute(
         "WITH done AS (UPDATE fronta.tasks SET state = 'succeeded', attempt = 1, result = '1',"
         " finished_at = now() RETURNING *) INSERT INTO fronta.run_events"
-        " (workflow, run_id, task_id, attempt, state)"
-        " SELECT workflow, run_id, id, 1, state FROM done ORDER BY id"
+        " (workflow, run_id, task_id) SELECT workflow, run_id, id FROM done ORDER BY id"
     )
     async with run_worker(Worker(workflow_worker, [], workflows=[workflow])):  # only workflows
         await until_seen(workflow, "large", 1500)
     sizes = [(key, len(events)) for key, events in workflow.calls]
     assert sizes[:2] == [("large", 256), ("small", 1)]
     assert len(sizes) == 1 + 6
+
+
+async def test_many_failing_runs_do_not_hold_up_the_others(client, conn):
+    """A class can fail for thousands of runs. Each search for the next run passes all of them."""
+    await conn.execute(
+        "WITH r AS (INSERT INTO fronta.runs (workflow, key, failures, not_before)"
+        " SELECT 'W', n::text, 1, CASE WHEN n NOT IN (3, 1500, 1501, 2000) THEN"
+        " now() + interval '1 hour' END FROM generate_series(1, 2000) n RETURNING *)"
+        " INSERT INTO fronta.run_events (workflow, run_id, task_id) SELECT workflow, id, 1 FROM r"
+        " WHERE key <> '2000'"  # without news
+    )
+    query = "SELECT key FROM fronta.next_run('W', %s)"
+    async with conn.transaction():
+        found = []
+        for after in (0, 3, 1500, 1501):
+            found += await (await conn.execute(query, (after,))).fetchall()
+        assert found == [("3",), ("1500",), ("1501",), ("3",)]
+        async with client.store.short() as other:  # they are locked now
+            assert await (await other.execute(query, (0,))).fetchall() == []
+    for _ in range(3):  # the first calls of a connection also read the catalog
+        cur = await conn.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + query, (3,))
+        plan = (await cur.fetchone())[0][0]["Plan"]
+    assert plan["Shared Hit Blocks"] + plan["Shared Read Blocks"] < 2000  # one by one: 12000
 
 
 async def test_large_results_come_in_small_batches(client, run_worker):
@@ -609,6 +631,52 @@ async def test_a_retry_before_the_delivery_makes_the_old_event_void(client, run_
     assert workflow.events("a") == [(1, "cancelled", "cancelled", 0), (2, "succeeded", None, 1)]
 
 
+async def test_a_retry_is_for_one_end_of_a_task(client, conn, run_worker):
+    """A cancellation before the start uses no attempt, so two ends can have the same number."""
+    workflow = Recorder()
+    async with client.run(workflow, "a") as run:
+        one = await run.enqueue(job_task, Job(n=1))
+    await client.cancel(one)
+    async with run_worker(Worker(client, [], workflows=[workflow])):
+        await until_seen(workflow, "a", 1)
+    (event,) = workflow.calls[0][1]
+    async with client.run(workflow, "a") as run:
+        assert await run.retry(event)
+    await client.cancel(one)
+    async with client.run(workflow, "a") as run:
+        assert await run.retry(event) is False
+    assert (await client.get_task(one)).state == "cancelled"
+    assert await count(conn, "SELECT count(*) FROM fronta.run_events") == 1
+
+
+async def test_a_refused_retry_does_not_hold_up_the_task(client, run_worker):
+    workflow = Recorder()
+    async with run_worker(Worker(client, [job_task], workflows=[workflow])):
+        async with client.run(workflow, "a") as run:
+            one = await run.enqueue(job_task, Job(n=1, sleep_s=0.5))
+        await wait_until(lambda: asyncio.sleep(0, bool(STARTED)))
+        async with client.transaction() as tx:
+            async with tx.run(workflow, "a") as run:
+                assert await run.retry(one) is False
+
+            async def finished() -> bool:
+                return (await client.get_task(one)).state == "succeeded"
+
+            await wait_until(finished, timeout=5)
+
+
+async def test_the_delay_of_a_retry_begins_with_the_call(client, conn):
+    """Not with the transaction, which can have waited for the run."""
+    async with client.run(Recorder(), "a") as run:
+        one = await run.enqueue(job_task, Job())
+    await client.cancel(one)
+    async with client.run(Recorder(), "a") as run:
+        await asyncio.sleep(0.5)
+        (now,) = await (await conn.execute("SELECT clock_timestamp()")).fetchone()
+        assert await run.retry(one, delay=0.4)
+    assert (await client.get_task(one)).run_at >= now + timedelta(seconds=0.4)
+
+
 async def test_a_retry_with_the_key_of_an_active_task_is_an_error(client):
     async with client.run(Recorder(), "a") as run:
         first = await run.enqueue(job_task, Job(), key="k")
@@ -724,7 +792,7 @@ async def test_the_purge_deletes_closed_and_idle_runs(client, conn):
     )
     await conn.execute(
         "UPDATE fronta.runs SET created_at = now() - interval '30 days',"
-        " updated_at = now() - interval '30 days' WHERE key NOT LIKE '%recent'"
+        " updated_at = now() - interval '30 days' WHERE key <> 'recent'"
     )
     await conn.execute(
         "UPDATE fronta.runs SET cancelled_at = now() - interval '8 days' WHERE key = 'closed'"

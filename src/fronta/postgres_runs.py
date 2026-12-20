@@ -15,6 +15,7 @@ from fronta.model import Reason, RunEvent, RunRow, State, WorkflowStats
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from datetime import datetime
 
     import psycopg
 
@@ -38,10 +39,10 @@ _LIST = sql.SQL("SELECT {columns} FROM fronta.runs {where} ORDER BY id DESC LIMI
 
 
 def _event(record: tuple[Any, ...]) -> RunEvent:
-    id, type, state, reason, attempt, *values = record
+    id, type, state, reason, attempt, finished_at, *values = record
     input, result, error = (json.loads(text or "null") for text in values)
     known = None if reason is None else Reason(reason)
-    return RunEvent(id, type, State(state), known, attempt, input, result, error)
+    return RunEvent(id, type, State(state), known, attempt, finished_at, input, result, error)
 
 
 class PostgresRuns:
@@ -113,7 +114,7 @@ class PostgresRuns:
         run: RunRow,
         task_id: int,
         *,
-        attempt: int | None,
+        finished_at: datetime | None,
         delay_s: float,
     ) -> str | None:
         duplicate = f"task {task_id} has an active duplicate"
@@ -121,7 +122,7 @@ class PostgresRuns:
             try:
                 await cur.execute(
                     "SELECT * FROM fronta.retry(%s, %s, %s, %s, %s)",
-                    (run.workflow, run.id, task_id, attempt, delay_s),
+                    (run.workflow, run.id, task_id, finished_at, delay_s),
                 )
             except errors.UniqueViolation as exc:  # it came in this moment; nothing commits
                 raise NotRequeueable(duplicate) from exc

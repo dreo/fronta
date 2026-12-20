@@ -164,16 +164,13 @@ CREATE INDEX IF NOT EXISTS runs_workflow_idx ON fronta.runs (workflow, id);  -- 
 CREATE INDEX IF NOT EXISTS runs_cancelled_idx ON fronta.runs (cancelled_at) WHERE cancelled_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS runs_failing_idx ON fronta.runs (workflow, updated_at) WHERE failures > 0;
 
--- A finished task of a run, until `on_events` has seen it. A completion only adds rows here and never
--- locks the run, so workflow code cannot hold up a completion.
+-- A finished task of a run, until `on_events` has seen it; a retry deletes the row, so a task has one at
+-- most. A completion only adds rows here and never locks the run: workflow code cannot hold it up.
 CREATE TABLE IF NOT EXISTS fronta.run_events (
     workflow text NOT NULL,
     run_id   bigint NOT NULL,
     seq      bigint GENERATED ALWAYS AS IDENTITY,
     task_id  bigint NOT NULL,
-    attempt  integer NOT NULL,
-    state    text NOT NULL,
-    reason   text,
     PRIMARY KEY (workflow, run_id, seq)
 ) WITH (autovacuum_vacuum_scale_factor = 0.01, autovacuum_vacuum_threshold = 1000,
     autovacuum_vacuum_cost_delay = 0);
