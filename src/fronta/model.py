@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from ipaddress import IPv4Address, IPv6Address
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from fronta.errors import InvalidInput
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
     from datetime import datetime
     from uuid import UUID
 
@@ -264,36 +267,101 @@ class TaskFilter:
 
 KIB = 1024
 MIB = 1024 * KIB
+GIB = 1024 * MIB
 
 DEFAULT_RO_BINDS = ("/usr", "/etc/alternatives", "/etc/ld.so.cache")
 """The minimal host paths needed to execute a binary on a merged-usr Linux."""
 
+MAX_PORT = 65535
+MAX_HOST_NAME = 253
+_LABEL = r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?"
+_HOST_NAME = re.compile(rf"(?:{_LABEL}\.)*(?!(?:[0-9]+|0x[0-9a-f]*)$){_LABEL}")
+"""Resolvers read a name whose last label is a number as an address (`2130706433`, `127.1`)."""
+
+
+def split_target(target: str) -> tuple[str, int]:
+    """Host and port of `host:port`, so written that two equal targets are equal values."""
+    host, _, port = target.rpartition(":")
+    if not re.fullmatch("[0-9]{1,5}", port) or not 1 <= int(port) <= MAX_PORT:
+        msg = f"{target!r} needs a port, for example 'api.example.com:443'"
+        raise ValueError(msg)
+    try:
+        if host.startswith("[") and host.endswith("]"):
+            return str(IPv6Address(host[1:-1])), int(port)
+        return str(IPv4Address(host)), int(port)
+    except ValueError:
+        name = host.lower().removesuffix(".")
+    if len(name) > MAX_HOST_NAME or not _HOST_NAME.fullmatch(name):
+        msg = (
+            f"{target!r} is not a host and a port. Examples: 'api.example.com:443', '10.0.0.5:80',"
+            " '[2001:db8::1]:443'; write an international name in its ASCII form (xn--...)"
+        )
+        raise ValueError(msg)
+    return name, int(port)
+
+
+def join_target(host: str, port: int) -> str:
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def _check_network(network: object) -> tuple[str, ...] | Literal["full"] | None:
+    """The network of a sandbox, with the entries of a list in one fixed form."""
+    if network is None or network == "full":
+        return network
+    if isinstance(network, str) or not isinstance(network, Sequence):
+        msg = f"network must be None, 'full' or a list like ['example.com:443'], got {network!r}"
+        raise ValueError(msg)
+    entries = []
+    for entry in network:
+        below = "*." if entry.startswith("*.") else ""
+        host, port = split_target(entry.removeprefix("*."))
+        if below and not _HOST_NAME.fullmatch(host):
+            msg = f"{entry!r} is not possible: an address has no names below it"
+            raise ValueError(msg)
+        entries.append(below + join_target(host, port))
+    return tuple(entries)
+
 
 @dataclass(frozen=True, slots=True)
 class Sandbox:
-    """Boundary and limits of a process task.
+    """Boundary and limits of a process task. `None` takes a limit away.
 
-    `cpu_time_s` and `memory_bytes` are per-process rlimits (`RLIMIT_CPU`, `RLIMIT_AS`), best
-    effort; `max_pids` bounds the whole sandbox (`RLIMIT_NPROC` inside its user namespace);
-    `tmpfs_bytes` bounds `/work` and `/tmp` each; `max_output_bytes` bounds stdout and stderr each.
+    `network`: None for no network, "full" for the network of the host, or a list of the only
+    targets: `"api.example.com:443"`, `"*.example.org:443"` (each name below example.org) or an
+    address. The program reaches them through the proxy in `HTTP_PROXY` and `HTTPS_PROXY`. A name
+    opens only public addresses; a private one must be on the list itself (`"10.0.0.5:443"`).
+    `max_seconds` replaces the attempt timeout of the worker for this process.
+    `memory` and `cpu_seconds` count for the whole sandbox if the worker has a delegated cgroup,
+    otherwise for each process. `max_pids` counts the processes and threads of the program.
+    `files` are host paths that the program can read. `disk` bounds each of `/work`, `/tmp` and
+    `/dev/shm`, `max_output` each of stdout and stderr, in bytes.
     """
 
-    ro_binds: tuple[str, ...] = DEFAULT_RO_BINDS
+    network: Literal["full"] | Sequence[str] | None = None
+    max_seconds: float | None = None
+    cpu_seconds: float | None = 3600
+    memory: int | None = 2 * GIB
+    max_pids: int | None = 256
+    files: Sequence[str] = DEFAULT_RO_BINDS
     env: Mapping[str, str] = field(default_factory=dict)
-    cpu_time_s: float | None = None
-    memory_bytes: int | None = None
-    max_pids: int | None = None
-    tmpfs_bytes: int = 256 * MIB
-    max_output_bytes: int = 256 * KIB
+    disk: int = 256 * MIB
+    max_output: int = 256 * KIB
 
     def __post_init__(self) -> None:
-        for path in self.ro_binds:
+        object.__setattr__(self, "network", _check_network(self.network))
+        if isinstance(self.files, str):
+            msg = f"files must be a list of paths, got {self.files!r}"
+            raise ValueError(msg)
+        object.__setattr__(self, "files", tuple(self.files))
+        for path in self.files:
             if not PurePosixPath(path).is_absolute():
-                msg = f"ro_binds entries must be absolute paths, got {path!r}"
+                msg = f"files entries must be absolute paths, got {path!r}"
                 raise ValueError(msg)
-        for name in ("cpu_time_s", "memory_bytes", "max_pids", "tmpfs_bytes", "max_output_bytes"):
+        for name in ("max_seconds", "cpu_seconds", "memory", "max_pids", "disk", "max_output"):
             value = getattr(self, name)
-            if value is not None and value <= 0:
+            if value is None and name not in {"disk", "max_output"}:
+                continue
+            if value is None or not 0 < value < math.inf:
                 msg = f"{name} must be positive, got {value!r}"
                 raise ValueError(msg)
         for key in self.env:
@@ -304,10 +372,11 @@ class Sandbox:
     def identity(self) -> tuple[Any, ...]:
         """Hashable configuration key: one startup probe per distinct value."""
         return (
-            self.ro_binds,
-            tuple(sorted(self.env.items())),
-            self.cpu_time_s,
-            self.memory_bytes,
+            self.network,
+            self.cpu_seconds,
+            self.memory,
             self.max_pids,
-            self.tmpfs_bytes,
+            self.files,
+            tuple(sorted(self.env.items())),
+            self.disk,
         )

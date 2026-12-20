@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import json
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -145,7 +144,7 @@ async def test_boundary_read_only_root_bounded_tmpfs_no_network_no_nested_namesp
         " python3 -c 'import socket; socket.gethostbyname(\"example.com\")' 2>&1 | tail -1;"
         " unshare -U true 2>&1 | tail -1;"
         " ls /home /root /etc/passwd 2>&1 | head -1",
-        sandbox=Sandbox(tmpfs_bytes=1 << 20),
+        sandbox=Sandbox(disk=1 << 20),
     )
     row = await run_one(client, run_worker, probe)
     assert row.state is State.SUCCEEDED, row.error
@@ -189,7 +188,7 @@ async def test_output_is_truncated_at_the_cap_and_flagged(client, run_worker):
     chatty = script(
         "chatty",
         "head -c 300000 /dev/zero | tr '\\0' 'a'; echo; head -c 5000 /dev/zero | tr '\\0' 'b' >&2",
-        sandbox=Sandbox(max_output_bytes=1000),
+        sandbox=Sandbox(max_output=1000),
     )
     row = await run_one(client, run_worker, chatty)
     assert row.state is State.SUCCEEDED
@@ -200,7 +199,7 @@ async def test_output_is_truncated_at_the_cap_and_flagged(client, run_worker):
 
 async def test_large_stdin_with_a_flooding_process_does_not_deadlock(client, run_worker):
     flood = script(
-        "flood", "head -c 2000000 /dev/zero; cat | wc -c", sandbox=Sandbox(max_output_bytes=100)
+        "flood", "head -c 2000000 /dev/zero; cat | wc -c", sandbox=Sandbox(max_output=100)
     )
     big = In(key="x" * 900_000)
     started = time.monotonic()
@@ -214,13 +213,13 @@ async def test_memory_cpu_and_pid_limits_are_enforced(client, run_worker):
     hog = script(
         "hog",
         "python3 -c 'x = bytearray(300 << 20); print(\"allocated\")'",
-        sandbox=Sandbox(memory_bytes=128 << 20),
+        sandbox=Sandbox(memory=128 << 20),
     )
     row = await run_one(client, run_worker, hog)
     assert row.state is State.FAILED
     assert "MemoryError" in row.error["stderr"]
 
-    spinner = script("spinner", "while :; do :; done", sandbox=Sandbox(cpu_time_s=1))
+    spinner = script("spinner", "while :; do :; done", sandbox=Sandbox(cpu_seconds=1))
     started = time.monotonic()
     row = await run_one(client, run_worker, spinner)
     assert row.state is State.FAILED
@@ -349,30 +348,18 @@ async def test_orphaned_sandbox_is_killed_by_the_next_workers_scavenger(
     env = sandbox.command_env(
         Sandbox(), worker=dead_worker, sandbox_id="orphan-" + os.urandom(4).hex()
     )
-    cmd = sandbox.build_argv(
-        bwrap_path=settings.bwrap_path,
-        sandbox=Sandbox(),
-        argv=(SH, "-c", "sleep 600"),
-        status_fd=1,
-        env=env,
+    orphan = await sandbox.SandboxProcess.spawn(
+        bwrap_path=settings.bwrap_path, sandbox=Sandbox(), argv=(SH, "-c", "sleep 600"), env=env
     )
-    outer_env = {
-        "PATH": os.environ["PATH"],
-        sandbox.WORKER_ENV: dead_worker,
-        sandbox.SANDBOX_ENV: env[sandbox.SANDBOX_ENV],
-    }
-    quiet = {"start_new_session": True, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-    proc = subprocess.Popen(cmd, env=outer_env, **quiet)  # noqa: S603  # our own command
+    running = asyncio.create_task(orphan.run(b"", 1000))
     try:
         await wait_until(lambda: _has_marked(sandbox.WORKER_ENV, dead_worker), timeout=5)
         async with run_worker(Worker(client, [echo_proc])):
             await wait_until(lambda: _none_marked(sandbox.WORKER_ENV, dead_worker), timeout=10)
         assert sandbox.find_marked(sandbox.WORKER_ENV, dead_worker) == []
-        proc.wait(timeout=10)
+        await asyncio.wait_for(running, 10)
     finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=10)
+        await orphan.kill(5)
 
 
 async def test_a_stop_during_the_sandbox_spawn_leaves_nothing_behind(
@@ -422,7 +409,7 @@ async def test_a_full_tmp_is_an_ordinary_process_error(client, run_worker):
     filler = script(
         "filler",
         "head -c 3000000 /dev/zero > /tmp/big; echo rc=$?; stat -c %s /tmp/big",
-        sandbox=Sandbox(tmpfs_bytes=1 << 20),
+        sandbox=Sandbox(disk=1 << 20),
     )
     row = await run_one(client, run_worker, filler)
     assert row.state is State.SUCCEEDED
@@ -443,7 +430,7 @@ async def test_probe_fails_closed_when_the_sandbox_cannot_run(dsn):
         "unbindable",
         [SH, "-c", "true"],
         input=In,
-        sandbox=Sandbox(ro_binds=("/usr", "/nonexistent/path")),
+        sandbox=Sandbox(files=("/usr", "/nonexistent/path")),
     )
     with pytest.raises(SandboxError, match="probe failed"):
         await Worker(Client(settings=Settings(dsn=dsn, **FAST)), [unbindable]).run()

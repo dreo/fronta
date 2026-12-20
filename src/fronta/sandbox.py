@@ -1,5 +1,8 @@
 """bubblewrap sandbox: command builder, spawn, pidfd signalling, kill protocol, probe, scavenger.
 
+The program starts only in `SandboxProcess.run()`: until then bwrap waits with a finished sandbox in
+which nothing runs, so that all limits and the proxy are there before the first instruction.
+
 Process identity is never a bare pid: every signal goes through a pidfd opened before the target's
 marker is re-verified, so a recycled pid can never receive a Fronta signal. Every sandbox process
 (outer bwrap, inner init, the command and its descendants) carries `FRONTA_SANDBOX_ID` and
@@ -12,29 +15,44 @@ import asyncio
 import contextlib
 import ctypes
 import errno
+import fcntl
 import json
+import math
 import os
+import platform
+import resource
+import shutil
 import signal
 import socket
+import struct
 import sys
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Self
 from uuid import uuid4
 
+from fronta.cgroup import Cgroup
+from fronta.cleanup import in_own_thread
 from fronta.errors import SandboxError
 from fronta.model import DEFAULT_RO_BINDS
+from fronta.proxy import PORT, Proxy, listen_inside
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from fronta.model import Sandbox
 
 SANDBOX_ENV = "FRONTA_SANDBOX_ID"
 WORKER_ENV = "FRONTA_WORKER_ID"
+_PATH = "/usr/local/bin:/usr/bin:/bin"
 PROBE_OUTPUT = b"FRONTA_SANDBOX_OK\n"
 _MERGED_USR_DIRS = ("/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32")
+_CA_FILES = (
+    "/etc/ssl/certs",
+    "/etc/pki/tls/certs",
+    "/etc/pki/ca-trust/extracted",
+    "/etc/ca-certificates/extracted",
+)
+"""The public certificates of the host: without them no program can check a TLS server."""
+_RESOLVER_FILES = ("/etc/resolv.conf", "/etc/hosts")
 _SYS_PIDFD_OPEN = 434
 _SYS_PIDFD_SEND_SIGNAL = 424
 _STATUS_LINE_TIMEOUT_S = 30.0
@@ -181,6 +199,10 @@ class Pidfd:
             self.fd = -1
 
 
+def _marker(sandbox_id: str) -> bytes:
+    return f"{SANDBOX_ENV}={sandbox_id}".encode() + b"\0"
+
+
 def _environ_has(pid: int, marker: bytes) -> bool:
     try:
         return marker in Path(f"/proc/{pid}/environ").read_bytes()
@@ -238,18 +260,6 @@ def _kill_marked(pid: int, marker: bytes, sig: signal.Signals) -> bool:
         pidfd.close()
 
 
-async def in_own_thread[*Ts, T](function: Callable[[*Ts], T], *args: *Ts) -> T:
-    """Run a walk over `/proc`, whose time grows with the processes of the host.
-
-    Not `asyncio.to_thread`: the application can keep every thread of the default executor busy.
-    """
-    executor = ThreadPoolExecutor(1, thread_name_prefix="fronta-proc")
-    try:
-        return await asyncio.get_running_loop().run_in_executor(executor, function, *args)
-    finally:
-        executor.shutdown(wait=False)
-
-
 def signal_marked(
     name: str, value: str, sig: signal.Signals, *, exclude: frozenset[int] = frozenset()
 ) -> int:
@@ -291,63 +301,137 @@ def scavenge_orphans() -> int:
     return killed
 
 
-def build_argv(
-    *,
-    bwrap_path: str,
-    sandbox: Sandbox,
-    argv: tuple[str, ...],
-    status_fd: int,
-    env: dict[str, str],
-) -> list[str]:
-    """The full bwrap command line for one attempt."""
+def _seccomp_filter() -> bytes:
+    """Close what a network namespace leaves open: the rest of the boundary is bubblewrap's.
+
+    A program without any network can otherwise open an `AF_VSOCK` socket to the hypervisor and to
+    services of this host, and it can read the keys in the keyring of the worker's session. So only
+    the socket families that a network namespace isolates are allowed; `io_uring`, which opens
+    sockets past this filter, the keyring calls, and programs for another architecture are not.
+    """
+    machines = {  # audit architecture, socket, add_key (request_key and keyctl follow)
+        "x86_64": (0xC000003E, 41, 248),
+        "aarch64": (0xC00000B7, 198, 217),
+    }
+    if platform.machine() not in machines:
+        return b""
+    arch, socket_call, add_key = machines[platform.machine()]
+    load, equal, at_least, answer = 0x20, 0x15, 0x35, 0x06  # BPF: LD, JEQ, JGE, RET
+    number, architecture, first_argument = 0, 4, 16  # offsets in struct seccomp_data
+    allow, kill, error = 0x7FFF0000, 0x80000000, 0x00050000
+    io_uring_setup, x32_calls = 425, 0x40000000
+    code = [  # (operation, value, jump if true, jump if false): relative to the next line
+        (load, architecture, 0, 0),
+        (equal, arch, 1, 0),
+        (answer, kill, 0, 0),
+        (load, number, 0, 0),
+        (at_least, x32_calls, 11, 0),
+        (equal, io_uring_setup, 10, 0),
+        (at_least, add_key + 3, 1, 0),
+        (at_least, add_key, 8, 0),
+        (equal, socket_call, 0, 6),
+        (load, first_argument, 0, 0),
+        (equal, socket.AF_UNIX, 4, 0),
+        (equal, socket.AF_INET, 3, 0),
+        (equal, socket.AF_INET6, 2, 0),
+        (equal, socket.AF_NETLINK, 1, 0),
+        (answer, error | errno.EAFNOSUPPORT, 0, 0),
+        (answer, allow, 0, 0),
+        (answer, error | errno.ENOSYS, 0, 0),
+    ]
+    return b"".join(struct.pack("=HBBI", op, yes, no, value) for op, value, yes, no in code)
+
+
+def bwrap_options(sandbox: Sandbox, env: dict[str, str]) -> list[str]:
+    """The boundary of one sandbox as bwrap options."""
     cmd = [
-        bwrap_path,
         "--unshare-user",
         "--unshare-all",
         "--disable-userns",
         "--die-with-parent",
         "--new-session",
-        "--json-status-fd",
-        str(status_fd),
     ]
-    for path in sandbox.ro_binds:
-        cmd += ["--ro-bind-try" if path in DEFAULT_RO_BINDS else "--ro-bind", path, path]
+    files, optional = list(sandbox.files), set(DEFAULT_RO_BINDS)
+    if sandbox.network is not None:
+        files += _CA_FILES
+        optional.update(_CA_FILES)
+    if sandbox.network == "full":
+        cmd.append("--share-net")
+        files += _RESOLVER_FILES
+        optional.update(_RESOLVER_FILES)
+    for path in files:
+        cmd += ["--ro-bind-try" if path in optional else "--ro-bind", path, path]
     for path in _MERGED_USR_DIRS:
         if Path(path).is_symlink():
             cmd += ["--symlink", os.fspath(Path(path).readlink()), path]
     cmd += ["--proc", "/proc", "--dev", "/dev"]
-    size = str(sandbox.tmpfs_bytes)
-    cmd += ["--size", size, "--tmpfs", "/tmp"]  # noqa: S108  # inside the sandbox
-    cmd += ["--size", size, "--tmpfs", "/work", "--chdir", "/work", "--clearenv"]
+    for path in ("/dev/shm", "/tmp", "/work"):  # noqa: S108  # inside the sandbox
+        cmd += ["--size", str(sandbox.disk), "--tmpfs", path]
+    # Both are also a tmpfs, but bwrap cannot give them a size: half of the memory of the host.
+    cmd += ["--remount-ro", "/dev", "--remount-ro", "/"]
+    cmd += ["--chdir", "/work", "--clearenv"]
     for key, value in env.items():
         cmd += ["--setenv", key, value]
-    cmd.append("--")
-    limits = []
-    if sandbox.cpu_time_s is not None:
-        limits.append(f"--cpu={max(1, int(sandbox.cpu_time_s))}")
-    if sandbox.memory_bytes is not None:
-        limits.append(f"--as={sandbox.memory_bytes}")
-    if sandbox.max_pids is not None:
-        limits.append(f"--nproc={sandbox.max_pids}")
-    if limits:
-        cmd += ["prlimit", *limits, "--"]
-    cmd += list(argv)
     return cmd
+
+
+def _pipe_with(data: bytes) -> int:
+    """A descriptor from which bwrap reads `data`; not a file, and not visible to other users."""
+    read_fd, write_fd = os.pipe()
+    try:
+        if len(data) > fcntl.fcntl(write_fd, fcntl.F_GETPIPE_SZ):
+            fcntl.fcntl(write_fd, fcntl.F_SETPIPE_SZ, len(data))  # OSError above 1 MiB
+        os.write(write_fd, data)
+    except BaseException:
+        os.close(read_fd)
+        raise
+    finally:
+        os.close(write_fd)
+    return read_fd
 
 
 def command_env(
     sandbox: Sandbox, *, worker: str, sandbox_id: str, task_env: dict[str, str] | None = None
 ) -> dict[str, str]:
-    """The command's environment: cleared except PATH/HOME/LANG, `FRONTA_*`, and `Sandbox.env`."""
+    """The command's environment: PATH, HOME, LANG, the proxy, `Sandbox.env` and `FRONTA_*`."""
     return {
-        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "PATH": _PATH,
         "HOME": "/work",
         "LANG": "C.UTF-8",
+        **_proxy_env(sandbox),
         **sandbox.env,
         WORKER_ENV: worker,
         SANDBOX_ENV: sandbox_id,
         **(task_env or {}),
     }
+
+
+def _proxy_env(sandbox: Sandbox) -> dict[str, str]:
+    """Programs disagree about upper and lower case. The loopback of the sandbox is its own."""
+    if not isinstance(sandbox.network, tuple):
+        return {}
+    listed = " ".join(sandbox.network)
+    own = [host for host in ("localhost", "127.0.0.1", "::1") if host not in listed]
+    url = f"http://127.0.0.1:{PORT}"
+    env = {"HTTP_PROXY": url, "HTTPS_PROXY": url, "NO_PROXY": ",".join(own)}
+    return {**env, **{name.lower(): value for name, value in env.items()}}
+
+
+def _limit(pid: int, sandbox: Sandbox, *, in_cgroup: bool) -> None:
+    """Set the rlimits of the process that will start the program, which inherits them."""
+    limits = {resource.RLIMIT_CORE: (0, 0)}  # the host would store the core file
+    if sandbox.cpu_seconds is not None:
+        seconds = math.ceil(sandbox.cpu_seconds)
+        limits[resource.RLIMIT_CPU] = (seconds, seconds + 1)  # SIGXCPU, then SIGKILL
+    if not in_cgroup and sandbox.memory is not None:
+        limits[resource.RLIMIT_AS] = (int(sandbox.memory), int(sandbox.memory))
+    if not in_cgroup and sandbox.max_pids is not None:
+        limits[resource.RLIMIT_NPROC] = (sandbox.max_pids + 1, sandbox.max_pids + 1)
+    for kind, values in limits.items():
+        _, most = resource.prlimit(pid, kind)
+        if most != resource.RLIM_INFINITY:  # the limit of the worker is lower already
+            values = (min(values[0], most), min(values[1], most))  # noqa: PLW2901
+        resource.prlimit(pid, kind, values)
 
 
 def _text(data: bytes) -> str:
@@ -361,6 +445,8 @@ class ProcessResult:
     stdout: str
     stderr: str
     truncated: bool
+    problems: tuple[str, ...] = ()
+    """What the sandbox refused or stopped, in words."""
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -373,20 +459,26 @@ class ProcessResult:
 
 @dataclass(slots=True)
 class SandboxProcess:
-    """One spawned sandbox: `spawn()`, then `run()`; stop with `terminate()` and `kill()`."""
+    """One sandbox: `spawn()`, then `run()`; stop with `terminate()` and `kill()`."""
 
     proc: asyncio.subprocess.Process
-    status: asyncio.StreamReader
+    sandbox: Sandbox
     sandbox_id: str
-    init_pid: int
-    init_pidfd: Pidfd | None
+    start_fd: int
+    """bwrap starts the program as soon as it reads a byte, or the end, of this pipe."""
     outer_pidfd: Pidfd | None
-    kill_timeout_s: float = 5.0
+    kill_timeout_s: float
+    status: asyncio.StreamReader = field(default_factory=asyncio.StreamReader)
+    init_pid: int = 0
+    init_pidfd: Pidfd | None = None
+    cgroup: Cgroup | None = None
+    proxy: Proxy | None = None
+    out_of_cpu: bool = False
     dead: bool = False
     """True once the sandbox init is verified gone (nothing inside can run anymore)."""
 
     @classmethod
-    async def spawn(
+    async def spawn(  # noqa: PLR0913  # one keyword per field
         cls,
         *,
         bwrap_path: str,
@@ -394,72 +486,88 @@ class SandboxProcess:
         argv: tuple[str, ...],
         env: dict[str, str],
         kill_timeout_s: float = 5.0,
+        cgroups: Path | None = None,
     ) -> Self:
-        """Start bwrap and wait for its `child-pid` status line (the launch barrier).
+        """Make the sandbox with its limits and its network. The program does not run yet.
 
         `env` is the command's whole environment; it must carry `FRONTA_SANDBOX_ID` and
-        `FRONTA_WORKER_ID`, which are copied onto the outer bwrap process as well.
+        `FRONTA_WORKER_ID`, which are copied onto the outer bwrap process as well. `cgroups` is the
+        parent for the cgroup of this sandbox (`cgroup.find_parent()`).
         """
         require_linux()
-        sandbox_id = env[SANDBOX_ENV]
-        marker = f"{SANDBOX_ENV}={sandbox_id}".encode() + b"\0"
-        read_fd, write_fd = os.pipe()
+        owner = {name: env[name] for name in (WORKER_ENV, SANDBOX_ENV)}
+        status_fd, their_status = os.pipe()
+        their_start, start_fd = os.pipe()
+        theirs = [their_status, their_start]
         try:
-            cmd = build_argv(
-                bwrap_path=bwrap_path, sandbox=sandbox, argv=argv, status_fd=write_fd, env=env
-            )
+            options = bwrap_options(sandbox, env)
+            options += ["--json-status-fd", str(their_status), "--block-fd", str(their_start)]
+            if seccomp := _seccomp_filter():
+                theirs.append(_pipe_with(seccomp))
+                options += ["--seccomp", str(theirs[-1])]
+            theirs.append(_pipe_with(b"".join(os.fsencode(text) + b"\0" for text in options)))
             proc = await asyncio.create_subprocess_exec(
-                *cmd,
+                shutil.which(bwrap_path) or bwrap_path,
+                *("--args", str(theirs[-1]), "--", *argv),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                pass_fds=(write_fd,),
-                env={
-                    "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-                    WORKER_ENV: env[WORKER_ENV],
-                    SANDBOX_ENV: sandbox_id,
-                },
+                pass_fds=theirs,
+                env={"PATH": _PATH, **owner},  # the program can read it
                 start_new_session=True,
             )
-        except OSError as exc:
-            os.close(read_fd)
+        except BaseException as exc:
+            os.close(status_fd)
+            os.close(start_fd)
+            if not isinstance(exc, OSError):
+                raise
             msg = f"cannot start {bwrap_path}: {exc}"
             raise SandboxError(msg) from exc
         finally:
-            os.close(write_fd)
-        outer_pidfd: Pidfd | None = None
-        init_pidfd: Pidfd | None = None
+            for fd in theirs:
+                os.close(fd)
+        outer_pidfd = _open_marked(proc.pid, _marker(owner[SANDBOX_ENV]))
+        self = cls(proc, sandbox, owner[SANDBOX_ENV], start_fd, outer_pidfd, kill_timeout_s)
         try:
-            outer_pidfd = _open_marked(proc.pid, marker)
-            loop = asyncio.get_running_loop()
-            status = asyncio.StreamReader()
-            await loop.connect_read_pipe(
-                lambda: asyncio.StreamReaderProtocol(status), os.fdopen(read_fd, "rb", 0)
-            )
-            try:
-                line = await asyncio.wait_for(status.readline(), _STATUS_LINE_TIMEOUT_S)
-            except TimeoutError:
-                line = b""
-            if line:
-                init_pid = int(json.loads(line)["child-pid"])
-                init_pidfd = _open_marked(init_pid, marker)
-        except BaseException:
+            await self._prepare(status_fd, owner, cgroups)
+        except BaseException as exc:
             # Cancelled or failed while the sandbox was starting: nothing may outlive this call.
-            await _abort(proc, outer_pidfd, kill_timeout_s, sandbox_id)
-            if outer_pidfd is not None:
-                outer_pidfd.close()
-            raise
-        if not line:
-            # bwrap gave up before creating the sandbox (bad option, missing bind, no userns).
-            stderr = await _abort(proc, outer_pidfd, kill_timeout_s, sandbox_id)
-            if outer_pidfd is not None:
-                outer_pidfd.close()
-            msg = f"sandbox setup failed (bwrap exit {proc.returncode}): {stderr[:2000]}"
+            stderr = await _abort(proc, outer_pidfd, kill_timeout_s, self.sandbox_id)
+            self.dead = True
+            self._release()
+            if not isinstance(exc, (OSError, SandboxError)):
+                raise
+            msg = f"sandbox setup failed (bwrap exit {proc.returncode}): {exc}; {stderr[:2000]}"
+            raise SandboxError(msg) from exc
+        return self
+
+    async def _prepare(self, status_fd: int, owner: dict[str, str], cgroups: Path | None) -> None:
+        await asyncio.get_running_loop().connect_read_pipe(
+            lambda: asyncio.StreamReaderProtocol(self.status), os.fdopen(status_fd, "rb", 0)
+        )
+        line = b""
+        with contextlib.suppress(TimeoutError):
+            line = await asyncio.wait_for(self.status.readline(), _STATUS_LINE_TIMEOUT_S)
+        if line:
+            self.init_pid = int(json.loads(line)["child-pid"])
+            self.init_pidfd = _open_marked(self.init_pid, _marker(self.sandbox_id))
+        if self.init_pidfd is None:
+            msg = "bwrap made no sandbox that this worker can control"
             raise SandboxError(msg)
-        return cls(proc, status, sandbox_id, init_pid, init_pidfd, outer_pidfd, kill_timeout_s)
+        if cgroups is not None:
+            self.cgroup = Cgroup(cgroups, self.sandbox_id, self.sandbox)
+            self.cgroup.add(self.init_pid)
+        _limit(self.init_pid, self.sandbox, in_cgroup=self.cgroup is not None)
+        if isinstance(self.sandbox.network, tuple):
+            namespace = os.open(f"/proc/{self.init_pid}/ns/net", os.O_RDONLY)
+            try:
+                listener = await listen_inside(namespace, owner)
+            finally:
+                os.close(namespace)
+            self.proxy = Proxy(listener, self.sandbox.network)
 
     async def run(self, stdin: bytes, max_output: int) -> ProcessResult:
-        """Feed stdin, drain both outputs (capped), wait for exit."""
+        """Start the program, feed stdin, drain both outputs (capped), wait for exit."""
         writer, stdout, stderr = self.proc.stdin, self.proc.stdout, self.proc.stderr
         if writer is None or stdout is None or stderr is None:  # pragma: no cover
             msg = "sandbox process was not spawned with pipes"
@@ -484,31 +592,55 @@ class SandboxProcess:
                     kept += chunk[:room]
                 if len(chunk) > room:
                     truncated = True
+                    await asyncio.sleep(0.001)  # a flood must not keep the event loop busy
             return bytes(kept)
 
+        watch = asyncio.create_task(self._watch_cpu())
         try:
+            with contextlib.suppress(BrokenPipeError):  # bwrap is gone and has told stderr why
+                os.write(self.start_fd, b"1")
             _, out, err = await asyncio.gather(feed(), drain(stdout), drain(stderr))
             await self.proc.wait()
             self.dead = True  # the outer bwrap only exits after its init did
+            exit_code = self.proc.returncode if self.proc.returncode is not None else -1
+            for line in (await self.status.read()).splitlines():
+                with contextlib.suppress(ValueError, AttributeError):
+                    exit_code = int(json.loads(line).get("exit-code", exit_code))
+            problems = self._problems(exit_code)
         except BaseException:
             # Cancelled or broken while the process ran: it does not outlive this call.
             await self.kill(self.kill_timeout_s)
             raise
         finally:
-            self._close_fds()
-        exit_code = self.proc.returncode if self.proc.returncode is not None else -1
-        status_rest = await self.status.read()
-        for line in status_rest.splitlines():
-            try:
-                exit_code = int(json.loads(line).get("exit-code", exit_code))
-            except (ValueError, AttributeError):
-                continue
-        return ProcessResult(
-            exit_code=exit_code,
-            stdout=_text(out),
-            stderr=_text(err),
-            truncated=truncated,
-        )
+            watch.cancel()
+            self._release()
+        return ProcessResult(exit_code, _text(out), _text(err), truncated, problems)
+
+    async def _watch_cpu(self) -> None:
+        """A cgroup counts the CPU time of a sandbox but cannot limit it.
+
+        This looks again when the limit can be reached at the earliest. Each single process has also
+        an rlimit.
+        """
+        cgroup, limit = self.cgroup, self.sandbox.cpu_seconds
+        if cgroup is None or limit is None:
+            return
+        with contextlib.suppress(OSError):  # `kill()` has removed the cgroup
+            while (left := limit - cgroup.cpu_seconds) > 0:
+                await asyncio.sleep(max(0.05, left / (os.cpu_count() or 1)))
+            self.out_of_cpu = True
+            if self.init_pidfd is not None:
+                self.init_pidfd.send_signal(signal.SIGKILL)
+
+    def _problems(self, exit_code: int) -> tuple[str, ...]:
+        box, found = self.sandbox, list(self.proxy.problems) if self.proxy else []
+        if self.out_of_cpu or exit_code == 128 + signal.SIGXCPU:
+            found.append(f"it used more CPU time than cpu_seconds={box.cpu_seconds}")
+        if self.cgroup is not None and self.cgroup.out_of_memory:
+            found.append(f"it needed more memory than memory={box.memory} bytes")
+        if self.cgroup is not None and self.cgroup.out_of_pids:
+            found.append(f"it needed more processes and threads than max_pids={box.max_pids}")
+        return tuple(found)
 
     def terminate(self) -> int:
         """SIGTERM the command and its descendants (the graceful signal). Returns the count.
@@ -538,23 +670,33 @@ class SandboxProcess:
             with contextlib.suppress(OSError):
                 self.outer_pidfd.send_signal(signal.SIGKILL)
         if self.init_pidfd is None:
-            self.dead = True  # the init was already gone when the sandbox was recorded
+            self.dead = True  # `run()` has released it
             return True
         with contextlib.suppress(OSError):
             self.init_pidfd.send_signal(signal.SIGKILL)
+        if self.proxy is not None:
+            self.proxy.close()
         self.dead = await self.init_pidfd.wait_exit(timeout_s)
         if self.dead:
-            self._close_fds()
+            self._release()
         return self.dead
 
-    def _close_fds(self) -> None:
-        """Release the pidfds; the init's stays open until its death is verified."""
+    def _release(self) -> None:
+        """Give back what the sandbox used; its init and its cgroup only after its death."""
+        if self.start_fd >= 0:
+            os.close(self.start_fd)
+            self.start_fd = -1
+        if self.proxy is not None:
+            self.proxy.close()
         if self.outer_pidfd is not None:
             self.outer_pidfd.close()
             self.outer_pidfd = None
         if self.dead and self.init_pidfd is not None:
             self.init_pidfd.close()
             self.init_pidfd = None
+        if self.dead and self.cgroup is not None:
+            self.cgroup.remove()
+            self.cgroup = None
 
 
 async def _abort(
@@ -588,9 +730,14 @@ async def _abort(
 
 
 async def probe(
-    bwrap_path: str, sandbox: Sandbox, worker: str, *, kill_timeout_s: float = 5.0
+    bwrap_path: str,
+    sandbox: Sandbox,
+    worker: str,
+    *,
+    kill_timeout_s: float = 5.0,
+    cgroups: Path | None = None,
 ) -> None:
-    """Fail closed: the sandbox must run `/bin/sh` (and `prlimit` when limits are set)."""
+    """Fail closed: the sandbox must run `/bin/sh` with all its limits and its network."""
     try:
         sp = await SandboxProcess.spawn(
             bwrap_path=bwrap_path,
@@ -598,6 +745,7 @@ async def probe(
             argv=("/bin/sh", "-c", "echo FRONTA_SANDBOX_OK"),
             env=command_env(sandbox, worker=worker, sandbox_id="probe-" + uuid4().hex),
             kill_timeout_s=kill_timeout_s,
+            cgroups=cgroups,
         )
         result = await asyncio.wait_for(sp.run(b"", 4096), _STATUS_LINE_TIMEOUT_S)
     except (SandboxError, TimeoutError) as exc:

@@ -160,6 +160,12 @@ def leftover_sandboxes() -> list[int]:
     return [pid for pid, environ in sandbox._proc_environs() if b"FRONTA_SANDBOX_ID=" in environ]
 
 
+def own_sandboxes() -> list[int]:
+    """Only those of the workers in this process: other workers on the host do not disturb."""
+    own = f"FRONTA_WORKER_ID={socket.gethostname()}:{os.getpid()}:".encode()
+    return [pid for pid, environ in sandbox._proc_environs() if own in environ]
+
+
 async def wait_until(
     predicate: Callable[[], Awaitable[bool]], timeout: float = 10.0, interval: float = 0.05
 ) -> None:
