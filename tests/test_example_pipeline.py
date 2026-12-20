@@ -12,7 +12,8 @@ from examples.pipeline import pipeline
 @pytest.fixture
 async def client(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "REPORTS", tmp_path)
-    async with fronta.Client(settings=fronta.Settings(dsn="sqlite://", backoff_s=0)) as client:
+    monkeypatch.setenv("FRONTA_BACKOFF_S", "0")
+    async with fronta.Client("sqlite://") as client:
         await pipeline.init(client)
         yield client
 

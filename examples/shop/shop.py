@@ -74,7 +74,7 @@ def payment_service() -> httpx.AsyncClient:
 @asynccontextmanager
 async def resources(_: object = None) -> AsyncIterator[Resources]:
     """For the handlers (`ctx.state`) and for the web application. One database for all."""
-    scheme, rest = (client.settings.dsn or "").split(":", 1)
+    scheme, rest = os.environ["FRONTA_DSN"].split(":", 1)
     driver = {"postgresql": "postgresql+psycopg", "sqlite": "sqlite+aiosqlite"}[scheme]
     engine = create_async_engine(f"{driver}:{rest}")
     async with payment_service() as payments:
@@ -185,7 +185,7 @@ class OrderFlow:
 
 
 flow = OrderFlow()
-TASKS = [pay, reserve, invoice, ship, undo, mail]
+TASKS: list[fronta.TaskDefinition[Any, Any]] = [pay, reserve, invoice, ship, undo, mail]
 worker = fronta.Worker(client, TASKS, workflows=[flow], lifespan=resources)
 
 

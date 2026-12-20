@@ -13,8 +13,9 @@ BOOK = {"email": "a@example.com", "item": "book", "cents": 1_500, "card": "good"
 
 @pytest.fixture
 async def web(tmp_path, monkeypatch):
-    settings = fronta.Settings(dsn=f"sqlite:///{tmp_path}/shop.db", backoff_s=0)
-    monkeypatch.setattr(shop, "client", fronta.Client(settings=settings))
+    monkeypatch.setenv("FRONTA_DSN", f"sqlite:///{tmp_path}/shop.db")
+    monkeypatch.setenv("FRONTA_BACKOFF_S", "0")
+    monkeypatch.setattr(shop, "client", fronta.Client())
     monkeypatch.setattr(shop, "payment_service", lambda: _web_client(payments.app))
     payments.db.execute("DELETE FROM charges")
     await shop.setup()
