@@ -29,7 +29,14 @@ from fronta import (
 )
 from fronta import worker as worker_module
 from fronta.model import NewTask
-from tests.conftest import FAST, leftover_sandboxes, spawn_worker, wait_until, worker_env
+from tests.conftest import (
+    FAST,
+    leftover_sandboxes,
+    sandbox_pids,
+    spawn_worker,
+    wait_until,
+    worker_env,
+)
 from tests.workers import In, echo_proc, hostile_proc, long_proc, sleep_proc
 
 SH = "/bin/sh"
@@ -79,10 +86,6 @@ async def _terminal(client, task_id):
 async def _state(client, task_id, state):
     row = await client.get_task(task_id)
     return row is not None and row.state is state
-
-
-def marked(task_id):
-    return sandbox.find_marked("FRONTA_TASK_ID", str(task_id))
 
 
 async def test_contract_stdin_cwd_env_and_only_stdio_descriptors(client, run_worker):
@@ -249,10 +252,10 @@ async def test_term_ignoring_setsid_tree_is_killed_after_the_grace_period_on_tim
         started = time.monotonic()
         await wait_until(lambda: _state(client, task_id, State.FAILED), timeout=30)
         # The slot was freed only after the sandbox was verified dead.
-        assert not marked(task_id)
+        assert not sandbox_pids(task_id)
         assert time.monotonic() - started <= settings.grace_s + settings.kill_timeout_s + 5
     assert (await client.get_task(task_id)).reason is Reason.TIMEOUT
-    assert not marked(task_id)
+    assert not sandbox_pids(task_id)
 
 
 async def test_term_ignoring_tree_is_killed_on_cancel_and_the_task_is_cancelled(
@@ -270,7 +273,7 @@ async def test_term_ignoring_tree_is_killed_on_cancel_and_the_task_is_cancelled(
         await wait_until(lambda: _marked(task_id), timeout=10)
         assert await client.store.request_cancel(conn, task_id) is State.RUNNING
         await wait_until(lambda: _state(client, task_id, State.CANCELLED), timeout=30)
-    assert not marked(task_id)
+    assert not sandbox_pids(task_id)
 
 
 @pytest.mark.parametrize("case", ["no cancel", "cancel", "cancel, slow SIGTERM"])
@@ -297,7 +300,7 @@ async def test_a_sandbox_that_ignores_sigterm_is_dead_before_its_lease_ends(
         task_id = await client.enqueue(hostile_proc, In())
         await wait_until(lambda: _marked(task_id), timeout=10)
         # Only these from here on: a search through all processes blocks the worker of this test.
-        processes = [Path(f"/proc/{pid}") for pid in marked(task_id)]
+        processes = [Path(f"/proc/{pid}") for pid in sandbox_pids(task_id)]
         if cancelled:
             await client.cancel(task_id)
         lease_until = None
@@ -322,7 +325,7 @@ async def test_cooperative_process_gets_sigterm_and_exits_in_time(
             await client.store.request_cancel(conn, task_id)
             await wait_until(lambda: _state(client, task_id, State.CANCELLED), timeout=10)
         assert time.monotonic() - started < settings.grace_s  # cooperative: no kill needed
-    assert not marked(task_id)
+    assert not sandbox_pids(task_id)
 
 
 async def test_sigkill_of_the_worker_leaves_no_sandboxed_process(client, conn, settings):
@@ -331,12 +334,12 @@ async def test_sigkill_of_the_worker_leaves_no_sandboxed_process(client, conn, s
     proc = spawn_worker("tests.subworkers:sandbox_crash_worker", worker_env(settings))
     try:
         await wait_until(lambda: _state(client, task_id, State.RUNNING), timeout=20)
-        await wait_until(lambda: _marked(task_id), timeout=10)
-        assert marked(task_id)
+        await wait_until(lambda: _marked(task_id, proc.pid), timeout=10)
+        assert sandbox_pids(task_id, proc.pid)
         proc.kill()
         proc.wait(timeout=10)
         await asyncio.sleep(0.5)
-        assert marked(task_id) == []
+        assert sandbox_pids(task_id, proc.pid) == []
         assert leftover_sandboxes() == []
     finally:
         if proc.poll() is None:
@@ -402,7 +405,7 @@ async def test_a_stop_during_the_sandbox_spawn_leaves_nothing_behind(
         task_id = await client.store.enqueue(conn, _new_task(lazy, In()))
         await wait_until(lambda: _state(client, task_id, State.FAILED), timeout=30)
     assert (await client.get_task(task_id)).reason is Reason.TIMEOUT
-    assert marked(task_id) == []
+    assert sandbox_pids(task_id) == []
     assert leftover_sandboxes() == []
 
 
@@ -421,7 +424,7 @@ async def test_a_failing_graceful_stop_still_ends_in_a_verified_kill(
         await wait_until(lambda: _marked(task_id), timeout=10)
         assert await client.store.request_cancel(conn, task_id) is State.RUNNING
         await wait_until(lambda: _state(client, task_id, State.CANCELLED), timeout=30)
-        assert marked(task_id) == []
+        assert sandbox_pids(task_id) == []
     assert leftover_sandboxes() == []
 
 
@@ -487,8 +490,8 @@ async def _has_marked(name, value):
     return bool(sandbox.find_marked(name, value))
 
 
-async def _marked(task_id):
-    return bool(marked(task_id))
+async def _marked(task_id, worker_pid=None):
+    return bool(sandbox_pids(task_id, worker_pid))
 
 
 @pytest.mark.parametrize("threads", [contextlib.nullcontext, no_free_thread])
@@ -532,7 +535,7 @@ async def test_a_runner_that_crashes_after_the_spawn_does_not_leak_the_sandbox(
     async with run_worker(Worker(client, [sleeper])):
         task_id = await client.store.enqueue(conn, _new_task(sleeper, In()))
         await wait_until(lambda: _state(client, task_id, State.FAILED), timeout=30)
-        assert marked(task_id) == []
+        assert sandbox_pids(task_id) == []
     row = await client.get_task(task_id)
     assert row.error["type"] == "RuntimeError"
     assert leftover_sandboxes() == []
@@ -569,7 +572,7 @@ async def test_a_crashed_runner_has_its_sandbox_killed_before_the_outcome_is_wri
     async with run_worker(Worker(client, [sleeper])):
         task_id = await client.store.enqueue(conn, _new_task(sleeper, In()))
         await wait_until(lambda: _calls_at_least(gate, 3), timeout=15)  # the transition is retrying
-        assert marked(task_id) == []  # ... and the sandbox is already dead
+        assert sandbox_pids(task_id) == []  # ... and the sandbox is already dead
         gate["open"] = True
         await wait_until(lambda: _state(client, task_id, State.FAILED), timeout=15)
     assert leftover_sandboxes() == []

@@ -168,6 +168,20 @@ async def conn(dsn: str) -> AsyncIterator[Any]:
         yield c
 
 
+def sandbox_pids(task_id: int, worker_pid: int | None = None) -> list[int]:
+    """The processes of this task in sandboxes of one worker process, by default this one.
+
+    Another test run on this host can have a task with the same id at the same moment.
+    """
+    own = f"{sandbox.WORKER_ENV}={socket.gethostname()}:{worker_pid or os.getpid()}:".encode()
+    found = []
+    for pid in sandbox.find_marked("FRONTA_TASK_ID", str(task_id)):
+        with contextlib.suppress(OSError):  # it has ended
+            if own in Path(f"/proc/{pid}/environ").read_bytes():
+                found.append(pid)
+    return found
+
+
 def completion(row, outcome, data=None) -> Completion:
     """What a worker reports for `row`: `outcome` is "succeed", "release" or a `Reason`."""
     if isinstance(outcome, Reason):
