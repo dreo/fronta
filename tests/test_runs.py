@@ -189,6 +189,26 @@ async def test_a_run_has_one_holder_at_a_time(client, settings):
     assert len(await client.list_tasks()) == 2
 
 
+async def test_a_run_in_use_for_too_long_is_an_error(client, conn):
+    c = Client(settings=client.settings.model_copy(update={"statement_timeout_s": 0.5}))
+    workflow = Recorder()
+    async with c, c.transaction() as tx:
+        before = await tx.enqueue(job_task, Job())
+        async with client.run(workflow, "a") as run:
+            run.state["x"] = 1
+            with pytest.raises(TimeoutError, match="run 'a' of 'Recorder' is in use"):
+                async with c.run(workflow, "a"):
+                    pass
+            with pytest.raises(TimeoutError, match="in use"):
+                async with tx.run(workflow, "a"):
+                    pass
+        async with tx.run(workflow, "a") as run:  # the transaction is still good
+            assert run.state == {"x": 1}
+            await run.enqueue(job_task, Job())
+    assert (await client.get_task(before)).state == "queued"
+    assert await count(conn, "SELECT count(*) FROM fronta.tasks") == 2
+
+
 async def test_a_block_in_a_larger_transaction_is_undone_alone(client, conn):
     workflow = Recorder()
     await conn.execute("CREATE TEMP TABLE IF NOT EXISTS unused (n int)")

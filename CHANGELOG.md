@@ -37,11 +37,18 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - `reason` says why the last attempt ended: `error`, `non_retryable`, `invalid_input`,
   `invalid_result`, `timeout`, `shutdown`, `worker_lost` or `cancelled`. It is in `get_task`,
   `list_tasks`, events, REST, MCP, the dashboard and the column `fronta.tasks.reason`.
+- Workflow runs: `client.run(workflow, id)` opens a run with a small JSON state, and `on_events` of your
+  class gets each task of the run once it has finished. The state, new tasks, `run.retry` and
+  `run.cancel` commit together with the events. `Worker(..., workflows=[...])`, `client.list_runs()`,
+  `workflows` in `stats()`, and the settings `FRONTA_WORKFLOW_CONCURRENCY`, `FRONTA_WORKFLOW_TIMEOUT_S`,
+  `FRONTA_RUN_STATE_CAP` and `FRONTA_RUN_RETENTION_S`. [Rules](REFERENCE.md#workflow-runs).
 - The settings `FRONTA_ATTEMPT_TIMEOUT_S` (3600) and `FRONTA_BACKOFF_S` (1) of the worker.
 
 ### Fixed
 
 - An error in the settings does not print their values any more: they include the DSN with its password.
+- A lease renewal does not wait for rows that another transaction holds. Before, one such row could
+  cost all tasks of the worker their leases.
 - A worker that lost a lease and claimed the same task again no longer loses track of the new
   attempt when the old one ends. Before, the new attempt was not renewed or counted: its lease
   expired, its outcome was rejected, and the retries of the task could be used up the same way.

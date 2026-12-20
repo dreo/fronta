@@ -90,7 +90,13 @@ class Transaction:
     async def _run(self, workflow: Workflow, id: str) -> AsyncIterator[Run]:
         self._check_active()
         check_run_id(id)
-        row = await self._client.store.open_run(self.conn, workflow_name(workflow), id)
+        name, limit = workflow_name(workflow), self._client.settings.statement_timeout_s
+        try:
+            async with asyncio.timeout(limit):
+                row = await self._client.store.open_run(self.conn, name, id)
+        except TimeoutError:
+            msg = f"run {id!r} of {name!r} is in use for longer than {limit:g} s"
+            raise TimeoutError(msg) from None
         async with Run(self, row)._block() as run:
             yield run
 
@@ -309,6 +315,7 @@ class Client:
 
         Changes of `run.state`, new tasks and retries commit together, or nothing after an error.
         The run is locked: others who open it wait, and so does `on_events`. Keep the block short.
+        `TimeoutError`: somebody else had it for longer than `statement_timeout_s`.
 
         `workflow` is an object of your class, like the one in `Worker(workflows=[...])`.
         """

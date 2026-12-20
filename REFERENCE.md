@@ -38,7 +38,8 @@ security model. Pre-1.0, minor versions may change any of it; see the [changelog
 - LISTEN/NOTIFY is only a wake-up hint; workers also poll, backing off from 50 ms to
   `poll_interval_s` after empty claims with ±20% jitter; a claim that found something busy looks again
   after 10 ms. Channels: `fronta_wake` (new or requeued work, payload = task type), `fronta_limit`
-  (waiting tasks can start, payload = limit), `fronta_cancel` (payload = task id), `fronta_feed`
+  (waiting tasks can start, payload = limit), `fronta_cancel` (payload = task id), `fronta_run`
+  (a run has events, payload = workflow), `fronta_feed`
   (poll the durable outbox). Hints coalesce per client and are sent after the durable commit on a
   lazy connection whose notify-only transactions use `synchronous_commit = off`; a crash can lose
   hints but never task or feed rows. Workers that share the client wake directly.
@@ -410,9 +411,86 @@ How it works:
   `TaskNotFound`; other states or an active dedupe-key conflict raise `NotRequeueable`.
 - `await client.stats()` returns `types` (`type`, `tags`, `limit`, `waiting`, `queued_due`,
   `queued_scheduled`, `queued_parked` (a part of `queued_due`: their key has no free slot), `running`,
-  `oldest_due_age_s`) and `subscriptions` (`name`, `backlog`, `oldest_event_age_s`,
-  `backfill_pending`). Empty ages are null. These scan active tasks and unacknowledged events;
+  `oldest_due_age_s`), `subscriptions` (`name`, `backlog`, `oldest_event_age_s`,
+  `backfill_pending`) and `workflows` ([runs](#errors-in-workflow-code)). Empty ages are null. These scan active tasks and unacknowledged events;
   cost grows with both backlogs.
+
+## Workflow runs
+
+```python
+class Report:
+    async def on_events(self, run, events): ...
+
+
+async with client.run(Report(), "monday") as run:  # opens the run, or creates it
+    run.state["left"] = 1
+    await run.enqueue(page, Page(url=url), retries=2)
+
+Worker(client, [page], workflows=[Report()])
+```
+
+A workflow is an object of your class with `async def on_events(self, run, events)`. Fronta stores the
+name of the class; `name = "report"` in the class replaces it, so that you can rename the class while it
+has open runs. A run is known by the workflow and an id of yours (1 to 1024 bytes).
+
+### The block and `on_events`
+
+Both work on a locked run in one transaction: `run.state`, new tasks, retries and a cancellation commit
+together when the block or the method ends, or not at all.
+
+- `client.run(workflow, id)` creates the run if there is none, so opening one just to look also creates
+  it. Who opens a run that is in use waits for it; `TimeoutError` comes after `statement_timeout_s`. Keep
+  the block short, and do not open the same run inside it again: the second one waits for the first.
+- `tx.run(workflow, id)` does the same in a `client.transaction()`, or with `client.bind(conn)` in a
+  transaction of yours. An error in the block undoes only the block. The run stays locked until the
+  transaction ends.
+- `run.state` is a `dict` of JSON values, at most `run_state_cap` bytes (`StateTooLarge`). Keep ids and
+  counters in it, not results: those are in the tasks.
+- `await run.enqueue(task, input, ...)` has the options of `client.enqueue`. If the `key` belongs to an
+  active task of this run, its id comes back. If the task belongs to somebody else, `KeyInUse` is
+  raised: this run would never hear of its end.
+- `await run.retry(event or id, delay=0)` starts a failed or cancelled task of this run once more,
+  without further retries. It returns False if the task already runs again, or did since this event. A
+  task that has succeeded raises `NotRequeueable`; one that is not of this run, or was deleted after
+  `retention_s`, raises `TaskNotFound`. Only the workflow can do it: `client.requeue` refuses tasks of
+  a run.
+- `await run.cancel()` cancels all open tasks and closes the run for good: `on_events` is not called
+  any more, and new tasks and retries raise `RunClosed`. Running handlers are asked to stop, like after
+  `client.cancel`. `run.cancelled` says if it was done.
+
+### Delivery
+
+A task that has `succeeded`, or is `failed` or `cancelled` for good, is one `RunEvent`: `id`, `type`,
+`state`, `reason`, `attempt`, `input`, `result`, `error`. Attempts that the engine repeats (`retries=`)
+are no events.
+
+- One delivery brings up to 256 events or 1 MiB of one run, in the order in which they came up. A run
+  has one delivery at a time; a worker works on up to `workflow_concurrency` runs at once and takes
+  them in turns, so a large run does not hold up the others.
+- The events are deleted in the transaction of the delivery. So the changes of `on_events` in the
+  database happen once for each event. After an error or a crash the same events come again, and
+  everything else that the method did happens again: do not call other services in it, enqueue a task.
+- The completion of a task does not wait for a run that is in use.
+- The worker stops the method after `workflow_timeout_s`. If it ignores that, the worker exits with
+  status 70.
+- A worker without the class leaves the events where they are. If some wait for more than a minute, it
+  writes a warning each minute.
+
+### Errors in workflow code
+
+An error in `on_events`, or a state that cannot be stored, undoes the delivery. The same events come
+again after 0.5 s, 1 s, 2 s and so on, at most 60 s. Other runs go on. The log has the error, and
+`await client.list_runs(workflow=, before=, limit=50)` returns it with the `key`, `state`,
+`cancelled_at`, `failures`, `not_before` and the times of each run, newest first. `stats()["workflows"]`
+has one entry for each workflow with undelivered events or errors: `workflow`, `events`,
+`oldest_event_age_s`, `failing_runs` and `last_error`. After you have deployed the repaired class, the
+runs go on by themselves.
+
+### Retention of runs
+
+A cancelled run is deleted after `retention_s`. Any other run is deleted when nobody has opened it and no
+event has come for `run_retention_s`, and it has no open task. Finished tasks of a run are deleted after
+`retention_s` like others, but never before their event was delivered.
 
 ## Event feed
 
@@ -645,6 +723,10 @@ at startup. Durations are seconds and must be finite; caps are bytes.
 | `FRONTA_KILL_TIMEOUT_S` | 5 | each hard-stop/verification wait |
 | `FRONTA_REAPER_INTERVAL_S` / `FRONTA_POLL_INTERVAL_S` | 15 / 1 | reaper interval and maximum idle poll delay |
 | `FRONTA_RETENTION_S` | 604800 | terminal tasks and unacknowledged events expire after 7 days |
+| `FRONTA_RUN_RETENTION_S` | 7776000 | a run without open tasks, that nobody has opened, expires after 90 days |
+| `FRONTA_RUN_STATE_CAP` | 64 KiB | UTF-8 bytes of the JSON state of a run |
+| `FRONTA_WORKFLOW_CONCURRENCY` | 4 | runs on which a worker works at once; a worker with workflows can use as many connections more for `transaction()` |
+| `FRONTA_WORKFLOW_TIMEOUT_S` | 30 | one call of a workflow method |
 | `FRONTA_PURGE_INTERVAL_S` / `FRONTA_PURGE_BATCH` | 600 / 1000 | cleanup interval and maximum rows per deletion batch |
 | `FRONTA_PAYLOAD_CAP` / `FRONTA_RESULT_CAP` | 1 MiB | UTF-8 bytes of the JSON encoding |
 | `FRONTA_PROGRESS_CAP` / `FRONTA_ERROR_CAP` | 64 KiB | metadata shares the progress cap |
@@ -660,7 +742,8 @@ Fronta's connections carry an `application_name`, so `pg_stat_activity` tells th
 one), `fronta-hints` (one, after the first wake-up), `fronta-renewal` (one, if a worker uses the
 client), `fronta-listener` (one for each worker), `fronta-feed` (one for each open feed) and
 `fronta-init`. A worker whose handlers open
-no transactions therefore uses up to `pool_size + 3` connections.
+no transactions therefore uses up to `pool_size + 3` connections, and one with workflows up to
+`workflow_concurrency` more.
 
 ## Database
 

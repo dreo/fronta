@@ -211,6 +211,51 @@ environment and no network. CPU and address-space limits apply per process. Pyth
 in the worker's event loop without this isolation, so keep blocking or heavy CPU work out of
 them. [Sandbox contract and limits](REFERENCE.md#sandboxed-processes).
 
+## Workflows
+
+A workflow is a small class of yours. `client.run` opens one run of it: a state and the tasks that
+belong together. Each time tasks of the run have finished, a worker calls `on_events`. The class then
+decides: add tasks, retry some, or cancel the rest.
+
+```python
+# report.py
+import asyncio
+
+from fronta import Worker
+
+from tasks import Text, client, word_count
+
+
+class Report:
+    async def on_events(self, run, events):
+        for e in events:
+            if e.state == "failed" and e.attempt < 5:
+                await run.retry(e, delay=10 * e.attempt)
+                continue
+            run.state["left"] -= 1
+            if e.state == "succeeded":
+                run.state["words"] += e.result["words"]
+        if run.state["left"] == 0:
+            print("words:", run.state["words"])  # or enqueue the next task
+
+
+async def main() -> None:
+    async with client:
+        async with client.run(Report(), "monday") as run:
+            if not run.state:  # a second start of this program adds nothing
+                run.state.update(left=2, words=0)
+                for text in ("hello world", "one two three"):
+                    await run.enqueue(word_count, Text(text=text))
+        await Worker(client, [word_count], workflows=[Report()]).run()
+
+
+asyncio.run(main())
+```
+
+The state, the new tasks and the retries commit together with the events, so each result counts once,
+also after a crash. There is no replay of your code: the state is a small JSON document, and the class
+is ordinary Python. [All rules](REFERENCE.md#workflow-runs).
+
 ## Event feed and workflows
 
 Tasks can enqueue children with `ctx.client.enqueue(...)`; those enqueues commit independently of
