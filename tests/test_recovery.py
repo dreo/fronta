@@ -490,7 +490,17 @@ async def test_a_shutdown_without_a_database_ends(client, dsn, caplog, kind, sig
     async with _worker_behind_a_relay(dsn, [sleep_task]) as (worker, run, cut, _):
         task_id = await client.enqueue(sleep_task, In(sleep_s=0.5))
         await wait_until(lambda: _state(client, task_id, State.RUNNING))
-        cut(kind)
+        store, down = worker.client.store, asyncio.Event()
+        original = store.claim
+
+        async def claim(*args, **kwargs):
+            cut(kind)
+            down.set()
+            return await original(*args, **kwargs)
+
+        store.claim = claim  # only this worker uses it
+        worker._wake.set()
+        await asyncio.wait_for(down.wait(), 5)
         await asyncio.sleep(1)
         for _ in range(signals):
             worker.request_shutdown()
