@@ -261,10 +261,9 @@ async def worker_in_a_cgroup(settings, tmp_path):
 
         async def ready():
             assert proc.poll() is None, log.read_text()
-            return "listening for notifications" in log.read_text()
+            return "sandbox limits count for the whole sandbox" in log.read_text()
 
         await wait_until(ready, timeout=20)
-        assert "sandbox limits count for the whole sandbox" in log.read_text()
         path = Path(f"/proc/{proc.pid}/cgroup").read_text().strip().removeprefix("0::/")
         yield (cgroup.ROOT / path).parent
     finally:
