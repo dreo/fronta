@@ -30,6 +30,7 @@ from fronta.cleanup import finish_cleanup
 from fronta.errors import (
     ConfigurationError,
     InvalidInput,
+    KeyInUse,
     NotRequeueable,
     ResultSerializationError,
     TaskNotFound,
@@ -51,6 +52,7 @@ from fronta.model import (
     TaskTypeRow,
     Waiting,
 )
+from fronta.postgres_runs import PostgresRuns
 from fronta.silence import AnswerLimit
 
 if TYPE_CHECKING:
@@ -90,6 +92,7 @@ _TASK_COLUMNS = (
     "id", "type", "state", "reason", "priority", "key", "limit_key", "input", "result",
     "error", "progress", "attempt", "max_attempts", "token", "lease_until", "worker",
     "cancel_requested_at", "created_at", "run_at", "started_at", "finished_at", "metadata",
+    "run_id", "workflow",
 )  # fmt: skip
 
 _SUMMARY_COLUMNS = (
@@ -125,6 +128,13 @@ FROM applied a CROSS JOIN LATERAL (
 ) s
 """
 
+# The same for the run of a finished task.
+_TOLD = """
+INSERT INTO fronta.run_events (workflow, run_id, task_id, attempt, state, reason)
+SELECT a.workflow, a.run_id, a.id, a.attempt, a.state, a.reason FROM applied a
+WHERE a.run_id IS NOT NULL AND a.state IN ('succeeded', 'failed', 'cancelled') ORDER BY a.id
+"""
+
 
 def _with_events(query: sql.SQL | sql.Composed, columns: str, *, where: str = "") -> sql.Composed:
     return sql.SQL(
@@ -139,9 +149,9 @@ def _with_events(query: sql.SQL | sql.Composed, columns: str, *, where: str = ""
 
 _INSERT = sql.SQL("""
 INSERT INTO fronta.tasks (type, state, priority, key, limit_key, input, max_attempts, run_at,
-    metadata)
+    metadata, run_id, workflow)
 VALUES (%(type)s, 'queued', %(priority)s, %(key)s, %(limit_key)s, %(input)s::jsonb,
-    %(max_attempts)s, coalesce(%(run_at)s, now()), %(metadata)s::jsonb)
+    %(max_attempts)s, coalesce(%(run_at)s, now()), %(metadata)s::jsonb, %(run_id)s, %(workflow)s)
 ON CONFLICT (type, key) WHERE key IS NOT NULL AND state IN ('queued', 'running') DO NOTHING
 RETURNING id, type, state, attempt, reason
 """)
@@ -151,7 +161,7 @@ _ENQUEUE_AND_NOTIFY = _with_events(  # one statement: both or nothing, also in a
 )
 
 _FIND_ACTIVE_BY_KEY = sql.SQL("""
-SELECT id FROM fronta.tasks
+SELECT id, run_id FROM fronta.tasks
 WHERE type = %(type)s AND key = %(key)s AND state IN ('queued', 'running')
 """)
 
@@ -171,6 +181,7 @@ def _completion_statement(outcomes: str) -> sql.Composed:
         outcomes=sql.SQL(outcomes),
         backoff=sql.SQL(_BACKOFF),
         published=sql.SQL(_PUBLISHED),
+        told=sql.SQL(_TOLD),
     )
 
 
@@ -219,15 +230,17 @@ SET cancel_requested_at = coalesce(cancel_requested_at, now()),
     reason = CASE WHEN state = 'queued' THEN 'cancelled' ELSE reason END,
     finished_at = CASE WHEN state = 'queued' THEN now() ELSE finished_at END
 WHERE id = %(id)s AND state IN ('queued', 'running')
-RETURNING id, type, state, attempt, reason
+RETURNING id, type, state, attempt, reason, run_id, workflow
 """)
-_REQUEST_CANCEL = _with_events(_REQUEST_CANCEL, "state", where=" WHERE a.state = 'cancelled'")
+_REQUEST_CANCEL = _with_events(
+    _REQUEST_CANCEL, "state", where=f" WHERE a.state = 'cancelled'), told AS ({_TOLD}"
+)
 
 _REQUEUE = _with_events(
     sql.SQL("""
 UPDATE fronta.tasks SET state = 'queued', parked = false, reason = NULL, run_at = now(),
     max_attempts = attempt + 1, cancel_requested_at = NULL, finished_at = NULL
-WHERE id = %(id)s AND state IN ('failed', 'cancelled')
+WHERE id = %(id)s AND state IN ('failed', 'cancelled') AND run_id IS NULL
 RETURNING id, type, state, attempt, reason
 """),
     "type",
@@ -253,7 +266,9 @@ SELECT jsonb_build_object(
             extract(epoch FROM now()-min(e.created_at)) AS oldest_event_age_s
         FROM fronta.subscriptions s LEFT JOIN fronta.events e ON e.subscription=s.name
         GROUP BY s.name
-    ) x), '[]'::jsonb))
+    ) x), '[]'::jsonb),
+    'workflows', coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY x.workflow)
+        FROM fronta.workflow_backlog() x), '[]'::jsonb))
 """)
 
 _BACKFILL = sql.SQL("""
@@ -271,9 +286,12 @@ SELECT count(*), max(task_id) FROM ins
 
 _PURGE_TASKS = sql.SQL("""
 DELETE FROM fronta.tasks WHERE id IN (
-    SELECT id FROM fronta.tasks
+    SELECT id FROM fronta.tasks t
     WHERE state IN ('succeeded', 'failed', 'cancelled')
       AND finished_at < now() - make_interval(secs => %(retention_s)s)
+      -- The events of a run bring the results of its tasks.
+      AND (run_id IS NULL OR NOT EXISTS (SELECT 1 FROM fronta.run_events e
+          WHERE e.workflow = t.workflow AND e.run_id = t.run_id))
     ORDER BY finished_at LIMIT %(batch)s FOR UPDATE SKIP LOCKED)
 """)
 
@@ -425,8 +443,8 @@ def _task_type(rec: dict[str, Any]) -> TaskTypeRow:
     return TaskTypeRow(**{**rec, "executor": Executor(rec["executor"])})
 
 
-def _applied(records: list[tuple[int, str, str, str | None]]) -> list[Applied]:
-    return [Applied(id, type, State(state), limit) for id, type, state, limit in records]
+def _applied(records: list[tuple[int, str, str, str | None, str | None]]) -> list[Applied]:
+    return [Applied(id, type, State(state), *news) for id, type, state, *news in records]
 
 
 def _refused(completion: Completion, exc: psycopg.DataError) -> Completion:
@@ -480,7 +498,9 @@ def schema_sql() -> str:
         "{priorities}": _PRIORITIES,
         "{published}": _PUBLISHED,
     }
-    ddl = "\n".join(_resource(name) for name in ("schema.sql", "limits.sql", "claim.sql"))
+    ddl = "\n".join(
+        _resource(name) for name in ("schema.sql", "limits.sql", "runs.sql", "claim.sql")
+    )
     for placeholder, text in parts.items():
         ddl = ddl.replace(placeholder, text)
     return ddl
@@ -501,7 +521,7 @@ class _Connections(NamedTuple):
     hints: Hints
 
 
-class PostgresStore:
+class PostgresStore(PostgresRuns):
     """`fronta.store.Store` on PostgreSQL. `tx` is a psycopg connection."""
 
     ERRORS: ClassVar[tuple[type[Exception], ...]] = (psycopg.Error,)
@@ -579,8 +599,8 @@ class PostgresStore:
         self._open = _Connections(
             short,
             # These two connect on first use: only workers renew leases, and an application that
-            # never holds a transaction needs no connection for it.
-            self._pool("fronta-transaction", settings.pool_size),
+            # never holds a transaction needs no connection for it. Workflow code has its own part.
+            self._pool("fronta-transaction", settings.pool_size + settings.workflow_concurrency),
             self._pool("fronta-renewal", 1, settings.renew_timeout_s),
             Hints(self._dsn, self._connection_kwargs("fronta-hints", 5)),
         )
@@ -671,9 +691,10 @@ class PostgresStore:
             self._open.hints.add(hints)
 
     async def listen(self, on_hint: Callable[[Hint], None]) -> None:
-        kinds: dict[str, Literal["task", "limit", "cancel"]] = {
+        kinds: dict[str, Literal["task", "limit", "run", "cancel"]] = {
             CHANNELS["task"]: "task",
             CHANNELS["limit"]: "limit",
+            CHANNELS["run"]: "run",
             CHANNELS["cancel"]: "cancel",
         }
         while True:
@@ -701,6 +722,8 @@ class PostgresStore:
             "max_attempts": 1 + task.retries,
             "run_at": task.run_at,
             "metadata": task.metadata_json,
+            "run_id": task.run_id,
+            "workflow": task.workflow,
         }
         deadline = time.monotonic() + self.settings.statement_timeout_s
         cur = conn.cursor(row_factory=tuple_row)  # not the caller's: it may fail on our columns
@@ -717,6 +740,12 @@ class PostgresStore:
             await cur.execute(_FIND_ACTIVE_BY_KEY, {"type": task.type, "key": task.key})
             existing = await cur.fetchone()
             if existing is not None:
+                if task.run_id is not None and existing[1] != task.run_id:
+                    msg = (
+                        f"task {existing[0]} of type {task.type!r} has the key {task.key!r} and is"
+                        " not a task of this run, so the run would never hear of it"
+                    )
+                    raise KeyInUse(msg)
                 return int(existing[0])
             # The conflicting row turned terminal between the two statements: insert again.
             if time.monotonic() > deadline:
@@ -822,6 +851,11 @@ class PostgresStore:
         task = await self.get_task(conn, task_id)
         if task is None:
             raise TaskNotFound(f"no task {task_id}")
+        if task.run_id is not None:
+            raise NotRequeueable(
+                f"task {task_id} belongs to a run of {task.workflow!r}: only the workflow can start"
+                " it again (`run.retry`)"
+            )
         raise NotRequeueable(
             f"task {task_id} is {task.state.value}; only failed or cancelled tasks can be requeued"
         )

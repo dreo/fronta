@@ -28,16 +28,16 @@ UPDATE fronta.tasks t SET
     finished_at = CASE WHEN c.state <> 'queued' THEN now() END,
     token = NULL, lease_until = NULL
 FROM locked c WHERE t.id = c.id AND t.token = c.token
-RETURNING t.id, t.type, t.limit_key, t.state, t.attempt, t.reason, c.kind
-), published AS ({published}), limited AS MATERIALIZED (
+RETURNING t.id, t.type, t.limit_key, t.state, t.attempt, t.reason, t.workflow, t.run_id, c.kind
+), published AS ({published}), told AS ({told}), limited AS MATERIALIZED (
     SELECT a.id, a.type, a.limit_key, a.kind, ty.limit_name
     FROM applied a JOIN fronta.task_types ty ON ty.name = a.type WHERE ty.limit_name IS NOT NULL
 ), woken AS MATERIALIZED (
     SELECT fronta.after_stop(array_agg(type), array_agg(limit_key), array_agg(kind = 'release')) AS limits
     FROM limited HAVING count(*) > 0
 )
--- With the limit of the task, if waiting tasks can start under it now.
-SELECT a.id, a.type, a.state, l.limit_name
+-- With the limit of the task, if waiting tasks can start under it now, and the workflow that has news.
+SELECT a.id, a.type, a.state, l.limit_name, CASE WHEN a.state <> 'queued' THEN a.workflow END
 FROM applied a LEFT JOIN (
     SELECT l.id, l.limit_name FROM limited l JOIN woken w ON l.limit_name = ANY(w.limits)
 ) l ON l.id = a.id

@@ -31,6 +31,7 @@ from uuid import uuid4
 from fronta import codec, sandbox
 from fronta.cleanup import finish_cleanup
 from fronta.definitions import ProcessTaskDefinition
+from fronta.delivery import Deliveries, WorkflowCode
 from fronta.errors import (
     ConfigurationError,
     InputValidationError,
@@ -40,6 +41,7 @@ from fronta.errors import (
 )
 from fronta.executors import AsyncioExecution, Execution, ProcessExecution, ProcessFailed
 from fronta.model import Claim, Completion, Hint, Reason, State
+from fronta.workflow import workflow_name
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -49,6 +51,7 @@ if TYPE_CHECKING:
     from fronta.config import Settings
     from fronta.definitions import TaskDefinition
     from fronta.model import JSON, Applied, TaskRow
+    from fronta.workflow import Workflow
 
 log = logging.getLogger("fronta.worker")
 
@@ -58,6 +61,9 @@ EXIT_FATAL = 70
 EXIT_LOOP_FAILED = 71
 """Exit status when an essential background loop (listener, reaper, purger, watchdog tick) died
 of an unexpected error: the worker shut down in order and leaves the restart to its supervisor."""
+
+_WARN_INTERVAL_S = 60.0
+"""Pause between two warnings about work that waits for a workflow class."""
 
 _TRANSITION_RETRY_S = 1.0
 _TRANSITION_RETRY_MAX_S = 10.0
@@ -445,18 +451,30 @@ class _Completions:
 
 
 class Worker[StateT]:
-    """Runs the listed task types until SIGTERM/SIGINT; `run()` returns the exit code."""
+    """Runs the listed task types and workflows until SIGTERM/SIGINT; `run()` returns the exit code.
+
+    `workflows` are objects of your workflow classes: this worker brings the events of their runs to
+    `on_events`. A worker can have only tasks, only workflows, or both.
+    """
 
     def __init__(
         self,
         client: Client,
         tasks: Sequence[TaskDefinition[Any, Any]],
         *,
+        workflows: Sequence[Workflow] = (),
         lifespan: Callable[[Worker[StateT]], AbstractAsyncContextManager[StateT]] | None = None,
     ) -> None:
-        if not tasks:
-            msg = "a worker needs at least one task definition"
+        if not tasks and not workflows:
+            msg = "a worker needs at least one task definition or workflow"
             raise ConfigurationError(msg)
+        self.workflows: dict[str, Workflow] = {}
+        for workflow in workflows:
+            name = workflow_name(workflow)
+            if name in self.workflows:
+                msg = f"duplicate workflow {name!r}"
+                raise ConfigurationError(msg)
+            self.workflows[name] = workflow
         self.definitions: dict[str, TaskDefinition[Any, Any]] = {}
         for definition in tasks:
             if definition.name in self.definitions:
@@ -472,6 +490,7 @@ class Worker[StateT]:
         # again while the earlier attempt is still winding down.
         self.attempts: dict[tuple[int, UUID], Attempt] = {}
         self._completions = _Completions(self._write_completions)
+        self._deliveries: Deliveries | None = None
         self._wake = asyncio.Event()
         self._renew_now = asyncio.Event()
         self._stopping = asyncio.Event()
@@ -509,7 +528,12 @@ class Worker[StateT]:
                 loop.remove_signal_handler(sig)
 
     async def _run(self) -> int:
-        log.info("worker %s starting: types=%s", self.worker_id, sorted(self.definitions))
+        log.info(
+            "worker %s starting: types=%s workflows=%s",
+            self.worker_id,
+            sorted(self.definitions),
+            sorted(self.workflows),
+        )
         await self.client.open()
         self.client._listeners.add(self._on_hint)
         try:
@@ -615,12 +639,22 @@ class Worker[StateT]:
             asyncio.create_task(self._reaper(), name="reaper"),
             asyncio.create_task(self._purger(), name="purger"),
         ]
+        deliveries = None
+        if self.workflows:
+            code = WorkflowCode(self.client, self._workflow_stuck)
+            self._deliveries = Deliveries(self.client, self.workflows, code)
+            deliveries = asyncio.create_task(self._deliveries.run(), name="deliveries")
+            loops.append(deliveries)
         for loop_task in loops:
             loop_task.add_done_callback(self._loop_ended)
         self.started.set()
         try:
             await self._claim_loop()
             await self._drain()
+            if self._deliveries is not None and deliveries is not None:
+                # The tasks that just ended are the last news. The rest is for other workers.
+                self._deliveries.stop()
+                await self._wait_all({deliveries}, self.settings.grace_s, stop_on_immediate=True)
         except BaseException:
             # Cancelled (or a controller bug): the attempts still belong to this worker. Settle
             # them like an immediate shutdown before the resources they need go away.
@@ -728,7 +762,7 @@ class Worker[StateT]:
         delay = initial
         while not self._stopping.is_set():
             self._wake.clear()
-            free = self.settings.concurrency - len(self.attempts)
+            free = self.settings.concurrency - len(self.attempts) if types else 0
             claim = await self._claim_and_dispatch(types, free) if free > 0 else Claim([])
             if claim.tasks:
                 delay = initial
@@ -854,6 +888,9 @@ class Worker[StateT]:
             hint.kind == "limit" and hint.value in self._limits
         ):
             self._wake.set()
+        elif hint.kind == "run" and hint.value in self.workflows:
+            if self._deliveries is not None:
+                self._deliveries.wake()
         elif hint.kind == "cancel":
             for attempt in self.attempts.values():
                 if str(attempt.row.id) == hint.value:
@@ -920,6 +957,7 @@ class Worker[StateT]:
         settings, store = self.settings, self.client.store
         failures: tuple[type[Exception], ...] = (OSError, *store.ERRORS)
         has_processes = any(isinstance(d, ProcessTaskDefinition) for d in self.definitions.values())
+        warned_at = time.monotonic()
         while True:
             await asyncio.sleep(settings.reaper_interval_s * random.uniform(0.8, 1.2))  # noqa: S311
             try:
@@ -932,10 +970,34 @@ class Worker[StateT]:
                     )
                 if returned := await self.client._return_parked():
                     log.info("returned %d parked task(s) that no completion returned", returned)
+                if time.monotonic() - warned_at >= _WARN_INTERVAL_S:
+                    warned_at = time.monotonic()
+                    await self._warn_about_missing_workflows()
                 if has_processes:
                     await self._scavenge()
             except failures as exc:
                 log.warning("reaper failed: %s", exc)
+
+    async def _warn_about_missing_workflows(self) -> None:
+        """Events wait without a time limit: somebody must hear of a missing class."""
+        store = self.client.store
+        async with store.short() as tx:
+            backlog = await store.workflow_backlog(tx)
+        for workflow, events, age_s, *_ in backlog:
+            if workflow not in self.workflows and (age_s or 0) > _WARN_INTERVAL_S:
+                log.warning(
+                    "%d event(s) of workflow %r wait for a worker that has its class, the oldest"
+                    " for %.0f s",
+                    events,
+                    workflow,
+                    age_s,
+                )
+
+    def _workflow_stuck(self) -> None:
+        log.critical("workflow code ignored its cancellation; exiting")
+        self._exit_code = EXIT_FATAL
+        if not self._stopping.is_set():
+            self.request_shutdown()
 
     async def _purger(self) -> None:
         settings, store = self.settings, self.client.store
@@ -952,6 +1014,12 @@ class Worker[StateT]:
                     deleted += batch
                     if batch < settings.purge_batch:
                         break
+                runs = settings.purge_batch
+                while runs == settings.purge_batch:
+                    async with store.short() as tx:
+                        runs = await store.purge_runs(
+                            tx, settings.retention_s, settings.run_retention_s, settings.purge_batch
+                        )
                 while True:
                     async with store.short() as tx:
                         expired = await store.purge_events(

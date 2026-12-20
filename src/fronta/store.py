@@ -27,6 +27,8 @@ if TYPE_CHECKING:
         NewLimit,
         NewTask,
         Published,
+        RunEvent,
+        RunRow,
         State,
         TaskEvent,
         TaskFilter,
@@ -34,6 +36,7 @@ if TYPE_CHECKING:
         TaskSummary,
         TaskTypeRow,
         TaskTypeSpec,
+        WorkflowBacklog,
     )
 
 
@@ -73,6 +76,12 @@ class Store[TxT](Protocol):
     def join(self, conn: Any) -> TxT:  # noqa: ANN401  # the driver connection of the application
         """The handle of a connection of the application, which owns the commit."""
 
+    def atomic(self, tx: TxT) -> AbstractAsyncContextManager[None]:
+        """After an error, nothing of this block stays, but the transaction around it can go on.
+
+        If the connection commits each statement by itself, the block is one transaction.
+        """
+
     # ------------------------------------------------------------------ hints
 
     def wake(self, hints: Iterable[Hint]) -> None:
@@ -85,6 +94,8 @@ class Store[TxT](Protocol):
 
     async def enqueue(self, tx: TxT, task: NewTask, *, notify: bool) -> int:
         """Insert a queued task, or return the active task with the same type and key.
+
+        For a task of a run, an active task that is not of this run raises `KeyInUse`.
 
         `notify`: the application owns the commit, so the hints must be part of its transaction.
         """
@@ -111,6 +122,9 @@ class Store[TxT](Protocol):
     async def complete(self, tx: TxT, completions: list[Completion]) -> list[Applied]:
         """Settle at most 256 different attempts together.
 
+        If a task of a run is finished then, its run gets an event in the same transaction. This
+        never waits for the lock of the run. The same is true for `reap` and `request_cancel`.
+
         A value that the database refuses fails only its own task, without a retry.
         """
 
@@ -135,7 +149,10 @@ class Store[TxT](Protocol):
         """Cancel a queued task at once or flag a running one. None when unknown or terminal."""
 
     async def requeue(self, tx: TxT, task_id: int) -> str:
-        """Queue a failed or cancelled task for exactly one more start; returns its type."""
+        """Queue a failed or cancelled task for exactly one more start; returns its type.
+
+        A task of a run raises `NotRequeueable`: only `retry` can start it again.
+        """
 
     async def get_task(self, tx: TxT, task_id: int) -> TaskRow | None: ...
 
@@ -179,10 +196,83 @@ class Store[TxT](Protocol):
     async def stats(self, tx: TxT) -> dict[str, Any]: ...
 
     async def purge_tasks(self, tx: TxT, retention_s: float, batch: int) -> int:
-        """Delete up to `batch` old terminal tasks; returns their number."""
+        """Delete up to `batch` old terminal tasks; returns their number.
+
+        The tasks of a run stay while the run has undelivered events.
+        """
 
     async def purge_events(self, tx: TxT, retention_s: float, batch: int) -> dict[str, int]:
         """Delete up to `batch` old feed events: subscription -> number."""
+
+    # ------------------------------------------------------------------ runs
+    #
+    # `open_run` and `next_run` lock the run until the transaction ends, so only one caller works on
+    # it. All other operations with a `run` need this lock.
+
+    async def open_run(self, tx: TxT, workflow: str, key: str) -> RunRow:
+        """Lock the run, or create it. Waits for its holder and returns what that one committed."""
+
+    async def next_run(self, tx: TxT, workflow: str, after: int) -> RunRow | None:
+        """Lock the next run with undelivered events, in a cycle over the ids after `after`.
+
+        It waits for nobody: it skips locked runs, and runs that wait after `fail_run`.
+        """
+
+    async def run_events(
+        self, tx: TxT, run: RunRow, limit: int, max_bytes: int
+    ) -> tuple[list[int], list[RunEvent]]:
+        """The first undelivered events of a run, at least one if there is any.
+
+        The numbers are for `save_run`. There can be more numbers than events: the event of a task
+        that was started again or deleted since then is only a number. `max_bytes` limits the JSON
+        text of the inputs, results and errors.
+        """
+
+    async def save_run(self, tx: TxT, run: RunRow, state_json: str | None, seqs: list[int]) -> None:
+        """Store the state (None: it did not change) and delete the delivered events.
+
+        With events, this also ends a series of failures.
+        """
+
+    async def fail_run(self, tx: TxT, run: RunRow, error_json: str) -> float:
+        """Record that the delivery failed and was rolled back. Returns the seconds until the next.
+
+        0.5, 1, 2 and so on, up to 60. It needs no lock: if somebody else has delivered to the run
+        since `run` was read, it records nothing and returns 0.
+        """
+
+    async def retry(
+        self, tx: TxT, run: RunRow, task_id: int, *, attempt: int | None, delay_s: float
+    ) -> str | None:
+        """Queue a failed or cancelled task of this run for one more start; returns its type.
+
+        None: the task is active, or its last attempt is not `attempt`. Without `attempt`, also
+        drop the undelivered event of the task. `TaskNotFound`: the run has no such task.
+        `NotRequeueable`: it has succeeded, or an active task has its key.
+        """
+
+    async def cancel_run(self, tx: TxT, run: RunRow) -> list[int]:
+        """Close the run, drop its events and cancel its open tasks, like `request_cancel`.
+
+        Returns the running ones. It keeps locks on them until the commit, so call it last.
+        """
+
+    async def list_runs(
+        self, tx: TxT, workflow: str | None, before: int | None, limit: int
+    ) -> list[RunRow]:
+        """Newest first, keyset by id."""
+
+    async def workflow_backlog(self, tx: TxT) -> list[WorkflowBacklog]:
+        """Undelivered events and failing runs, for each workflow that has any."""
+
+    async def purge_runs(
+        self, tx: TxT, retention_s: float, run_retention_s: float, batch: int
+    ) -> int:
+        """Delete old runs without open tasks; returns their number.
+
+        Cancelled ones after `retention_s`. Others after `run_retention_s` without an opening or an
+        event, and only without undelivered events.
+        """
 
     # ------------------------------------------------------------------ feeds
 

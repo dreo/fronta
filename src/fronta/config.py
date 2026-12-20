@@ -53,8 +53,13 @@ class Settings(BaseSettings):
     connect_timeout_s: float = Field(10.0, ge=1, allow_inf_nan=False)
     statement_timeout_s: float = Field(30.0, ge=0.001, allow_inf_nan=False)
 
+    # Workflows
+    workflow_concurrency: int = Field(4, ge=1)
+    workflow_timeout_s: float = Field(30.0, gt=0, allow_inf_nan=False)
+
     # Retention
     retention_s: float = Field(7 * 86400.0, ge=0, allow_inf_nan=False)
+    run_retention_s: float = Field(90 * 86400.0, ge=0, allow_inf_nan=False)
     purge_interval_s: float = Field(600.0, gt=0, allow_inf_nan=False)
     purge_batch: int = Field(1000, ge=1)
 
@@ -63,6 +68,7 @@ class Settings(BaseSettings):
     result_cap: int = Field(MIB, ge=KIB)
     progress_cap: int = Field(64 * KIB, ge=64)
     error_cap: int = Field(64 * KIB, ge=KIB)
+    run_state_cap: int = Field(64 * KIB, ge=64)
     list_page_size: int = Field(50, ge=1)
     list_page_max: int = Field(200, ge=1)
 

@@ -16,13 +16,16 @@ from fronta.errors import (
     FrontaError,
     InputValidationError,
     InvalidInput,
+    KeyInUse,
     NonRetryableError,
     NotCancellable,
     NotRequeueable,
     PayloadTooLarge,
     ProgressTooLarge,
     ResultSerializationError,
+    RunClosed,
     SandboxError,
+    StateTooLarge,
     TaskNotFound,
     UnknownTaskType,
 )
@@ -30,6 +33,8 @@ from fronta.model import (
     Executor,
     LimitRow,
     Reason,
+    RunEvent,
+    RunRow,
     Sandbox,
     State,
     TaskEvent,
@@ -39,6 +44,7 @@ from fronta.model import (
     Waiting,
 )
 from fronta.worker import Worker
+from fronta.workflow import Run, Workflow
 
 __version__: str = version("fronta")
 
@@ -52,6 +58,7 @@ __all__ = [
     "FrontaError",
     "InputValidationError",
     "InvalidInput",
+    "KeyInUse",
     "LimitRow",
     "NonRetryableError",
     "NotCancellable",
@@ -61,10 +68,15 @@ __all__ = [
     "ProgressTooLarge",
     "Reason",
     "ResultSerializationError",
+    "Run",
+    "RunClosed",
+    "RunEvent",
+    "RunRow",
     "Sandbox",
     "SandboxError",
     "Settings",
     "State",
+    "StateTooLarge",
     "TaskDefinition",
     "TaskEvent",
     "TaskNotFound",
@@ -75,6 +87,7 @@ __all__ = [
     "UnknownTaskType",
     "Waiting",
     "Worker",
+    "Workflow",
     "__version__",
     "process_task",
     "task",

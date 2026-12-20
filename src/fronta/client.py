@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import sys
+from dataclasses import replace
 from datetime import timedelta
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal, Self
@@ -17,6 +18,7 @@ from fronta.config import Settings
 from fronta.errors import InvalidInput, NotCancellable, PayloadTooLarge, TaskNotFound
 from fronta.model import Hint, NewLimit, NewTask, State, TaskFilter, check_name
 from fronta.postgres import PostgresStore
+from fronta.workflow import Run, check_run_id, workflow_name
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
@@ -26,8 +28,9 @@ if TYPE_CHECKING:
     from pydantic import BaseModel
 
     from fronta.definitions import TaskDefinition
-    from fronta.model import JSON, Applied, LimitRow, TaskEvent, TaskRow, TaskSummary
+    from fronta.model import JSON, Applied, LimitRow, RunRow, TaskEvent, TaskRow, TaskSummary
     from fronta.store import Store
+    from fronta.workflow import Workflow
 
 log = logging.getLogger(__name__)
 
@@ -62,13 +65,10 @@ class Transaction:
         metadata: JSON = None,
     ) -> int:
         """`Client.enqueue` as a part of this transaction."""
-        if self._ended:
-            msg = "the transaction has ended"
-            raise RuntimeError(msg)
-        new = _new_task(
-            self._client.settings,
+        return await self._enqueue(
             task,
             input,
+            None,
             retries=retries,
             priority=priority,
             run_at=run_at,
@@ -76,6 +76,40 @@ class Transaction:
             limit_key=limit_key,
             metadata=metadata,
         )
+
+    @contextlib.asynccontextmanager
+    async def run(self, workflow: Workflow, id: str) -> AsyncIterator[Run]:
+        """`Client.run` as a part of this transaction. An error in the block undoes only the block.
+
+        The run stays locked until the transaction ends.
+        """
+        async with self._client.store.atomic(self.conn), self._run(workflow, id) as run:
+            yield run
+
+    @contextlib.asynccontextmanager
+    async def _run(self, workflow: Workflow, id: str) -> AsyncIterator[Run]:
+        self._check_active()
+        check_run_id(id)
+        row = await self._client.store.open_run(self.conn, workflow_name(workflow), id)
+        async with Run(self, row)._block() as run:
+            yield run
+
+    def _check_active(self) -> None:
+        if self._ended:
+            msg = "the transaction has ended"
+            raise RuntimeError(msg)
+
+    async def _enqueue[I: BaseModel](
+        self,
+        task: TaskDefinition[I, Any],
+        input: I | Mapping[str, Any],
+        run: RunRow | None,
+        **options: Any,  # noqa: ANN401  # the options of `enqueue`
+    ) -> int:
+        self._check_active()
+        new = _new_task(self._client.settings, task, input, **options)
+        if run is not None:
+            new = replace(new, run_id=run.id, workflow=run.workflow)
         task_id = await self._client.store.enqueue(self.conn, new, notify=not self._owned)
         self._hints |= _queued(task.name)
         return task_id
@@ -269,6 +303,18 @@ class Client:
                 tx._ended = True
         self._wake(tx._hints)
 
+    @contextlib.asynccontextmanager
+    async def run(self, workflow: Workflow, id: str) -> AsyncIterator[Run]:
+        """Open the run of this workflow with this id, or create it, and commit at the end.
+
+        Changes of `run.state`, new tasks and retries commit together, or nothing after an error.
+        The run is locked: others who open it wait, and so does `on_events`. Keep the block short.
+
+        `workflow` is an object of your class, like the one in `Worker(workflows=[...])`.
+        """
+        async with self.transaction() as tx, tx._run(workflow, id) as run:
+            yield run
+
     def bind(self, conn: Any) -> Transaction:  # noqa: ANN401  # the driver connection
         """Join a transaction of the application, which commits it.
 
@@ -293,6 +339,8 @@ class Client:
                 hints.add(Hint("task", task.type))
             if task.limit is not None:
                 hints.add(Hint("limit", task.limit))
+            if task.workflow is not None:
+                hints.add(Hint("run", task.workflow))
         self._wake(hints)
 
     # ------------------------------------------------------------------ tasks
@@ -329,10 +377,15 @@ class Client:
             msg = f"task {id} is {row.state.value}"
             raise NotCancellable(msg)
         self._wake([Hint("cancel", str(id)) if state is State.RUNNING else Hint("feed", state)])
+        if state is State.CANCELLED and (workflow := (await self.get_task(id)).workflow):
+            self._wake([Hint("run", workflow)])
         return state
 
     async def requeue(self, id: int) -> None:
-        """Start a failed or cancelled task once more, now. This attempt has no retries."""
+        """Start a failed or cancelled task once more, now. This attempt has no retries.
+
+        Not for the task of a run: only its workflow decides, with `run.retry`.
+        """
         async with self.store.short() as conn:
             task_type = await self.store.requeue(conn, id)
         self._wake(_queued(task_type))
@@ -413,8 +466,15 @@ class Client:
             self._wake([Hint("limit", name) for name in limits])
         return returned
 
+    async def list_runs(
+        self, *, workflow: str | None = None, before: int | None = None, limit: int = 50
+    ) -> list[RunRow]:
+        """Newest first. `workflow`: its stored name. `before`: the last `id` of the page before."""
+        async with self.store.short() as conn:
+            return await self.store.list_runs(conn, workflow, before, limit)
+
     async def stats(self) -> dict[str, Any]:
-        """Queue counts by task type and the backlog of each subscription."""
+        """Queue counts by task type and the backlog of each subscription and each workflow."""
         async with self.store.short() as conn:
             return await self.store.stats(conn)
 

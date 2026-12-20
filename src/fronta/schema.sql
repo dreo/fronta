@@ -9,7 +9,8 @@ DECLARE existing text;
 BEGIN
     SELECT string_agg(format('%I.%I', n.nspname, c.relname), ', ' ORDER BY c.oid) INTO existing
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = 'fronta' AND c.relname IN ('meta', 'limits', 'pauses', 'task_types', 'tasks', 'subscriptions', 'events')
+    WHERE n.nspname = 'fronta' AND c.relname IN ('meta', 'limits', 'pauses', 'task_types', 'tasks', 'runs', 'run_events',
+          'subscriptions', 'events')
       AND c.relkind = 'r';
     IF existing IS NULL THEN RETURN; END IF;
     LOOP
@@ -88,6 +89,8 @@ CREATE TABLE IF NOT EXISTS fronta.tasks (
     metadata            jsonb,
     attempt             integer NOT NULL DEFAULT 0,                          -- starts so far
     max_attempts        integer NOT NULL CHECK (max_attempts >= 1),          -- 1 + retries; requeue: attempt + 1
+    run_id              bigint,                                              -- the run that owns it, and
+    workflow            text,                                                --   the workflow of this run
     parked              boolean NOT NULL DEFAULT false,                      -- waits for a slot of its limit_key
     token               uuid,                                                -- execution token, only while running
     lease_until         timestamptz,
@@ -114,12 +117,45 @@ CREATE INDEX IF NOT EXISTS tasks_limit_key_idx ON fronta.tasks (type, limit_key,
 CREATE INDEX IF NOT EXISTS tasks_parked_idx ON fronta.tasks (type, limit_key, priority DESC, run_at, id)
     WHERE state = 'queued' AND parked;
 CREATE INDEX IF NOT EXISTS tasks_running_key_idx ON fronta.tasks (type, limit_key) WHERE state = 'running';
+CREATE INDEX IF NOT EXISTS tasks_run_idx ON fronta.tasks (run_id)
+    WHERE run_id IS NOT NULL AND state IN ('queued', 'running');
 CREATE INDEX IF NOT EXISTS tasks_finished_idx ON fronta.tasks (finished_at)
     WHERE state IN ('succeeded', 'failed', 'cancelled');
 CREATE INDEX IF NOT EXISTS tasks_type_state_idx ON fronta.tasks (type, state, id);
 -- Nearly all tasks succeed. A query that uses this index repeats its condition in its text.
 CREATE INDEX IF NOT EXISTS tasks_state_idx ON fronta.tasks (state, id) WHERE state <> 'succeeded';
 CREATE INDEX IF NOT EXISTS tasks_key_idx ON fronta.tasks (key, id) WHERE key IS NOT NULL;  -- list by key over history
+
+CREATE TABLE IF NOT EXISTS fronta.runs (
+    id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    workflow     text NOT NULL CHECK (octet_length(workflow) BETWEEN 1 AND 255),
+    key          text NOT NULL CHECK (octet_length(key) BETWEEN 1 AND 1024),  -- `Run.id`
+    state        jsonb NOT NULL DEFAULT '{}',
+    cancelled_at timestamptz,                                                -- closed: no tasks, no events
+    failures     integer NOT NULL DEFAULT 0,                                 -- deliveries in a row that failed,
+    error        jsonb,                                                      --   the last error, and
+    not_before   timestamptz,                                                --   the time of the next try
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    updated_at   timestamptz NOT NULL DEFAULT now(),                         -- last opened or delivered
+    UNIQUE (workflow, key)
+);
+CREATE INDEX IF NOT EXISTS runs_workflow_idx ON fronta.runs (workflow, id);  -- lists
+CREATE INDEX IF NOT EXISTS runs_cancelled_idx ON fronta.runs (cancelled_at) WHERE cancelled_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS runs_failing_idx ON fronta.runs (workflow, updated_at) WHERE failures > 0;
+
+-- A finished task of a run, until `on_events` has seen it. A completion only adds rows here and never
+-- locks the run, so workflow code cannot hold up a completion.
+CREATE TABLE IF NOT EXISTS fronta.run_events (
+    workflow text NOT NULL,
+    run_id   bigint NOT NULL,
+    seq      bigint GENERATED ALWAYS AS IDENTITY,
+    task_id  bigint NOT NULL,
+    attempt  integer NOT NULL,
+    state    text NOT NULL,
+    reason   text,
+    PRIMARY KEY (workflow, run_id, seq)
+) WITH (autovacuum_vacuum_scale_factor = 0.01, autovacuum_vacuum_threshold = 1000,
+    autovacuum_vacuum_cost_delay = 0);
 
 CREATE TABLE IF NOT EXISTS fronta.subscriptions (
     name text PRIMARY KEY CHECK (octet_length(name) BETWEEN 1 AND 255),

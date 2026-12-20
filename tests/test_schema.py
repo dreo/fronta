@@ -28,6 +28,8 @@ async def test_init_is_idempotent(conn):
         "limits",
         "meta",
         "pauses",
+        "run_events",
+        "runs",
         "subscriptions",
         "task_types",
         "tasks",

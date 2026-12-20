@@ -78,8 +78,8 @@ def dsn(test_dsn: str) -> str:
     """The test database with empty tables."""
     with psycopg.connect(test_dsn, autocommit=True) as conn:
         conn.execute(
-            "TRUNCATE fronta.tasks, fronta.task_types, fronta.events, "
-            "fronta.subscriptions, fronta.limits, fronta.pauses RESTART IDENTITY"
+            "TRUNCATE fronta.tasks, fronta.task_types, fronta.events, fronta.runs, "
+            "fronta.run_events, fronta.subscriptions, fronta.limits, fronta.pauses RESTART IDENTITY"
         )
     return test_dsn
 

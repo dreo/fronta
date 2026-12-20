@@ -1,0 +1,186 @@
+"""Workflows: classes of the application that decide what happens after a task has finished.
+
+A workflow has runs. `client.run(workflow, id)` opens one, and the worker opens it for the events of
+its tasks. In both cases the run is locked, and its state, its new tasks and its retries commit in
+one transaction.
+"""
+
+from __future__ import annotations
+
+import contextlib
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any, Protocol, Self
+
+from fronta import codec
+from fronta.errors import InvalidInput, RunClosed, StateTooLarge
+from fronta.model import Hint, State, check_key, check_name
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Mapping, Sequence
+    from datetime import datetime
+
+    from pydantic import BaseModel
+
+    from fronta.client import Transaction
+    from fronta.definitions import TaskDefinition
+    from fronta.model import JSON, RunEvent, RunRow
+
+
+class Workflow(Protocol):
+    """What a workflow class needs. It does not have to inherit from this one.
+
+    The class name is the stored name of the workflow. `name = "report"` in the class replaces it;
+    then the class can get another name while it has open runs.
+    """
+
+    async def on_events(self, run: Run, events: list[RunEvent]) -> None:
+        """Tasks of this run have finished. Change `run.state`, enqueue tasks or retry some.
+
+        All of it commits together with the events, so the database effects of one event happen
+        once. After an error or a crash the same events come again: do not call other services
+        here, enqueue a task that does it.
+        """
+
+
+def workflow_name(workflow: Workflow) -> str:
+    """The stored name of a workflow; raises `TypeError` for something that is none."""
+    if isinstance(workflow, type) or not callable(getattr(workflow, "on_events", None)):
+        msg = f"a workflow is an object with `async def on_events(run, events)`, got {workflow!r}"
+        raise TypeError(msg)
+    name = getattr(type(workflow), "name", type(workflow).__name__)
+    if not isinstance(name, str):
+        msg = f"`name` of the workflow class {type(workflow).__name__} must be a text, got {name!r}"
+        raise TypeError(msg)
+    check_name(name, "workflow name")
+    return name
+
+
+class Run:
+    """One run of a workflow, locked for this transaction. Use it only until its block ends."""
+
+    id: str
+    """The id from `client.run(workflow, id)`."""
+    state: dict[str, Any]
+    """JSON values of your own. Changes are stored when the block or `on_events` ends."""
+    cancelled: bool
+
+    def __init__(self, tx: Transaction, row: RunRow) -> None:
+        self.id, self.state, self.cancelled = row.key, row.state, row.cancelled_at is not None
+        self._tx, self._row = tx, row
+        self._stored_state = codec.encode(row.state)
+        self._ended = False
+
+    async def enqueue[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
+        self,
+        task: TaskDefinition[I, Any],
+        input: I | Mapping[str, Any],
+        *,
+        retries: int = 0,
+        priority: int = 0,
+        run_at: datetime | None = None,
+        key: str | None = None,
+        limit_key: str | None = None,
+        metadata: JSON = None,
+    ) -> int:
+        """Add a task to this run, with the options of `Client.enqueue`. Returns its id.
+
+        When it has finished for good, `on_events` gets its event. If an active task of this run has
+        the `key`, its id comes back; if the task of somebody else has it, `KeyInUse` is raised.
+        """
+        self._check_open()
+        return await self._tx._enqueue(
+            task,
+            input,
+            self._row,
+            retries=retries,
+            priority=priority,
+            run_at=run_at,
+            key=key,
+            limit_key=limit_key,
+            metadata=metadata,
+        )
+
+    async def retry(self, task: RunEvent | int, *, delay: timedelta | float = 0) -> bool:
+        """Start a failed or cancelled task of this run once more, after `delay` (seconds).
+
+        False: it already runs again, or did so since this event. Also possible much later with the
+        id of the task, until the retention time of finished tasks deletes it (`TaskNotFound`).
+        """
+        self._check_open()
+        delay_s = delay.total_seconds() if isinstance(delay, timedelta) else float(delay)
+        if not 0 <= delay_s <= _MAX_DELAY_S:
+            msg = f"delay must be between 0 and 10 years, got {delay!r}"
+            raise InvalidInput(msg)
+        task_id, attempt = (task, None) if isinstance(task, int) else (task.id, task.attempt)
+        task_type = await self._tx._client.store.retry(
+            self._tx.conn, self._row, task_id, attempt=attempt, delay_s=delay_s
+        )
+        if task_type is None:
+            return False
+        self._tx._hints |= {Hint("task", task_type), Hint("feed", State.QUEUED)}
+        return True
+
+    async def cancel(self) -> None:
+        """Cancel all open tasks and close the run for good: no more events, no new tasks.
+
+        It happens when the block or `on_events` ends. The run stays readable for the retention time
+        of finished tasks.
+        """
+        self._check_active()
+        self.cancelled = True
+
+    def _check_active(self) -> None:
+        if self._ended:
+            msg = f"run {self.id!r} is not open any more: its block or `on_events` has ended"
+            raise RuntimeError(msg)
+
+    def _check_open(self) -> None:
+        self._check_active()
+        if self.cancelled:
+            msg = f"run {self.id!r} is cancelled"
+            raise RunClosed(msg)
+
+    @contextlib.asynccontextmanager
+    async def _block(self, seqs: Sequence[int] = ()) -> AsyncIterator[Self]:
+        """Workflow code works on the run in this block. `seqs`: the events that it brings."""
+        try:
+            yield self
+        finally:
+            self._ended = True
+        await self._save(seqs)
+
+    async def _save(self, seqs: Sequence[int]) -> None:
+        """Write everything that the transaction needs besides the new tasks and the retries."""
+        store, conn = self._tx._client.store, self._tx.conn
+        state = self._encode_state()
+        if state != self._stored_state or seqs:
+            changed = state if state != self._stored_state else None
+            await store.save_run(conn, self._row, changed, list(seqs))
+        if self.cancelled and self._row.cancelled_at is None:
+            # Last, because it locks running tasks until the commit.
+            running = await store.cancel_run(conn, self._row)
+            self._tx._hints |= {Hint("cancel", str(id)) for id in running}
+            self._tx._hints.add(Hint("feed", State.CANCELLED))
+
+    def _encode_state(self) -> str:
+        what = f"the state of run {self.id!r}"
+        if not isinstance(self.state, dict):
+            msg = f"{what} must be a dict, got {type(self.state).__name__}"
+            raise InvalidInput(msg)
+        try:
+            return codec.encode_capped(self.state, self._tx._client.settings.run_state_cap, what)
+        except codec.OverCap as exc:
+            raise StateTooLarge(str(exc)) from exc
+        except (codec.Unstorable, TypeError) as exc:
+            msg = f"{what} cannot be stored: {exc}"
+            raise InvalidInput(msg) from exc
+
+
+_MAX_DELAY_S = 10 * 365 * 86400
+
+
+def check_run_id(id: str) -> None:
+    if not isinstance(id, str):
+        msg = f"the id of a run must be a text, got {id!r}"
+        raise InvalidInput(msg)
+    check_key(id, "run id")

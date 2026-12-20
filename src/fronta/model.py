@@ -128,16 +128,18 @@ class Applied(NamedTuple):
     state: State
     limit: str | None = None
     """The limit of the task, if it was reached until now: waiting tasks can start under it."""
+    workflow: str | None = None
+    """The workflow of the task, if its run has an event now."""
 
 
 class Hint(NamedTuple):
     """News after a commit. It can get lost, so it only makes somebody look at the rows earlier.
 
-    The value is a task type, a limit, the id of a task with a cancel request, or a new state for
-    feeds.
+    The value is a task type, a limit, a workflow with events for a run, the id of a task with a
+    cancel request, or a new state for feeds.
     """
 
-    kind: Literal["task", "limit", "cancel", "feed"]
+    kind: Literal["task", "limit", "run", "cancel", "feed"]
     value: str
 
 
@@ -158,7 +160,7 @@ class TaskRow:
     """One task. `reason` and `error` tell how the last ended attempt stopped.
 
     `waiting` tells why a queued task cannot start now. Without it, the task is only waiting for a
-    free worker that has its type.
+    free worker that has its type. `run_id` is the `RunRow.id` of the run that owns the task.
     """
 
     id: int
@@ -183,6 +185,8 @@ class TaskRow:
     started_at: datetime | None
     finished_at: datetime | None
     metadata: JSON = None
+    run_id: int | None = None
+    workflow: str | None = None
     waiting: Waiting | None = None
 
 
@@ -336,6 +340,8 @@ class NewTask:
     key: str | None = None
     limit_key: str | None = None
     metadata_json: str | None = None
+    run_id: int | None = None
+    workflow: str | None = None
 
     def __post_init__(self) -> None:
         check_name(self.type)
@@ -346,6 +352,49 @@ class NewTask:
         if self.run_at is not None and self.run_at.tzinfo is None:
             msg = "run_at must be timezone-aware"
             raise InvalidInput(msg)
+
+
+@dataclass(frozen=True, slots=True)
+class RunRow:
+    """One run of a workflow. `key` is the id that the application gave it (`Run.id`)."""
+
+    id: int
+    workflow: str
+    key: str
+    state: dict[str, Any]
+    cancelled_at: datetime | None
+    failures: int
+    """How many deliveries in a row failed; then `error` is the last error of `on_events` and
+    `not_before` the time of the next try."""
+    error: dict[str, Any] | None
+    not_before: datetime | None
+    created_at: datetime
+    updated_at: datetime
+    """When the run was last opened or got events."""
+
+
+@dataclass(frozen=True, slots=True)
+class RunEvent:
+    """A task of the run has finished. It starts again only if the workflow calls `run.retry`."""
+
+    id: int
+    type: str
+    state: State
+    reason: Reason | None
+    attempt: int
+    input: dict[str, Any]
+    result: JSON
+    error: dict[str, Any] | None
+
+
+class WorkflowBacklog(NamedTuple):
+    """What waits for workers with the class of a workflow."""
+
+    workflow: str
+    events: int
+    oldest_event_age_s: float | None
+    failing_runs: int
+    last_error: dict[str, Any] | None
 
 
 @dataclass(frozen=True, slots=True)
