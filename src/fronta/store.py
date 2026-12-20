@@ -130,8 +130,12 @@ class Store[TxT](Protocol):
 
     async def renew(
         self, tx: TxT, leases: list[tuple[int, UUID]], lease_s: float
-    ) -> dict[tuple[int, UUID], bool]:
-        """Extend the leases that are still valid: lease -> whether a cancel request waits."""
+    ) -> dict[tuple[int, UUID], bool | None]:
+        """Extend the leases that are still valid: lease -> whether a cancel request waits.
+
+        None: not extended now, because another transaction holds the row. It waits for nobody, so
+        such a row does not keep the other leases from their renewal.
+        """
 
     async def reap(self, tx: TxT, limit: int = 100) -> list[Applied]:
         """End attempts whose lease has ended as `worker_lost`."""

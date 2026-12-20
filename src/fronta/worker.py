@@ -925,7 +925,7 @@ class Worker[StateT]:
             if attempt.lease not in renewed:
                 attempt.ctx.log.warning("heartbeat rejected: lease lost")
                 attempt.stop(Reason.WORKER_LOST)
-            else:
+            elif renewed[attempt.lease] is not None:
                 attempt._renewed_at = started
                 if renewed[attempt.lease]:
                     attempt.stop(Reason.CANCELLED)

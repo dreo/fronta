@@ -58,7 +58,7 @@ async def test_a_claim_skips_a_locked_type_and_later_returns_a_full_lease(client
     assert await _remaining_lease(conn, rows[0].id) > 1.5
 
 
-async def test_a_heartbeat_delayed_by_a_row_lock_carries_a_full_lease(client, conn, dsn):
+async def test_a_renewal_does_not_wait_for_a_locked_row(client, conn, dsn):
     await client.store.publish_types(conn, [sleep_task.spec])
     task_id = await client.store.enqueue(conn, NewTask("sleep", "{}"), notify=False)
     row = (
@@ -68,12 +68,13 @@ async def test_a_heartbeat_delayed_by_a_row_lock_carries_a_full_lease(client, co
     assert row is not None
     async with await psycopg.AsyncConnection.connect(dsn) as holder:
         await holder.execute("SELECT 1 FROM fronta.tasks WHERE id = %s FOR UPDATE", (task_id,))
-        beating = asyncio.create_task(client.store.renew(conn, [(task_id, row.token)], 2.0))
-        await asyncio.sleep(1.5)
-        assert not beating.done()
+        lease, lost = (task_id, row.token), (task_id, uuid4())
+        async with asyncio.timeout(1):
+            assert await client.store.renew(conn, [lease, lost], 60) == {lease: None}
+        assert await _remaining_lease(conn, task_id) < 2
         await holder.rollback()
-        assert await beating == {(task_id, row.token): False}
-    assert await _remaining_lease(conn, task_id) > 1.5
+        assert await client.store.renew(conn, [lease], 60) == {lease: False}
+    assert await _remaining_lease(conn, task_id) > 58
 
 
 @pytest.mark.parametrize("operation", ["complete", "release_claim"])

@@ -202,19 +202,24 @@ _REAP = _completion_statement("""
 """)
 
 
-# The row is locked first: an UPDATE evaluates its new values before it waits for a row lock, so
-# a heartbeat blocked behind another writer would otherwise carry a stamp from before the wait.
+# It waits for no row: a transaction of the application that cancels a run holds the running tasks
+# of this run, and the other tasks of the worker must not lose their leases meanwhile.
 _RENEW = sql.SQL("""
 WITH renewals AS (
     SELECT * FROM unnest(%(ids)s::bigint[], %(tokens)s::uuid[]) AS r(id, token)
 ), locked AS (
     SELECT t.id, t.token FROM fronta.tasks t JOIN renewals r ON t.id = r.id
-    WHERE t.token = r.token ORDER BY t.id FOR UPDATE OF t
+    WHERE t.token = r.token ORDER BY t.id FOR UPDATE OF t SKIP LOCKED
 )
 UPDATE fronta.tasks t
 SET lease_until = clock_timestamp() + make_interval(secs => %(lease_s)s)
 FROM locked WHERE t.id = locked.id AND t.token = locked.token
 RETURNING t.id, t.token, t.cancel_requested_at IS NOT NULL
+""")
+_STILL_VALID = sql.SQL("""
+SELECT t.id, t.token FROM fronta.tasks t
+JOIN unnest(%(ids)s::bigint[], %(tokens)s::uuid[]) AS r(id, token) ON t.id = r.id
+WHERE t.token = r.token
 """)
 
 _PROGRESS = sql.SQL("""
@@ -815,14 +820,20 @@ class PostgresStore(PostgresRuns):
 
     async def renew(
         self, conn: Conn, leases: list[tuple[int, UUID]], lease_s: float
-    ) -> dict[tuple[int, UUID], bool]:
+    ) -> dict[tuple[int, UUID], bool | None]:
         params = {
             "ids": [i for i, _ in leases],
             "tokens": [t for _, t in leases],
             "lease_s": lease_s,
         }
-        renewed = await (await conn.execute(_RENEW, params)).fetchall()
-        return {(task_id, token): cancelled for task_id, token, cancelled in renewed}
+        renewed: dict[tuple[int, UUID], bool | None] = {
+            (task_id, token): cancelled
+            for task_id, token, cancelled in await (await conn.execute(_RENEW, params)).fetchall()
+        }
+        if len(renewed) < len(leases):
+            for lease in await (await conn.execute(_STILL_VALID, params)).fetchall():
+                renewed.setdefault(lease, None)
+        return renewed
 
     async def reap(self, conn: Conn, limit: int = 100) -> list[Applied]:
         return await self._end_attempts(conn, _REAP, {"limit": limit})
