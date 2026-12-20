@@ -71,6 +71,10 @@ class Unavailable(sqlite3.OperationalError):
     """The file cannot be used now: locked, full, read-only, broken disk. Later it can work."""
 
 
+class Locked(Unavailable):
+    """Another connection holds the write lock."""
+
+
 def _code(exc: BaseException) -> int:
     """The primary result code of SQLite."""
     return getattr(exc, "sqlite_errorcode", 0) & 0xFF
@@ -167,12 +171,21 @@ class File(NamedTuple):
             raise ConfigurationError(f"cannot open {self.path}: {exc}") from exc
         return db
 
+    def identity(self) -> tuple[int, int] | None:
+        """Of the file that has the path now. It costs a microsecond."""
+        try:
+            found = self.path.stat()
+        except FileNotFoundError:
+            return None
+        return found.st_dev, found.st_ino
+
     def explained(self, exc: Exception) -> Exception:
         """An error of the file gets its own type: the same call can work later."""
         if isinstance(exc, Unavailable) or _code(exc) not in _UNAVAILABLE:
             return exc
-        why = "another connection holds the write lock" if _is_busy(exc) else str(exc)
-        return Unavailable(f"{self.path}: {why}")
+        if _is_busy(exc):
+            return Locked(f"{self.path}: another connection holds the write lock")
+        return Unavailable(f"{self.path}: {exc}")
 
 
 class Connection:
@@ -182,10 +195,22 @@ class Connection:
         self._file, self._limit_s = file, limit_s
         self._thread = ThreadPoolExecutor(1, thread_name_prefix="fronta-sqlite")
         self._db: sqlite3.Connection | None = None
+        self._identity: tuple[int, int] | None = None
+
+    def _check_file(self) -> None:
+        """SQLite writes also to a file that nobody can open any more: the work would be lost."""
+        if self._file.identity() != self._identity:
+            msg = (
+                f"{self._file.path} was deleted or replaced while it was open; restart every"
+                " process that uses it"
+            )
+            raise Unavailable(msg)
 
     def _call[T](self, run: Run[T]) -> T:
         if self._db is None:
             self._db = self._file.connect(self._limit_s)
+            self._identity = self._file.identity()
+        self._check_file()
         try:
             return run(self._db)
         except sqlite3.Error as exc:
@@ -334,6 +359,7 @@ class Writer(Connection):
             self._leave_free()
             began = time.monotonic()
             try:
+                self._check_file()
                 db.execute("BEGIN IMMEDIATE")
             except sqlite3.Error as exc:
                 if _is_busy(exc):  # twenty times more tries let a lease renewal pass the others

@@ -43,6 +43,7 @@ from fronta.sqlite_file import (
     Connection,
     File,
     Handle,
+    Locked,
     Open,
     Params,
     Short,
@@ -283,7 +284,8 @@ class SqliteStore:
             raise RuntimeError(msg)
 
     @contextlib.asynccontextmanager
-    async def short(self, *, fresh: bool = False) -> AsyncIterator[Short]:  # noqa: ARG002 - a file does not go silent
+    async def short(self, *, fresh: bool = False) -> AsyncIterator[Short]:
+        del fresh  # a file does not fall silent
         async with self._used() as connections:
             yield self._short(connections, self.settings.statement_timeout_s)
 
@@ -345,7 +347,7 @@ class SqliteStore:
         while True:
             try:
                 await connection.call(_begin_immediate)
-            except Unavailable:
+            except Locked:
                 if time.monotonic() >= ends:
                     raise
                 await asyncio.sleep(pause_s())

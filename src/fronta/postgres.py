@@ -449,9 +449,8 @@ SELECT name, l.rate, coalesce(l.per_s, 1), l.burst, l.running, l.running_per_key
     (SELECT coalesce(sum(b.n), 0)::bigint FROM busy b WHERE b.limit_name = name),
     (SELECT count(*) FROM busy b WHERE b.limit_name = name AND b.limit_key IS NOT NULL
         AND b.n >= l.running_per_key),
-    CASE WHEN l.rate IS NOT NULL THEN greatest(extract(epoch FROM l.updated_at),
-        extract(epoch FROM l.empty_at) + l.per_s / l.rate)::float8
-        - extract(epoch FROM clock_timestamp())::float8 END
+    CASE WHEN l.rate IS NOT NULL THEN greatest(0, extract(epoch FROM l.empty_at)::float8
+        + l.per_s / l.rate - extract(epoch FROM clock_timestamp())::float8) END
 FROM fronta.limits l FULL JOIN named n USING (name) ORDER BY name
 """)
 _PAUSES = """

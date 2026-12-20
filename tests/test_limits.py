@@ -865,7 +865,9 @@ async def test_limits_shows_the_use_now_and_the_limits_that_nobody_has_set(clien
     await client.store.publish_types(conn, [limited_task.spec, call.spec])
     service, unused, website = await client.limits()
     assert (service.types, service.running_now, service.full_keys) == (["limited"], 0, 0)
-    assert service.next_start_s <= 0
+    assert service.next_start_s == 0
+    await conn.execute("UPDATE fronta.limits SET updated_at = now() + interval '1 hour'")
+    assert (await client.limits())[0].next_start_s == 0  # the clock went back
     assert (unused.is_set, unused.types, unused.next_start_s) == (True, [], None)
     assert (website.is_set, website.types, website.updated_at) == (False, ["call"], None)
     for key in ("a", "a", "b"):
