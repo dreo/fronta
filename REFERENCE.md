@@ -203,7 +203,8 @@ lease first, through a reserved connection. Each renewal statement's end-to-end 
 A missing fenced row stops its attempt as lost; a returned cancellation flag stops it as cancelled.
 Without a confirmed renewal, the worker stops an attempt as lost `heartbeat_s / 4` before its lease
 ends, so a handler that honors cancellation has ended before another worker can start the task.
-`heartbeat_s` must be at most `lease_s / 2`.
+`heartbeat_s` must be at most `lease_s / 2`, and a lease shorter than 0.16 s can be refused: after
+a claim, time must be left to start the task and to renew its lease.
 
 ### Lifecycle
 

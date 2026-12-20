@@ -170,15 +170,8 @@ class Attempt:
 
     @property
     def fresh(self) -> bool:
-        """A handler that starts now cannot lose its lease before one regular renewal had its time.
-
-        That is the wait for the renewal loop, the limit of the renewal and the margin of `stop_at`.
-        """
-        settings = self.worker.settings
-        needed_s = (
-            0.5 * settings.heartbeat_s + settings.renew_timeout_s + 0.25 * settings.heartbeat_s
-        )
-        return time.monotonic() - self._renewed_at <= settings.lease_s - needed_s
+        """A handler that starts now keeps its lease until one regular renewal had its time."""
+        return time.monotonic() - self._renewed_at <= self.worker.settings.start_window_s
 
     def stop(self, cause: Reason) -> None:
         """Record the cause (first one wins) and ask the attempt to end."""

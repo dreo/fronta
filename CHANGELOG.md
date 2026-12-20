@@ -52,6 +52,8 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   run the task. A renewal connection that falls silent no longer delays this stop. A sandbox is
   killed at this moment; before, it kept its grace period after the end of the lease. Neither this
   kill nor the SIGTERM before it waits for a free thread of the application.
+- Settings whose lease leaves no time to start a task are refused; with them, a worker claimed tasks
+  and gave them back without an end.
 - A handler never starts with an old lease or after a shutdown signal. Before, it could start after
   its task had already failed, when another handler had blocked the event loop.
 - A task whose claim was answered late no longer ends as `worker_lost` without a start.

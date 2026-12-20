@@ -168,6 +168,7 @@ async def test_republishing_the_same_definition_is_silent(client, run_worker, ca
         {"progress_cap": 1},
         {"heartbeat_s": 30, "lease_s": 30},
         {"heartbeat_s": 20, "lease_s": 30},  # no room for a retried renewal
+        {"heartbeat_s": 0.03, "lease_s": 0.06},  # no time to start a task
         {"lease_s": float("inf")},
         {"grace_s": float("nan")},
         {"statement_timeout_s": float("inf")},

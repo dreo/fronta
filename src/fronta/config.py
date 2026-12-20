@@ -88,6 +88,15 @@ class Settings(BaseSettings):
         """
         return min(self.statement_timeout_s, max(0.05, (self.lease_s - self.heartbeat_s) / 2))
 
+    @property
+    def start_window_s(self) -> float:
+        """The age of a lease up to which its task may start.
+
+        The rest of the lease covers one regular renewal: half a heartbeat until the renewal loop
+        runs, the limit of the renewal, and the margin of `Attempt.stop_at`.
+        """
+        return self.lease_s - 0.75 * self.heartbeat_s - self.renew_timeout_s
+
     def allowed_hosts(self) -> list[str]:
         return _split(self.server_allowed_hosts)
 
@@ -100,6 +109,13 @@ class Settings(BaseSettings):
             msg = (
                 f"heartbeat_s ({self.heartbeat_s}) must be at most half of lease_s"
                 f" ({self.lease_s}) so a failed renewal can be retried before the lease ends"
+            )
+            raise ValueError(msg)
+        least = 0.75 * self.heartbeat_s + 2 * self.renew_timeout_s
+        if self.lease_s < least:  # `start_window_s` would be shorter than one renewal may take
+            msg = (
+                f"lease_s ({self.lease_s}) must be at least {least:g} with this heartbeat_s"
+                f" ({self.heartbeat_s}): a shorter lease leaves no time to claim and start a task"
             )
             raise ValueError(msg)
         if self.list_page_size > self.list_page_max:
