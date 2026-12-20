@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from jsonschema import Draft202012Validator
@@ -17,8 +18,6 @@ _VALIDATOR_CACHE_SIZE = 128
 """Compiled schema validators kept per fingerprint (a republish changes the fingerprint)."""
 
 if TYPE_CHECKING:
-    from datetime import datetime
-
     from fronta.client import Client
     from fronta.model import LimitRow, State, TaskRow, TaskTypeRow
 
@@ -29,6 +28,17 @@ def task_to_dict(row: TaskRow) -> dict[str, Any]:
 
 def _limit_to_dict(row: LimitRow) -> dict[str, Any]:
     return {**asdict(row), "per": row.per.total_seconds()}
+
+
+def parse_run_at(value: str | None) -> datetime | None:
+    """Only ISO 8601 text: a number could mean seconds or milliseconds."""
+    if value is None:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError as exc:
+        msg = f"run_at must be an ISO 8601 timestamp, got {value!r}"
+        raise InvalidInput(msg) from exc
 
 
 class Service:

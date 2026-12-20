@@ -195,6 +195,8 @@ async def test_an_operator_sets_limits_and_pauses_with_the_cli(client, conn, dsn
         ["resume", "--tag", "a", "--task", "b"],
         ["limit", "set", "x", "--rate", "-1"],
         ["limit", "set", "x", "--burst", "1"],
+        ["limit", "set", "x", "--rate", "1_0"],
+        ["limit", "set", "x", "--running", "1_0"],
     ):
         code, text = await fronta(*wrong)
         assert (code, "Error: " in text) == (2, True), text
@@ -233,8 +235,16 @@ async def test_an_operator_finds_out_with_the_cli_what_happens(client, conn, dsn
     assert [line.split()[0] for line in text.splitlines()] == ["id", str(waits)]
     assert "\x1b" not in text
     assert await run_cli(dsn, "task", "get", "999999") == (1, "Error: no task 999999\n")
-    code, _ = await run_cli(dsn, "task", "list", "--state", "wrong")
-    assert code == 2
+    for wrong in (
+        ["list", "--state", "wrong"],
+        ["get", f"0_{waits}"],  # Python reads all of these as numbers
+        ["get", f" {waits}"],
+        ["list", "--before", "1_0"],
+        ["list", "--limit", "1_0"],
+        ["list", "--limit", "1001"],
+    ):
+        code, text = await run_cli(dsn, "task", *wrong)
+        assert code == 2, text
 
 
 async def test_task_get_does_not_print_the_token_of_the_attempt(client, conn, dsn):

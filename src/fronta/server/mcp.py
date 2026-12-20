@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Any
 
 from mcp.server.mcpserver import MCPServer
@@ -14,7 +13,7 @@ from pydantic import Field
 
 from fronta.errors import FrontaError
 from fronta.model import JSON, State
-from fronta.server.service import task_to_dict
+from fronta.server.service import parse_run_at, task_to_dict
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -23,6 +22,9 @@ if TYPE_CHECKING:
 
     from fronta.config import Settings
     from fronta.server.service import Service
+
+Integer = Annotated[int, Field(strict=True)]
+"""Pydantic reads `true` as 1, and `cancel` would stop task 1."""
 
 _LOOPBACK_HOSTS = ("127.0.0.1:*", "localhost:*", "[::1]:*")
 _LOOPBACK_ORIGINS = ("http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*")
@@ -57,20 +59,6 @@ def _tool_errors() -> Iterator[None]:
         yield
     except FrontaError as exc:
         raise ToolError(f"{exc.__class__.__name__}: {exc}") from exc
-
-
-def _parse_run_at(value: str | None) -> datetime | None:
-    if value is None:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError as exc:
-        msg = f"run_at must be an ISO 8601 timestamp, got {value!r}"
-        raise ToolError(msg) from exc
-    if parsed.tzinfo is None:
-        msg = "run_at must carry a timezone offset"
-        raise ToolError(msg)
-    return parsed
 
 
 def _strict(tool: Tool) -> Tool:
@@ -109,8 +97,8 @@ def make_mcp(service: Service, body_limit: int) -> tuple[MCPServer[Any], ASGIApp
         type: str,
         input: dict[str, Any],
         *,
-        retries: Annotated[int, Field(strict=True)] = 0,
-        priority: Annotated[int, Field(strict=True)] = 0,
+        retries: Integer = 0,
+        priority: Integer = 0,
         run_at: str | None = None,
         key: str | None = None,
         limit_key: str | None = None,
@@ -122,7 +110,7 @@ def make_mcp(service: Service, body_limit: int) -> tuple[MCPServer[Any], ASGIApp
                 input,
                 retries=retries,
                 priority=priority,
-                run_at=_parse_run_at(run_at),
+                run_at=parse_run_at(run_at),
                 key=key,
                 limit_key=limit_key,
                 metadata=metadata,
@@ -134,7 +122,7 @@ def make_mcp(service: Service, body_limit: int) -> tuple[MCPServer[Any], ASGIApp
         description="One task with its input, result, error and progress. `reason`: why its last"
         " attempt ended; `waiting`: why it cannot start now.",
     )
-    async def get_task(id: int) -> dict[str, Any]:
+    async def get_task(id: Integer) -> dict[str, Any]:
         with _tool_errors():
             return task_to_dict(await service.client.get_task(id))
 
@@ -143,8 +131,8 @@ def make_mcp(service: Service, body_limit: int) -> tuple[MCPServer[Any], ASGIApp
         type: str | None = None,
         state: str | None = None,
         key: str | None = None,
-        before: int | None = None,
-        limit: int | None = None,
+        before: Integer | None = None,
+        limit: Integer | None = None,
     ) -> dict[str, Any]:
         try:
             selected = None if state is None else State(state)
@@ -154,7 +142,7 @@ def make_mcp(service: Service, body_limit: int) -> tuple[MCPServer[Any], ASGIApp
             return await service.list_tasks(type, selected, key, before, limit)
 
     @tool(name="cancel", description="Cancel a queued task at once or a running one soon.")
-    async def cancel(id: int) -> dict[str, Any]:
+    async def cancel(id: Integer) -> dict[str, Any]:
         with _tool_errors():
             state = await service.client.cancel(id)
         return {"id": id, "state": state.value}
@@ -181,7 +169,7 @@ def make_mcp(service: Service, body_limit: int) -> tuple[MCPServer[Any], ASGIApp
         name="requeue",
         description="Start a failed or cancelled task once more, without further retries.",
     )
-    async def requeue(id: int) -> dict[str, Any]:
+    async def requeue(id: Integer) -> dict[str, Any]:
         with _tool_errors():
             await service.client.requeue(id)
         return {"id": id, "state": "queued"}
@@ -205,9 +193,9 @@ def make_mcp(service: Service, body_limit: int) -> tuple[MCPServer[Any], ASGIApp
         *,
         rate: Annotated[float | None, Field(strict=True)] = None,
         per: Annotated[float, Field(strict=True)] = 1.0,
-        burst: Annotated[int | None, Field(strict=True)] = None,
-        running: Annotated[int | None, Field(strict=True)] = None,
-        running_per_key: Annotated[int | None, Field(strict=True)] = None,
+        burst: Integer | None = None,
+        running: Integer | None = None,
+        running_per_key: Integer | None = None,
     ) -> dict[str, Any]:
         with _tool_errors():
             return await service.set_limit(

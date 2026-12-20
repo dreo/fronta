@@ -113,6 +113,10 @@ checks the stored JSON against the published output schema, including when a han
 mutated model instance. Without a declared output, any JSON value is accepted: object, array,
 string, finite number, boolean, null.
 
+The schema checks have all formats of JSON Schema (`date-time`, `duration`, `uri`, `uuid` ...) except
+`iri` and `iri-reference`: no type of Pydantic has them, and their package needs 2 s of CPU for its
+import. Install `rfc3987-syntax` if a schema of yours has one of them and needs the check.
+
 `InputValidationError` (stored input does not match the model at claim) and
 `ResultSerializationError` (non-JSON, schema-invalid, over-cap or unstorable result: NUL
 characters and lone surrogates cannot live in JSONB; circular references and nesting beyond 200
@@ -133,7 +137,7 @@ over-cap `progress()` raises in the task, and error metadata is truncated.
 limit_key=None, metadata=None) -> int` commits the task and returns its id (a monotonic
 bigint). `input` is the input model or a mapping that the model accepts. `retries` is 0 to 2147483646
 ([retries](#retries-and-reasons)); `priority` is a 32-bit integer; names are 1..255 and keys 1..1024
-UTF-8 bytes without NUL or lone surrogates; `run_at` must be timezone-aware. An invalid argument raises `InvalidInput`
+UTF-8 bytes without NUL or lone surrogates; `run_at` must be timezone-aware and between the second day of the year 1 and the last day of the year 9999 (UTC). An invalid argument raises `InvalidInput`
 (also a `ValueError`) before anything is written; the server answers 422 and MCP a tool error.
 
 `key` deduplicates: while a queued or running task of the same type has the key, `enqueue`
@@ -734,7 +738,7 @@ Names, values and rules are those of the [client](#operator-actions); `per` is i
 summaries without the JSON columns, newest first, keyset-paginated by id (`before`). Errors: 401
 missing/invalid token, 404 unknown type or id, or a pause of a name that no task type has, 409 not
 cancellable or not requeueable, 413 over the cap, 422 invalid input (schema mismatch, `priority` or
-`retries` outside their range, NUL or lone surrogates, an oversized key, a naive `run_at`, a wrong number
+`retries` outside their range, NUL or lone surrogates, an oversized key, a `run_at` that is not ISO 8601 text with a time zone, a wrong number
 of a limit, an unknown field or query parameter). MCP reports the same cases as tool errors.
 Request bodies over `payload_cap + progress_cap + 64 KiB` are refused with 413 before parsing.
 
