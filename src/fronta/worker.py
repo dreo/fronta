@@ -1026,7 +1026,8 @@ class Worker[StateT]:
                     attempt._renew_requested = True
                     self._renew_now.set()
 
-    async def _renew_attempts(self, attempts: list[Attempt]) -> None:
+    async def _renew_attempts(self, attempts: list[Attempt]) -> bool:
+        """False: another transaction holds some of the rows now, so try these again soon."""
         settings = self.settings
         started = time.monotonic()
         live = []
@@ -1038,7 +1039,7 @@ class Worker[StateT]:
                 live.append(attempt)
         attempts = live
         if not attempts:
-            return
+            return True
         remaining = min(a.stop_at for a in attempts) - started
         budget = min(settings.renew_timeout_s, max(0.001, remaining))
         store = self.client.store
@@ -1047,7 +1048,7 @@ class Worker[StateT]:
                 renewed = await store.renew(tx, [a.lease for a in attempts], settings.lease_s)
         except store.TEMPORARY_ERRORS as exc:
             log.warning("lease renewal unconfirmed: %s", exc)
-            return
+            return True
         for attempt in attempts:
             if attempt.lease not in renewed and attempt.undecided:
                 continue  # perhaps a committed `RunAt` or `Stop`: the decision knows
@@ -1059,13 +1060,14 @@ class Worker[StateT]:
                 attempt._renewed_at = started
                 if renewed[attempt.lease]:
                     attempt.stop(Reason.CANCELLED)
+        return None not in renewed.values()
 
     async def _renewals(self) -> None:
         interval = self.settings.heartbeat_s / 2
         # Also stop when a database driver returns after swallowing task cancellation.
         while not self._background_stop.is_set():
             self._renew_now.clear()
-            started = time.monotonic()
+            started, pause = time.monotonic(), interval
             due = [
                 a
                 for a in self.attempts.values()
@@ -1077,10 +1079,11 @@ class Worker[StateT]:
             for attempt in due:
                 attempt._renew_requested = False
             for offset in range(0, len(due), 1000):
-                await self._renew_attempts(due[offset : offset + 1000])
+                if not await self._renew_attempts(due[offset : offset + 1000]):
+                    pause = interval / 10
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(
-                    self._renew_now.wait(), max(0, interval - (time.monotonic() - started))
+                    self._renew_now.wait(), max(0, pause - (time.monotonic() - started))
                 )
 
     async def _reaper(self) -> None:
