@@ -47,6 +47,7 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   `Sandbox.env` in the process list.
 - If an attempt was cut off while its sandbox started, the worker could wait for ever for the start,
   and a `bwrap` process could stay. The program of the task did not run.
+- The log no longer says `heartbeat rejected: lease lost` for an attempt whose outcome is stored.
 - An error in the settings does not print their values any more: they include the DSN with its password.
 - A worker that lost a lease and claimed the same task again no longer loses track of the new
   attempt when the old one ends. Before, the new attempt was not renewed or counted: its lease

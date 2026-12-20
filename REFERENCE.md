@@ -524,8 +524,8 @@ application that defines the task is trusted, and so is the kernel.
 
 - **Namespaces:** user, PID, mount, network, IPC and UTS; no nested user namespaces, no capabilities.
 - **Files:** only `files`, read-only. A default path that the host does not have is left out; a
-  path of yours must exist, and cannot be below `/work`, `/tmp`, `/dev` or `/proc`. `/work`, `/tmp` and `/dev/shm` are in memory and limited; the rest is
-  read-only. Nothing is written to the host.
+  path of yours must exist, and cannot be below `/work`, `/tmp`, `/dev` or `/proc`. `/work`, `/tmp`
+  and `/dev/shm` are in memory and limited; the rest is read-only. Nothing is written to the host.
 - **Environment:** PATH, HOME, LANG, `FRONTA_*`, the proxy variables and `env` (which may not set
   `FRONTA_*`). The values of `env` do not show in the process list of the host. The only open
   descriptors are stdin, stdout and stderr.
@@ -564,9 +564,10 @@ upper and lower case. A program that ignores these variables has no network; Nod
 | Limit | Worker with its own cgroup | Otherwise |
 |---|---|---|
 | `memory` | the whole sandbox, with its files in memory; no swap | the private memory of each process |
-| `cpu_seconds` | the whole sandbox | each process |
+| `cpu_seconds` | the whole sandbox | each process, rounded up to whole seconds |
 | `max_pids` | the whole sandbox | the whole sandbox, but no limit if the worker runs as root |
-| `disk`, `max_output`, `max_seconds` | the whole sandbox | the whole sandbox |
+| `disk` | the content of files; `memory` counts all of a file | only the content of files |
+| `max_output`, `max_seconds` | the whole sandbox | the whole sandbox |
 
 The worker says at its start which column applies. It needs a cgroup v2 with the controllers
 `memory` and `pids` that is delegated to it alone:
@@ -580,7 +581,11 @@ Delegate=yes
 The worker moves itself into the child `fronta-worker` of this cgroup and makes one more child for
 each sandbox. To try it in a terminal: `systemd-run --user --scope -p Delegate=yes fronta worker ...`.
 
-For each process, the limit also counts memory that the program reserves as writable and does not
+A single process that reaches `cpu_seconds` gets SIGXCPU (exit code 152). If it handles the signal, it has
+one more second before SIGKILL. A program can also end with this exit code itself, so the error then
+says only that it probably used too much CPU time.
+
+For each process, `memory` also counts memory that the program reserves as writable and does not
 use. Node.js with four or more worker threads needs a higher `memory`, or None, or a worker with its
 own cgroup; with the default it ends with `Failed to reserve virtual memory for CodeRange`. The error
 of the task cannot name this limit: the program itself reports that it gets no more memory.
@@ -594,7 +599,8 @@ of the task cannot name this limit: the program itself reports that it gets no m
   accepts them from the program too. Do not give the program a secret that such a host may not have.
 - **Without a cgroup of its own, the limits are weak** against a hostile program: 256 processes may
   each use `memory` and `cpu_seconds`, and shared memory (also `memfd` and System V) and stacks count
-  nowhere.
+  nowhere. Each file, also an empty one, takes about 1 KiB of the kernel that `disk` does not count:
+  millions of them take several GiB of the host.
 - **`files` opens what is there.** A program can connect to a UNIX socket below a path that you
   list. Do not list a home directory, `/run` or a path with credentials.
 - **The worker shares its time.** A flood of output or connections takes a part of one core of the

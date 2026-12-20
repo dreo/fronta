@@ -185,8 +185,8 @@ Enqueue with `await client.enqueue(uppercase, Text(text="hello world"))`. The re
 succeeds; other exits count as errors, which `retries` repeats.
 
 Without any setting, a process has no network, sees only the system paths that a program needs, can
-write only to a private `/work` and `/tmp`, and has limits for memory (2 GiB), CPU time (one hour),
-processes (256), disk and output. Open single hosts by name:
+write only to a private `/work`, `/tmp` and `/dev/shm`, and has limits for memory (2 GiB), CPU time
+(one hour), processes (256), disk and output. Open single hosts by name:
 
 ```python
 sandbox = fronta.Sandbox(network=["api.example.com:443", "*.example.org:443"])
