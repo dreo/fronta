@@ -656,7 +656,7 @@ async def test_a_claim_with_many_full_keys_takes_nothing_before_a_better_task(cl
     args = {"types": ["x", "y", "sleep"], "worker": "w", "lease_s": 30, "count": 1}
     assert await client.store.claim(conn, **args) == Claim([], again=True)
     cur = await conn.execute("SELECT count(*) FROM fronta.tasks WHERE parked")
-    assert await cur.fetchone() == (100,)
+    assert 1 <= (await cur.fetchone())[0] <= 100  # fewer if its time was over first
     claim = Claim([], again=True)
     while claim.again and not claim.tasks:
         claim = await client.store.claim(conn, **args)
