@@ -113,9 +113,14 @@ for place in ("/work", "/tmp", "/dev/shm", "/", "/dev", "/usr", "/etc", "/proc",
 
 @pytest.mark.usefixtures("rlimits")
 async def test_the_error_says_that_the_cpu_time_ended(client, run_worker):
+    """As far as it is known: a program can end with the same exit code."""
     row = await run_code(client, run_worker, "while True: pass", Sandbox(cpu_seconds=1))
     assert row.reason is Reason.ERROR
-    assert row.error["message"] == "exit code 152; it used more CPU time than cpu_seconds=1"
+    probably = "exit code 152; it probably used more CPU time than cpu_seconds=1"
+    assert row.error["message"] == probably
+    for limits in (Sandbox(), Sandbox(cpu_seconds=None)):
+        chosen = await run_code(client, run_worker, "raise SystemExit(152)", limits)
+        assert chosen.error["message"] == "exit code 152"
 
 
 async def test_max_seconds_replaces_the_timeout_of_the_worker(dsn, run_worker):
@@ -282,12 +287,13 @@ async def worker_in_a_cgroup(settings, tmp_path):
             "import signal\nsignal.signal(signal.SIGXCPU, signal.SIG_IGN)\nwhile True: pass",
             "exit code 137; it used more CPU time than cpu_seconds=2",
         ),
+        ("raise SystemExit(152)", "exit code 152"),
         (
             FORK.format(most=100) + "raise SystemExit(3)",
             "exit code 3; it needed more processes and threads than max_pids=20",
         ),
     ],
-    ids=["memory", "cpu", "cpu, deaf to SIGXCPU", "processes"],
+    ids=["memory", "cpu", "cpu, deaf to SIGXCPU", "exit code", "processes"],
 )
 async def test_a_cgroup_limits_all_processes_together(client, worker_in_a_cgroup, code, problem):
     """Eight processes use 40 MiB and 0.3 s each: no rlimit of a single process stops them."""

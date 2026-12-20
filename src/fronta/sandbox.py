@@ -26,6 +26,7 @@ import signal
 import socket
 import struct
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Self
@@ -597,7 +598,7 @@ class SandboxProcess:
                     await asyncio.sleep(0.001)  # a flood must not keep the event loop busy
             return bytes(kept)
 
-        watch = asyncio.create_task(self._watch_cpu())
+        watch, began = asyncio.create_task(self._watch_cpu()), time.monotonic()
         try:
             with contextlib.suppress(BrokenPipeError):  # bwrap is gone and has told stderr why
                 os.write(self.start_fd, b"1")
@@ -608,7 +609,7 @@ class SandboxProcess:
             for line in (await self.status.read()).splitlines():
                 with contextlib.suppress(ValueError, AttributeError):
                     exit_code = int(json.loads(line).get("exit-code", exit_code))
-            problems = self._problems(exit_code)
+            problems = self._problems(exit_code, time.monotonic() - began)
         except BaseException:
             # Cancelled or broken while the process ran: it does not outlive this call.
             await self.kill(self.kill_timeout_s)
@@ -634,13 +635,20 @@ class SandboxProcess:
             if self.init_pidfd is not None:
                 self.init_pidfd.send_signal(signal.SIGKILL)
 
-    def _problems(self, exit_code: int) -> tuple[str, ...]:
+    def _problems(self, exit_code: int, elapsed: float) -> tuple[str, ...]:
         box, found = self.sandbox, list(self.proxy.problems) if self.proxy else []
-        if self.out_of_cpu or exit_code == 128 + signal.SIGXCPU:
-            found.append(f"it used more CPU time than cpu_seconds={box.cpu_seconds}")
-        if self.cgroup is not None and self.cgroup.out_of_memory:
+        limit, group = box.cpu_seconds, self.cgroup
+        if self.out_of_cpu:
+            found.append(f"it used more CPU time than cpu_seconds={limit}")
+        elif (
+            exit_code == 128 + signal.SIGXCPU  # or the program chose this exit code itself
+            and limit is not None
+            and limit < 1.1 * (group.cpu_seconds if group else elapsed * (os.cpu_count() or 1))
+        ):
+            found.append(f"it probably used more CPU time than cpu_seconds={limit}")
+        if group is not None and group.out_of_memory:
             found.append(f"it needed more memory than memory={box.memory} bytes")
-        if self.cgroup is not None and self.cgroup.out_of_pids:
+        if group is not None and group.out_of_pids:
             found.append(f"it needed more processes and threads than max_pids={box.max_pids}")
         return tuple(found)
 
