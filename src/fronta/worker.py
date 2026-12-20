@@ -536,6 +536,14 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
         # again while the earlier attempt is still winding down.
         self.attempts: dict[tuple[int, UUID], Attempt] = {}
         self._completions = _Completions(self._write_completions)
+        self._reset()
+
+    def _reset(self) -> None:
+        """Forget the last run: the next one can have another event loop.
+
+        Not at its begin, because a `request_shutdown()` before `run()` counts.
+        """
+        self._until_idle = False
         self._deliveries: Deliveries | None = None
         self._decisions: Decisions | None = None
         self._wake = asyncio.Event()
@@ -552,7 +560,6 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
         self._last_tick = time.monotonic()
         self._background_stop = threading.Event()
         self._signals = 0
-        self._until_idle = False
 
     @property
     def settings(self) -> Settings:
@@ -620,6 +627,7 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
         finally:
             for sig in (signal.SIGTERM, signal.SIGINT):
                 loop.remove_signal_handler(sig)
+            self._reset()
 
     async def _run(self) -> int:
         log.info(
@@ -733,7 +741,12 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
         # A Worker may be constructed long before it starts. The watchdog measures event-loop
         # progress while serving, so its baseline must begin here rather than in __init__.
         self._last_tick = time.monotonic()
-        watchdog = threading.Thread(target=self._watchdog, name="fronta-watchdog", daemon=True)
+        watchdog = threading.Thread(
+            target=self._watchdog,
+            args=(self._background_stop,),
+            name="fronta-watchdog",
+            daemon=True,
+        )
         watchdog.start()
         loops = [
             asyncio.create_task(self._tick(), name="tick"),
@@ -1271,14 +1284,14 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
             self._last_tick = time.monotonic()
             await asyncio.sleep(_WATCHDOG_TICK_S)
 
-    def _watchdog(self) -> None:
+    def _watchdog(self, stop: threading.Event) -> None:
         """Abort the process when the event loop stops running (a handler blocked it).
 
         The stall must be seen twice in a row: after a SIGSTOP/SIGCONT this thread may wake before
         the loop's tick task, and a resumed loop catches up within milliseconds.
         """
         stalls = 0
-        while not self._background_stop.wait(_WATCHDOG_TICK_S):
+        while not stop.wait(_WATCHDOG_TICK_S):
             stalled = time.monotonic() - self._last_tick
             stalls = stalls + 1 if stalled > self.settings.lease_s else 0
             if stalls >= 2:  # noqa: PLR2004  # two consecutive observations

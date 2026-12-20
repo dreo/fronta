@@ -359,7 +359,8 @@ Its cost grows with the number of waiting tasks and events.
 `await worker.run()` opens the client, works until SIGTERM, SIGINT or `worker.request_shutdown()`, and returns the
 exit status. `fronta worker module:attr` does the same for a `Worker` in your module. It must run in the main
 thread. `FRONTA_CONCURRENCY` tasks run at once; one claim takes at most 256 tasks and 512 KiB of inputs. With
-`until_idle=True` it ends by itself, for [tests](#test-your-application).
+`until_idle=True` it ends by itself, for [tests](#test-your-application). The object can run again, also on another event
+loop.
 
 Each worker also looks for the tasks of dead workers, about every `FRONTA_REAPER_INTERVAL_S` and up to 100 each
 time, so such a task ends as `worker_lost` up to 50 s after its worker with the default settings. And it deletes [what is too old](#retention-and-transaction-hygiene).
