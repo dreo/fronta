@@ -603,8 +603,9 @@ async def test_page_is_fetched_again() -> None:
 
 - `run(until_idle=True)` returns when no task of its types is open and its workflows have all their events. It also
   waits for retries and for tasks with a `run_at`, so set `backoff_s=0`, and do not enqueue for tomorrow. It
-  raises `ConfigurationError` if only work remains that cannot go on: a paused type, a limit that nobody has set, or an
-  `on_events` that raises. Tasks of types that this worker does not have stay `queued`.
+  raises `ConfigurationError` if only work remains that cannot go on: a paused type, a limit that nobody has set, an
+  `on_events` or a `decide_start` that raises, or a task that needs the `decide_start` of a workflow class that this
+  worker does not have. Tasks of types that this worker does not have stay `queued`.
 - A task that fails does not raise in the test: look at `state`, `reason` and `error`.
 - Workflows: `Worker(client, [fetch], workflows=[Report()])`, then look at `(await client.list_runs())[0].state`.
 - The database belongs to the `Client` object, so make a new one for each test. If your code uses the client of its

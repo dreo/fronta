@@ -432,6 +432,12 @@ class SqliteRuns:
                 " WHERE workflow = :workflow AND run_id = :run AND task_id = :id",
                 values,
             )
+            await tx.rows(  # without any news, the last error of the run is solved
+                "UPDATE fronta_runs SET failures = 0, error = NULL, not_before = NULL"
+                " WHERE id = :run AND failures > 0 AND NOT EXISTS (SELECT 1 FROM fronta_run_events"
+                " WHERE workflow = :workflow AND run_id = :run)",
+                values,
+            )
         return retried(run, task_id, outcome, name)
 
     async def list_runs(

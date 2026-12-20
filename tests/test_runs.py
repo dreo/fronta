@@ -765,6 +765,35 @@ async def test_a_retry_with_the_key_of_an_active_task_is_an_error(client):
     assert await state_of(client, Recorder(), "a") == {"second": second}
 
 
+async def test_a_retry_of_the_last_undelivered_event_solves_the_error_of_the_run(
+    client, run_worker
+):
+    class Broken:
+        async def on_events(self, run, events):
+            raise OSError(run.id, len(events))
+
+    workflow = Broken()
+    async with client.run(workflow, "a") as run:
+        first, second = [await run.enqueue(job_task, Job()) for _ in range(2)]
+    await client.cancel(first)
+    await client.cancel(second)
+
+    async def failed() -> bool:
+        return (await client.list_runs())[0].failures > 0
+
+    async with run_worker(Worker(client, [], workflows=[workflow])):
+        await wait_until(failed)
+    async with client.run(workflow, "a") as run:
+        assert await run.retry(first)
+    assert await failed()  # the other event still waits for code that works
+    assert (await client.stats()).workflows[0].failing_runs == 1
+    async with client.run(workflow, "a") as run:
+        assert await run.retry(second)
+    (row,) = await client.list_runs()
+    assert (row.failures, row.error, row.not_before) == (0, None, None)
+    assert (await client.stats()).workflows == []
+
+
 # ------------------------------------------------------------------ run.cancel
 
 
