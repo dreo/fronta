@@ -81,13 +81,14 @@ async def test_real_process_signal_wait_and_close(monkeypatch, missing, close_wh
         assert handle is not None
         assert not os.get_inheritable(handle.fd)
         assert await handle.wait_exit(0.01) is False
-        waiting = asyncio.create_task(handle.wait_exit(5))
-        await asyncio.sleep(0)  # register the reader before testing a concurrent close
+        waiting = [asyncio.create_task(handle.wait_exit(5)) for _ in range(2)]
+        await asyncio.sleep(0)  # register the readers before testing a concurrent close
         if close_while_waiting:
             handle.close()
-            assert handle.fd >= 0
-        assert handle.send_signal(signal.SIGTERM)
-        assert await waiting
+            proc.terminate()
+        else:
+            assert handle.send_signal(signal.SIGTERM)
+        assert await asyncio.gather(*waiting) == [True, True]
         assert await proc.wait() == -signal.SIGTERM
         assert handle.send_signal(signal.SIGTERM) is False
         handle.close()

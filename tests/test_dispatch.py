@@ -188,7 +188,7 @@ async def test_a_claim_returned_after_its_lease_expired_does_not_run(
         row = await original(*args, **kwargs)
         if row.tasks and not delayed["done"]:
             delayed["done"] = True
-            await asyncio.sleep(3.0)  # the 1 s lease expires and the reaper acts meanwhile
+            await asyncio.sleep(tuned.settings.lease_s + 2)  # the reaper acts meanwhile
         return row
 
     monkeypatch.setattr(tuned.store, "claim", claim)

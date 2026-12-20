@@ -34,16 +34,21 @@ _PARK_KEYS = 100
 
 _FINAL = {Reason.NON_RETRYABLE, Reason.INVALID_INPUT, Reason.INVALID_RESULT}
 
-# One statement for both cases, so it is also complete on a connection of the application.
-ENQUEUE = """
-INSERT INTO fronta_tasks (type, state, priority, key, limit_key, input, max_attempts, metadata,
-    created_at, run_at)
-VALUES (:type, 'queued', :priority, :key, :limit_key, :input, :max_attempts, :metadata, :now,
-    coalesce(:run_at, :now))
+# One statement adds the tasks and finds the owners of taken keys, so it is also complete on a
+# connection of the application. A key can come back as bytes there, so it always does.
+_ENQUEUE = """
+INSERT INTO fronta_tasks (type, state, priority, max_attempts, metadata, created_at, run_at,
+    key, limit_key, input)
+SELECT :type, 'queued', :priority, :max_attempts, :metadata, :now, coalesce(:run_at, :now), {task}
 ON CONFLICT (type, key) WHERE key IS NOT NULL AND state IN ('queued', 'running')
-    DO UPDATE SET type = excluded.type  -- changes nothing, but RETURNING gives the active task
-RETURNING id
+    DO UPDATE SET max_attempts = max_attempts  -- no index has this column: the cheapest change
+RETURNING id, CAST(key AS BLOB)
 """
+ENQUEUE = _ENQUEUE.format(task=":key, :limit_key, :input WHERE true")
+ENQUEUE_MANY = _ENQUEUE.format(
+    task="json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]')"
+    " FROM json_each(:tasks) WHERE true"  # without WHERE, SQLite would read ON as a part of a join
+)
 
 # The planner has no statistics and the application can create some, so INDEXED BY fixes the index.
 _NEXT_PRIORITY = """
@@ -65,6 +70,11 @@ WHERE id = :id RETURNING {_RETURNING}
 _RUNNING = """
 SELECT count(*) FROM fronta_tasks INDEXED BY fronta_tasks_running_key_idx
 WHERE state = 'running' AND type IN (SELECT name FROM fronta_task_types WHERE limit_name = ?)
+"""
+_RUNNING_BY_KEY = """
+SELECT limit_key, count(*) FROM fronta_tasks INDEXED BY fronta_tasks_running_key_idx
+WHERE state = 'running' AND type IN (SELECT name FROM fronta_task_types WHERE limit_name = ?)
+GROUP BY limit_key
 """
 _PARK = """
 UPDATE fronta_tasks SET parked = 1 WHERE id IN (
@@ -132,6 +142,12 @@ class Limit:
             return math.inf
         return max(0, math.floor(min(self.burst, (now - self.empty_at) / self.interval_s)))
 
+    def next_start_s(self, now: float) -> float | None:
+        """Seconds until the rate permits a start, or below zero the time since then."""
+        if self.rate is None:
+            return None  # the bucket of a new limit was never empty
+        return max(self.updated_at, self.empty_at + self.interval_s) - now
+
     def free_slots(self, db: sqlite3.Connection) -> float:
         """Tasks that may run in addition. It is below zero after the limit was lowered."""
         return math.inf if self.running is None else self.running - running(db, self.name)
@@ -153,6 +169,10 @@ def running(db: sqlite3.Connection, limit: str, key: str | None = None) -> int:
     if key is None:
         return int(db.execute(_RUNNING, (limit,)).fetchone()[0])
     return int(db.execute(_RUNNING + " AND limit_key = ?", (limit, key)).fetchone()[0])
+
+
+def running_by_key(db: sqlite3.Connection, limit: str) -> dict[str | None, int]:
+    return dict(db.execute(_RUNNING_BY_KEY, (limit,)))
 
 
 def _types_of(db: sqlite3.Connection, limit: str) -> list[str]:

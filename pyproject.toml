@@ -26,7 +26,16 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "jsonschema[format-nongpl]>=4.20,<5",  # validate the published serialization schema of results
+    "jsonschema>=4.20,<5",               # inputs and results against the schema of the task type
+    # The formats of `jsonschema`, one package for each, in place of its extra `format-nongpl`: that
+    # one also has `rfc3987-syntax` (`iri`), whose import needs 2 s.
+    "fqdn>=1.5.1,<2",                    # hostname
+    "idna>=3.7,<4",                      # idn-hostname; 3.7: a long name cannot use up the CPU
+    "isoduration>=20.11",                # duration
+    "jsonpointer>=2.0,<4",               # json-pointer
+    "rfc3339-validator>=0.1.4,<1",       # date-time, time
+    "rfc3986-validator>=0.1.1,<1",       # uri, uri-reference
+    "uri-template>=1.2,<2",              # uri-template
     # Every floor is tested: CI runs the suite at `--resolution lowest-direct` with all extras and
     # these are the versions it installs. Ceilings exclude the next major of contracts we depend
     # on. `psycopg[binary]` gives an out-of-the-box install; an application that ships
@@ -45,12 +54,22 @@ Issues = "https://github.com/dreo/fronta/issues"
 Changelog = "https://github.com/dreo/fronta/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-# `fronta server` (REST + MCP + dashboard); workers and the SDK do not need it.
-server = [
+# The client, the worker and the CLI for the database need none of them. They repeat the packages of
+# `server`: deptry takes `fronta[server]` for an unused dependency.
+server = [                               # `fronta server`: REST and the dashboard
     "fastapi>=0.110,<1",                 # lifespan= and Annotated dependencies
-    "mcp>=2.2,<3",                       # 2.2: StreamableHTTP advisory fixes; streamable_http_app(max_request_body_size=)
-    "uvicorn>=0.31.1,<1",                  # timeout_graceful_shutdown=
+    "uvicorn>=0.31.1,<1",                # timeout_graceful_shutdown=
 ]
+dashboard = [                            # the same as `server`: the page has no package of its own
+    "fastapi>=0.110,<1",
+    "uvicorn>=0.31.1,<1",
+]
+mcp = [                                  # `server` with /mcp
+    "fastapi>=0.110,<1",
+    "mcp>=2.2,<3",                       # 2.2: StreamableHTTP advisory fixes; streamable_http_app(max_request_body_size=)
+    "uvicorn>=0.31.1,<1",
+]
+bubblewrap = []                          # process tasks: `bwrap` comes from the Linux distribution
 
 [project.scripts]
 fronta = "fronta.cli:main"
@@ -105,7 +124,7 @@ root_package = "fronta"
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Layers: cli > server | worker > executors > client : definitions > sandbox > postgres | sqlite > hints | sqlite_queue > silence | sqlite_file > store | codec > model | config > errors | cleanup"
+name = "Layers: cli > server | worker > executors > client : definitions > sandbox > proxy | cgroup > postgres | sqlite > hints | sqlite_queue > silence | sqlite_file > store | codec > model | config > errors | cleanup"
 type = "layers"
 layers = [
     "fronta.cli",
@@ -113,6 +132,7 @@ layers = [
     "fronta.executors",
     "fronta.client : fronta.definitions",  # each names the other in its types
     "fronta.sandbox",
+    "fronta.proxy | fronta.cgroup",
     "fronta.postgres | fronta.sqlite",
     "fronta.hints | fronta.sqlite_queue",
     "fronta.silence | fronta.sqlite_file",
@@ -141,6 +161,8 @@ source_modules = [
     "fronta.sqlite",
     "fronta.sqlite_queue",
     "fronta.sqlite_file",
+    "fronta.proxy",
+    "fronta.cgroup",
     "fronta.store",
     "fronta.codec",
     "fronta.model",
@@ -150,6 +172,43 @@ source_modules = [
 ]
 forbidden_modules = ["psycopg", "psycopg_pool"]
 allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "Only the server knows the packages of the extra `server`"
+type = "forbidden"
+source_modules = [
+    "fronta.cli",
+    "fronta.worker",
+    "fronta.executors",
+    "fronta.client",
+    "fronta.definitions",
+    "fronta.sandbox",
+    "fronta.postgres",
+    "fronta.hints",
+    "fronta.silence",
+    "fronta.store",
+    "fronta.codec",
+    "fronta.model",
+    "fronta.config",
+    "fronta.errors",
+    "fronta.cleanup",
+]
+forbidden_modules = ["fastapi", "starlette", "uvicorn", "mcp"]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "The server works without the extra `mcp`"
+type = "forbidden"
+source_modules = ["fronta.server.app", "fronta.server.api", "fronta.server.service"]
+forbidden_modules = ["mcp"]
+allow_indirect_imports = true
+
+[tool.deptry.per_rule_ignores]
+# `jsonschema` imports them, each for one format, and drops the check without a word if one is missing.
+DEP002 = [
+    "fqdn", "idna", "isoduration", "jsonpointer", "rfc3339-validator", "rfc3986-validator",
+    "uri-template",
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

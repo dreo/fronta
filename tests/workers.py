@@ -137,6 +137,18 @@ hostile_proc = process_task(
 long_proc = process_task("long_proc", ["/bin/sh", "-c", "sleep 600"], input=In)
 
 
+class Program(BaseModel):
+    code: str
+
+
+limited_program = process_task(
+    "limited_program",
+    ["/usr/bin/python3", "-c", "import json, sys; exec(json.load(sys.stdin)['code'])"],
+    input=Program,
+    sandbox=Sandbox(memory=128 << 20, max_pids=20, cpu_seconds=2),
+)
+
+
 @contextlib.asynccontextmanager
 async def lifespan(worker: Worker[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
     del worker

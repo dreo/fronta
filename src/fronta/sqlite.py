@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import shutil
 import sqlite3
 import sys
@@ -27,6 +28,7 @@ from fronta.model import (
     Executor,
     Hint,
     LimitRow,
+    PauseRow,
     Published,
     Reason,
     State,
@@ -74,9 +76,6 @@ _LISTEN_RETRY_S = 1.0
 _OPEN_TRANSACTIONS = 2
 _UNPARK_KEYS = 100
 """In one transaction: the other writers wait for it."""
-
-_LAST_TIME = datetime(9999, 12, 31, tzinfo=UTC).timestamp()
-"""A float cannot hold the last microseconds of `datetime.max`: they would be in the year 10000."""
 
 _SUMMARY_COLUMNS = list(TaskSummary.__dataclass_fields__)
 _TASK_TYPE_COLUMNS = list(TaskTypeRow.__dataclass_fields__)
@@ -358,21 +357,25 @@ class SqliteStore:
     async def enqueue(self, tx: Handle | Bound, task: NewTask, *, notify: bool) -> int:
         del notify  # the workers see each commit of the file
         values = {
-            "type": task.type,
-            "priority": task.priority,
+            **_shared_values(task),
             "key": task.key,
             "limit_key": task.limit_key,
             "input": task.input_json,
-            "max_attempts": 1 + task.retries,
-            "run_at": None if task.run_at is None else min(task.run_at.timestamp(), _LAST_TIME),
-            "metadata": task.metadata_json,
-            "now": time.time(),
         }
-        if isinstance(tx, Bound):
-            row = await tx.insert(queue.ENQUEUE, values)
-        else:
-            row = await tx.write(lambda db: db.execute(queue.ENQUEUE, values).fetchone())
-        return int(row[0])
+        [(task_id, _)] = await _insert(tx, queue.ENQUEUE, values)
+        return int(task_id)
+
+    async def enqueue_many(
+        self, tx: Handle | Bound, tasks: list[NewTask], *, notify: bool
+    ) -> list[int]:
+        """`tasks` differ only in input, key and limit key."""
+        del notify
+        if not tasks:
+            return []
+        texts = await asyncio.to_thread(_json_list, tasks)  # a large call: not on the event loop
+        values = {**_shared_values(tasks[0]), "tasks": texts}
+        rows = await _insert(tx, queue.ENQUEUE_MANY, values)
+        return await asyncio.to_thread(_ids, tasks, rows)
 
     async def claim(  # noqa: PLR0913  # every argument is a distinct input of the claim
         self,
@@ -592,14 +595,17 @@ class SqliteStore:
         )
 
     async def limits(self, tx: Handle) -> list[LimitRow]:
-        query = "SELECT * FROM fronta_limits ORDER BY name"
+        return await tx.read(_limits)
+
+    async def pauses(self, tx: Handle) -> list[PauseRow]:
+        query = "SELECT kind, name, created_at FROM fronta_pauses ORDER BY kind, name"
         return [
-            LimitRow(
-                name, rate, timedelta(seconds=per_s), burst, running, per_key, _time(updated_at)
+            PauseRow(
+                task=name if kind == "task" else None,
+                tag=name if kind == "tag" else None,
+                created_at=_time(created_at),
             )
-            for name, rate, per_s, burst, running, per_key, _, updated_at in await tx.read(
-                lambda db: db.execute(query).fetchall()
-            )
+            for kind, name, created_at in await tx.read(lambda db: db.execute(query).fetchall())
         ]
 
     async def unpark_unlimited(self, tx: Handle) -> dict[str, int]:
@@ -651,6 +657,40 @@ class SqliteStore:
         self.feed()
 
     next_events = wait_for_events = ack = rollback = unregister = register
+
+
+def _shared_values(task: NewTask) -> dict[str, Any]:
+    """What the tasks of one `enqueue_many` have in common."""
+    return {
+        "type": task.type,
+        "priority": task.priority,
+        "max_attempts": 1 + task.retries,
+        "run_at": None if task.run_at is None else task.run_at.timestamp(),
+        "metadata": task.metadata_json,
+        "now": time.time(),
+    }
+
+
+async def _insert(tx: Handle | Bound, sql: str, values: dict[str, Any]) -> list[Any]:
+    if isinstance(tx, Bound):
+        return await tx.insert(sql, values)
+    return await tx.write(lambda db: db.execute(sql, values).fetchall())
+
+
+def _json_list(tasks: list[NewTask]) -> str:
+    """The input is JSON in a string: so it arrives unchanged, as that of `enqueue`."""
+    texts = (
+        json.dumps([task.key, task.limit_key, task.input_json], ensure_ascii=False)
+        for task in tasks
+    )
+    return f"[{','.join(texts)}]"
+
+
+def _ids(tasks: list[NewTask], rows: list[tuple[int, bytes | None]]) -> list[int]:
+    """The ids in the order of `tasks`. That of RETURNING is not specified."""
+    of_key = {key: task_id for task_id, key in rows if key is not None}
+    without_key = iter(sorted(task_id for task_id, key in rows if key is None))
+    return [next(without_key) if task.key is None else of_key[task.key.encode()] for task in tasks]
 
 
 def _is_paused(db: sqlite3.Connection, task_type: str, tags: Iterable[str]) -> bool:
@@ -750,6 +790,38 @@ def _unpark(keys: list[tuple[str, str]], db: sqlite3.Connection) -> dict[str, in
     return queue.unpark(db, {(limit_of[name], key) for name, key in keys if name in limit_of})
 
 
+def _limits(db: sqlite3.Connection) -> list[LimitRow]:
+    now, rows = time.time(), []
+    types: dict[str, list[str]] = {
+        name: [] for (name,) in db.execute("SELECT name FROM fronta_limits")
+    }
+    for name, limit in db.execute("SELECT name, limit_name FROM fronta_task_types ORDER BY name"):
+        if limit is not None:
+            types.setdefault(limit, []).append(name)
+    for name in sorted(types):
+        found = queue.get_limit(db, name)
+        limit = found or queue.Limit(name, None, 1, None, None, None, 0, 0)
+        running = queue.running_by_key(db, name)
+        most = math.inf if limit.running_per_key is None else limit.running_per_key
+        rows.append(
+            LimitRow(
+                name=name,
+                rate=limit.rate,
+                per=timedelta(seconds=limit.per_s),
+                burst=limit.burst,
+                running=limit.running,
+                running_per_key=limit.running_per_key,
+                updated_at=None if found is None else _time(limit.updated_at),
+                is_set=found is not None,
+                types=types[name],
+                running_now=sum(running.values()),
+                full_keys=sum(n >= most for key, n in running.items() if key is not None),
+                next_start_s=limit.next_start_s(now),
+            )
+        )
+    return rows
+
+
 def _stats(db: sqlite3.Connection) -> dict[str, Any]:
     now = time.time()
     types = []
@@ -764,8 +836,9 @@ def _stats(db: sqlite3.Connection) -> dict[str, Any]:
             " WHERE type = :type AND state = 'queued'",
             {"type": name, "now": now},
         ).fetchone()
-        (running,) = db.execute(
-            "SELECT count(*) FROM fronta_tasks INDEXED BY fronta_tasks_type_state_idx"
+        running, lease_until = db.execute(
+            "SELECT count(*), min(lease_until)"
+            " FROM fronta_tasks INDEXED BY fronta_tasks_type_state_idx"
             " WHERE type = ? AND state = 'running'",
             (name,),
         ).fetchone()
@@ -780,6 +853,7 @@ def _stats(db: sqlite3.Connection) -> dict[str, Any]:
                 "queued_parked": parked,
                 "running": running,
                 "oldest_due_age_s": now - oldest if due else None,
+                "lease_ended_s": now - lease_until if running and lease_until < now else None,
             }
         )
     return {"types": types, "subscriptions": []}

@@ -39,6 +39,9 @@ type Run[T] = Callable[[sqlite3.Connection], T]
 _OLDEST_SQLITE = (3, 37)
 """The first release with STRICT tables."""
 
+_CACHE_KIB = 16 * 1024
+"""At most, for each connection. With the 2 MiB of SQLite, many keys in one call need 40% more."""
+
 _BATCH_JOBS = 256
 _BATCH_HOLD_S = 0.02
 """What shares one commit. The other processes wait for the lock during this time."""
@@ -148,6 +151,7 @@ class File(NamedTuple):
                     msg = f"{self.path}: its file system does not support the WAL mode of SQLite"
                     raise ConfigurationError(msg)
                 db.execute(f"PRAGMA synchronous={self.synchronous}")
+                db.execute(f"PRAGMA cache_size=-{_CACHE_KIB}")
             except BaseException:
                 db.close()
                 raise
@@ -419,7 +423,7 @@ class Bound:
         cursor = await _awaited(self._conn.execute(sql, params))
         return Rows(cursor) if isinstance(cursor, sqlite3.Cursor) else cursor
 
-    async def insert(self, sql: str, params: Params) -> Any:  # noqa: ANN401  # the row of RETURNING
+    async def insert(self, sql: str, params: Params) -> list[Any]:
         """One statement of Fronta in the transaction of the application."""
         if not self._conn.in_transaction:
             # In the default mode of `sqlite3`, the first write opens the transaction. If it stays
@@ -435,7 +439,7 @@ class Bound:
         try:
             cursor.row_factory = None  # not the one of the application
             await _awaited(cursor.execute(sql, params))
-            return await _awaited(cursor.fetchone())
+            return list(await _awaited(cursor.fetchall()))
         finally:
             await _awaited(cursor.close())
 

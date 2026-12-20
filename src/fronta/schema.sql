@@ -121,6 +121,24 @@ CREATE INDEX IF NOT EXISTS tasks_type_state_idx ON fronta.tasks (type, state, id
 CREATE INDEX IF NOT EXISTS tasks_state_idx ON fronta.tasks (state, id) WHERE state <> 'succeeded';
 CREATE INDEX IF NOT EXISTS tasks_key_idx ON fronta.tasks (key, id) WHERE key IS NOT NULL;  -- list by key over history
 
+-- The active task of a key. An insert that met the key can come here after its task ended: then the
+-- last one that ended, and an error if that one is deleted. VOLATILE: each query sees what is committed
+-- now, also inside a statement that began earlier.
+CREATE OR REPLACE FUNCTION fronta.key_owner(p_type text, p_key text) RETURNS bigint
+LANGUAGE plpgsql VOLATILE AS $fronta$
+DECLARE
+    v_id bigint;
+BEGIN
+    SELECT id INTO v_id FROM fronta.tasks
+    WHERE type = p_type AND key = p_key AND state IN ('queued', 'running');
+    IF NOT FOUND THEN                        -- rare, and it reads the whole history of the key
+        SELECT id INTO STRICT v_id FROM fronta.tasks
+        WHERE type = p_type AND key = p_key ORDER BY finished_at DESC LIMIT 1;  -- NULL: active, first
+    END IF;
+    RETURN v_id;
+END
+$fronta$;
+
 CREATE TABLE IF NOT EXISTS fronta.subscriptions (
     name text PRIMARY KEY CHECK (octet_length(name) BETWEEN 1 AND 255),
     states text[] NOT NULL DEFAULT '{succeeded,failed,cancelled}'

@@ -9,7 +9,8 @@ security model. Pre-1.0, minor versions may change any of it; see the [changelog
 - Python client (enqueue, transactions, task lookup, cancel, durable event subscriptions, limits,
   pause/resume, requeue, stats),
   asyncio and sandboxed-process executors, PostgreSQL queue, `fronta worker`, `fronta server`
-  (REST + MCP + dashboard), `fronta db`, `fronta limit`, `fronta pause` and `fronta resume`.
+  (REST + MCP + dashboard), `fronta db`, `fronta stats`, `fronta task`, `fronta limit`, `fronta pause`
+  and `fronta resume`.
 - Hosts: Linux and macOS for the client, the server and asyncio-only workers; Linux for workers
   containing process tasks.
 - Backward compatibility with older Fronta releases or schemas is not supported, and there is no
@@ -115,6 +116,10 @@ checks the stored JSON against the published output schema, including when a han
 mutated model instance. Without a declared output, any JSON value is accepted: object, array,
 string, finite number, boolean, null.
 
+The schema checks have all formats of JSON Schema (`date-time`, `duration`, `uri`, `uuid` ...) except
+`iri` and `iri-reference`: no type of Pydantic has them, and their package needs 2 s of CPU for its
+import. Install `rfc3987-syntax` if a schema of yours has one of them and needs the check.
+
 `InputValidationError` (stored input does not match the model at claim) and
 `ResultSerializationError` (non-JSON, schema-invalid, over-cap or unstorable result: NUL
 characters and lone surrogates cannot live in JSONB; circular references and nesting beyond 200
@@ -135,13 +140,38 @@ over-cap `progress()` raises in the task, and error metadata is truncated.
 limit_key=None, metadata=None) -> int` commits the task and returns its id (a monotonic
 bigint). `input` is the input model or a mapping that the model accepts. `retries` is 0 to 2147483646
 ([retries](#retries-and-reasons)); `priority` is a 32-bit integer; names are 1..255 and keys 1..1024
-UTF-8 bytes without NUL or lone surrogates; `run_at` must be timezone-aware. An invalid argument raises `InvalidInput`
+UTF-8 bytes without NUL or lone surrogates; `run_at` must be timezone-aware and between the second day of the year 1 and the last day of the year 9999 (UTC). An invalid argument raises `InvalidInput`
 (also a `ValueError`) before anything is written; the server answers 422 and MCP a tool error.
 
 `key` deduplicates: while a queued or running task of the same type has the key, `enqueue`
 returns its id and never mutates it (a partial unique index enforces this; if the conflicting
 row finishes between the conflict and the lookup, the insert is retried). Once that task has
 finished, the same key enqueues a new one. It is not permanent idempotency.
+
+`await client.enqueue_many(task, inputs, *, ...) -> list[int]` adds one task for each input in one commit,
+all or none, with the same options. It returns the ids in the order of the inputs, and tasks of one
+priority start in this order.
+
+- `key` and `limit_key` are one value for all tasks, or a sequence with one value (or `None`) for each
+  input. An input whose key belongs to an active task gets the id of that task, and so does an input
+  whose key came before in the same call: one key gives one id.
+- The id of a taken key belongs to a task that was active at some moment of the call. That task can
+  have finished when the call returns. `enqueue` promises the same: it inserts again only if the task
+  finishes before its lookup, which `enqueue_many` does not do.
+- A wrong input raises `InvalidInput` or `PayloadTooLarge` with its position, for example `inputs[17]: ...`,
+  before anything is written.
+- One call takes up to 256 MiB of inputs (UTF-8 bytes of their JSON, which the client holds in memory)
+  and any number of them. Fronta cuts it into statements of 1,000 tasks or 4 MiB. For more, use several
+  calls in one `client.transaction()`.
+- A call that fails adds nothing. To go on in the same transaction after an error, put the call in a
+  [savepoint](#transactions) of your own: after a call of one statement, PostgreSQL refuses all
+  further statements, as after a failed `enqueue`. Only a call of several statements has a savepoint
+  inside.
+- Calls with the same keys do not deadlock, whatever the order of their inputs: one waits until the
+  other has committed. Transactions with several calls can deadlock if they use the same keys in a
+  different order; PostgreSQL then ends one of them with an error.
+- A role of your application that uses it through `bind()` needs `USAGE` on the sequence
+  `fronta.tasks_id_seq`, in addition to its rights on the tables.
 
 `metadata` is optional JSON stored on the row and exposed as `ctx.metadata`; it shares the
 progress cap and is not inherited by children.
@@ -159,7 +189,7 @@ same worker accepts wakes it directly.
 | `client.bind(conn)` | the application | of the application | NOTIFY in the transaction, so it arrives with the commit and not after a rollback |
 | `batch` of a [feed](#event-feed) | `batch.ack()` | of the feed | after the commit |
 
-Each gives an object with `enqueue(task, input, ...)`, the same options as `client.enqueue`, and
+Each gives an object with `enqueue` and `enqueue_many`, with the same options as on the client, and
 with `conn`, the psycopg connection for your own SQL. Use it only until its block ends. In a
 `transaction()` or a batch, do not commit or roll back `conn` yourself.
 
@@ -229,7 +259,7 @@ a success and after a `requeue`.
 | progress | token | running | progress stored |
 | the handler returns | token | succeeded | result, `finished_at`, no reason |
 | `error`: an exception, a non-zero exit, a sandbox that cannot start | token | queued if `attempt < max_attempts` else failed; cancelled if cancel pending | error, `run_at = now + backoff` |
-| `timeout`: longer than `attempt_timeout_s` | token | as `error` | as `error` |
+| `timeout`: longer than `attempt_timeout_s`, or `max_seconds` of a sandbox | token | as `error` | as `error` |
 | `non_retryable`, `invalid_input`, `invalid_result` | token | failed | error |
 | `shutdown`: still running after the grace period | token | queued if `attempt < max_attempts` else failed; cancelled if cancel pending | error, `run_at = now` |
 | `worker_lost`: lease expired, found by a reaper | running, lease expired | as `shutdown` | as `shutdown` |
@@ -246,7 +276,8 @@ heartbeat, progress, a running cancellation request, pause/resume and purge do n
 
 - **Claim order** is best-effort among unlocked eligible rows: priority desc, `run_at` asc, id
   asc. A task that its limit does not permit now is skipped and does not block the tasks behind it.
-  Between task types that different workers claim at the same moment, the order is approximate.
+  A claim locks at most as many limits as it wants tasks, those with the best tasks first, so the order
+  between tasks of different limits is approximate.
 - **Dispatch:** each claim takes up to the worker's free slots and 256 rows, bounded by 512 KiB
   of stored input (`pg_column_size`); the first candidate is always admitted. The worker renews the
   leases of a claim whose answer took long. The last decision comes in the same step of the event
@@ -349,12 +380,17 @@ await client.set_limit(name, *, rate=None, per=timedelta(seconds=1), burst=None,
   operator has changed.
 - A change is exact from the return of the call: it waits for the claims that use the old numbers. After
   a lower `running`, nothing starts until enough tasks have ended; running tasks are not stopped.
-- `await client.limits()` returns all limits: `name`, `rate`, `per`, `burst`, `running`,
-  `running_per_key`, `updated_at`.
+- `await client.limits()` returns all limits, also those that task types name and nobody has set
+  (`is_set` is false, the numbers are null): `name`, `rate`, `per`, `burst`, `running`,
+  `running_per_key`, `updated_at`, `types` that name it, and the use now: `running_now`, `full_keys`
+  (keys with `running_per_key` running tasks) and `next_start_s`. If `next_start_s` is above zero, the
+  rate permits the next start after this time. Below zero, it has permitted one for this time.
 - A task type has the limit of its last publication, also in workers that know an older definition.
 - `running` and `running_per_key` count valid leases, not live processes: a worker that stalled for
   longer than its lease can still execute until its next token check. `rate` counts claims, also those
-  of retries; a claimed task whose handler never started gives its start back.
+  of retries. A claimed task whose handler never started gives its start back, without the time since
+  its claim: at 50 per second, after 20 ms there is nothing left to give back. After a `set_limit`
+  it gives nothing back.
 - A handler begins some milliseconds after its claim. So a service can see a few calls more than the
   rate permits: at 300 per second up to 8, at 50 at most one. If it counts strictly, use a lower rate.
 - A worker learns by polling that the rate permits the next task, so a start can be up to
@@ -366,6 +402,7 @@ a task of this type, or of any type with this tag. This includes a type that a w
 Running tasks continue. `resume(task=...)` or `resume(tag=...)` ends one pause; a type runs again when
 neither its name nor one of its tags is paused. A name that no published type has is accepted, with a
 warning in the log. `fronta pause --tag external` and `fronta resume` do the same and print the paused types.
+`stats()` and `fronta stats` show all pauses.
 
 A queued task says why it waits, in `waiting` of `get_task`, and `stats()` says it for each type:
 
@@ -389,10 +426,11 @@ How it works:
   run beside it. To start many short tasks under one limit, use workers with a high
   `FRONTA_CONCURRENCY`: one claim starts up to 256 tasks.
 - When a key has no free slot, a claim takes the waiting tasks of the key out of the queue index (column
-  `parked`), at most 1,000 in one claim. The end of a task returns as many tasks as the key has free
-  slots. So 100,000 waiting tasks of one customer cost the claims nothing. Each such task is
-  written two times more, and with many types on one limit per key, more tasks than one return for each
-  end: 5 types cost 5 kB of WAL for each task, 20 types 16 kB.
+  `parked`), at most 1,000 in one claim; then the claim ends, and the worker looks again. The end of a
+  task returns the next waiting task of the key, one for each type of the limit. So 100,000 waiting
+  tasks of one customer cost the claims nothing. Each such task is written two times more, and with many
+  types on one limit per key, more tasks than one return for each end: 5 types cost 6 kB of WAL for each
+  task, 20 types 19 kB.
 - The reaper repairs what a completion cannot see, for example a limit that was changed with SQL. It logs
   the number of returned tasks; normally there is nothing to return.
 - A claim reads one index range for each priority that a type uses. Up to 10 cost nothing; 1,000 make a
@@ -413,9 +451,14 @@ How it works:
   `TaskNotFound`; other states or an active dedupe-key conflict raise `NotRequeueable`.
 - `await client.stats()` returns `types` (`type`, `tags`, `limit`, `waiting`, `queued_due`,
   `queued_scheduled`, `queued_parked` (a part of `queued_due`: their key has no free slot), `running`,
-  `oldest_due_age_s`) and `subscriptions` (`name`, `backlog`, `oldest_event_age_s`,
-  `backfill_pending`). Empty ages are null. These scan active tasks and unacknowledged events;
-  cost grows with both backlogs.
+  `oldest_due_age_s`, `lease_ended_s`), `pauses` (`task` or `tag`, `created_at`) and
+  `subscriptions` (`name`, `backlog`, `oldest_event_age_s`, `backfill_pending`). Empty ages are null.
+  `lease_ended_s` is the age of the oldest lease that ended while its task was running: every worker
+  looks for such tasks, so if it grows over a minute, no worker runs. These scan active tasks and
+  unacknowledged events; cost grows with both backlogs.
+- The CLI does the same for an operator: `fronta stats`, `fronta task list --state failed`, `fronta task
+  get ID`, `fronta limit list`. It never prints the token of an attempt, and shows control characters in
+  the data of a task as `�`.
 
 ## Event feed
 
@@ -537,45 +580,149 @@ retention expiry, poison batches or bugs.
 
 ## Sandboxed processes
 
-- **Trust:** the application chooses the executable; only its JSON input comes from outside,
-  and that input may be hostile. The sandbox contains hostile input, not hostile executables: a
-  malicious binary can still burn CPU and memory within its rlimits, and the kernel attack
-  surface of unprivileged user namespaces is the host's to manage (seccomp/AppArmor policies,
-  kernel updates).
-- **Contract:** the input model as JSON on stdin; cwd `/work`, a private writable tmpfs;
+```python
+fronta.Sandbox(
+    network=None,  # or ["api.example.com:443", "*.example.org:443"], or "full"
+    max_seconds=None,  # replaces FRONTA_ATTEMPT_TIMEOUT_S for this process; shorter or longer
+    cpu_seconds=3600,  # None: no limit; the same for memory and max_pids
+    memory=2 << 30,  # bytes
+    max_pids=256,  # processes and threads
+    files=(...),  # host paths that the program can read; default: the system paths
+    env={},  # more environment variables
+    disk=256 << 20,  # bytes, for each of /work, /tmp and /dev/shm
+    max_output=256 << 10,  # bytes kept, for each of stdout and stderr
+)
+```
+
+- **Contract:** the input model as JSON on stdin; cwd `/work`, private and writable;
   `FRONTA_TASK_ID`, `FRONTA_ATTEMPT`, `FRONTA_WORKER_ID` and `FRONTA_SANDBOX_ID` in the
   environment. The result is `{"exit_code", "stdout", "stderr", "truncated"}`; streams are
   drained up to the cap and the rest discarded (`truncated` set); invalid UTF-8 and NUL become
   U+FFFD. Exit code 0 succeeds; anything else is a failed attempt with the same object as error
-  metadata. Process tasks cannot signal a non-retryable failure.
-- **Boundary:** new user, PID, mount, network and IPC namespaces; nested user namespaces
-  disabled. Filesystem: only the read-only binds declared on the definition (default: the
-  minimal system paths needed to execute a binary), a size-bounded tmpfs `/tmp` and the tmpfs
-  workdir `/work`; nothing is written to the host. Environment cleared except PATH, HOME, LANG,
-  `FRONTA_*` and the definition's explicit `env` (which may not set `FRONTA_*`). Only stdio is
-  inherited. Network: none (isolated loopback only).
+  metadata. Its `message` also says what the sandbox refused or stopped:
+  `exit code 137; it needed more memory than memory=134217728 bytes`. If the program succeeds in
+  spite of a refusal, the worker logs it. Process tasks cannot signal a non-retryable failure.
 - **Stopping:** SIGTERM to every process of the sandbox, found by its `FRONTA_SANDBOX_ID`
   marker (so `setsid` descendants are reached too) from a thread bounded by the kill timeout,
-  then SIGKILL to the sandbox after the grace period, or at once when the lease is lost. Every signal goes through a pidfd opened
-  before the marker is re-verified, so a recycled pid never receives a Fronta signal. Sandboxes
-  die with the worker (`--die-with-parent`); one orphaned in bubblewrap's few-millisecond arming
-  window is killed by the next worker with process tasks that starts on the host (at start and
-  on the reaper interval).
-- **Limits per definition:** CPU time and memory (per-process rlimits,
-  best effort), PIDs (`RLIMIT_NPROC` inside the sandbox's user namespace, sandbox-wide), tmpfs
-  size (`/work` and `/tmp` each, 256 MiB default), output size per stream (256 KiB default).
-  There is no aggregate CPU or memory limit. The wall-clock limit is the attempt timeout of the
-  worker.
-- **Backend:** bubblewrap (`bwrap`, packaged and unprivileged) with `prlimit` from util-linux
-  applying the rlimits inside the sandbox. Hosts need unprivileged user namespaces; containers
-  need explicit seccomp/AppArmor allowances. A worker with process tasks runs a startup probe
-  per distinct sandbox configuration and fails closed if the sandbox does not work.
+  then SIGKILL to the sandbox after the grace period, or at once when the lease is lost. So a program
+  that ignores SIGTERM runs for at most `max_seconds` plus `FRONTA_GRACE_S`. Every signal goes
+  through a pidfd opened before the marker is re-verified, so a recycled pid never receives a Fronta
+  signal. Sandboxes die with the worker (`--die-with-parent`); one orphaned in bubblewrap's
+  few-millisecond arming window is killed by the next worker with process tasks that starts on the
+  host (at start and on the reaper interval).
+- **Backend:** bubblewrap (`bwrap` from the Linux distribution). Hosts need unprivileged user
+  namespaces; containers need explicit seccomp/AppArmor allowances. A worker with process tasks tries
+  each distinct sandbox at its start and refuses to run if one does not work. The program starts
+  only when all limits and the proxy are in place.
+
+### Threat model
+
+The program may be hostile: its input can have taken it over, or it runs code that a model wrote. It
+must not reach a host that is not on the list, a private or local address, the database, or the
+files, environment and secrets of the worker, and it must not use more than its limits. The
+application that defines the task is trusted, and so is the kernel.
+
+- **Namespaces:** user, PID, mount, network, IPC and UTS; no nested user namespaces, no capabilities.
+- **Files:** only `files`, read-only. A default path that the host does not have is left out; a
+  path of yours must exist, and cannot be below `/work`, `/tmp`, `/dev` or `/proc`. `/work`, `/tmp`
+  and `/dev/shm` are in memory and limited; the rest is read-only. Nothing is written to the host.
+- **Environment:** PATH, HOME, LANG, `FRONTA_*`, the proxy variables and `env` (which may not set
+  `FRONTA_*`). The values of `env` do not show in the process list of the host. The only open
+  descriptors are stdin, stdout and stderr.
+- **System calls (x86-64 and ARM64):** sockets only of the families UNIX, INET, INET6 and NETLINK,
+  which a network namespace isolates; no `io_uring`, no kernel keyring, no 32-bit programs. Without
+  this filter a program could reach the hypervisor or services of the host through `AF_VSOCK` and
+  read keys from the session keyring of the worker.
+
+### Network list
+
+With a list, the sandbox keeps its own empty network. The worker serves an HTTP proxy (`CONNECT` and
+plain HTTP) on `127.0.0.1:3128` inside it and sets `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, in
+upper and lower case. A program that ignores these variables has no network; Node.js needs
+`env={"NODE_USE_ENV_PROXY": "1"}`. The public CA certificates of the host are readable.
+
+- Plain HTTP ends the connection after each answer. `ws://` works only in clients that open a tunnel
+  with `CONNECT` for it, as all do for `wss://`.
+- An entry is a host and a port. `*.example.org:443` opens all names below `example.org`, not
+  `example.org` itself. Write names that are not ASCII in their `xn--` form.
+- The worker resolves the name, once for each connection, and connects to the address that it has
+  checked. Private, local, link-local, shared and multicast addresses and the addresses of the host
+  itself are refused.
+- To open a private address, list it literally: `10.0.0.5:8080`, `[fd00::5]:8080`. If the program
+  needs a name for it (HTTPS inside a company), list both the name and the address.
+- At most 64 name lookups run at once in a worker, at most 8 of them for one sandbox; the others wait.
+  After 30 s without an address the request is refused, and the error of the task says whether the
+  name server gave no answer or too many lookups wait for one. A lookup counts until the resolver of
+  the host gives up, also after the end of its sandbox.
+- The proxy takes at most 32 connections at once (more wait) and reads at most 2000 blocks of 64 KiB
+  in a second for each sandbox, so that a flood does not keep the worker busy.
+- `"full"` gives the network of the host without any filter: also its local services, its private
+  networks and its abstract UNIX sockets.
+
+### Limits of a sandbox
+
+| Limit | Worker with its own cgroup | Otherwise |
+|---|---|---|
+| `memory` | the whole sandbox, with its files in memory; no swap | the private memory of each process |
+| `cpu_seconds` | the whole sandbox | each process, rounded up to whole seconds |
+| `max_pids` | the whole sandbox | the whole sandbox, but no limit if the worker runs as root |
+| `disk` | the content of files; `memory` counts all of a file | only the content of files |
+| `max_output`, `max_seconds` | the whole sandbox | the whole sandbox |
+
+The worker says at its start which column applies. It needs a cgroup v2 with the controllers
+`memory` and `pids` that is delegated to it alone:
+
+```ini
+[Service]
+ExecStart=/opt/app/.venv/bin/fronta worker tasks:worker
+Delegate=yes
+```
+
+The worker moves itself into the child `fronta-worker` of this cgroup and makes one more child for
+each sandbox. To try it in a terminal: `systemd-run --user --scope -p Delegate=yes fronta worker ...`.
+
+Without a cgroup, a process that reaches `cpu_seconds` gets SIGXCPU (exit code 152); if it handles the
+signal, it gets SIGKILL one second later. A program can also end with the exit code 152 itself, so
+the error says only that it probably used too much CPU time.
+
+Without a cgroup, `memory` also counts memory that the program reserves as writable and does not
+use. Node.js with four or more worker threads needs a higher `memory`, or None, or a worker with its
+own cgroup; with the default it ends with `Failed to reserve virtual memory for CodeRange`. The error
+of the task cannot name this limit: the program itself reports that it gets no more memory.
+
+### What the sandbox does not do
+
+- **The kernel is shared.** A hole in the kernel opens the sandbox. For code of unknown strangers use
+  a virtual machine around the worker.
+- **A listed host gets what the program knows.** The proxy does not look into TLS. A host behind a
+  shared front (a CDN) can pass requests on to others, and a listed service that accepts uploads
+  accepts them from the program too. Do not give the program a secret that such a host may not have.
+- **Without a cgroup of its own, the limits are weak** against a hostile program: 256 processes may
+  each use `memory` and `cpu_seconds`, and shared memory (also `memfd` and System V) and stacks count
+  nowhere. Each file, also an empty one, takes about 1 KiB of the kernel that `disk` does not count:
+  millions of them take several GiB of the host.
+- **`files` opens what is there.** A program can connect to a UNIX socket below a path that you
+  list. Do not list a home directory, `/run` or a path with credentials.
+- **The worker shares its time.** A flood of output or connections takes a part of one core of the
+  worker, and up to 64 descriptors for each sandbox with a network list. There is no limit for disk
+  or network traffic over time.
+- The program can see the id of the worker, which has the host name in it, and the kernel version,
+  the CPUs and the total memory of the host.
 
 ## Server
 
-`fronta server` (needs `fronta[server]`) is one FastAPI application serving REST under
-`/api/v1`, MCP (streamable HTTP, official `mcp` SDK) at `/mcp` and a static dashboard at `/`.
-It needs only the database.
+`fronta server` is one FastAPI application serving REST under `/api/v1`, MCP (streamable HTTP, official
+`mcp` SDK) at `/mcp` and a static dashboard at `/`. It needs only the database, and these extras:
+
+| Install | For |
+|---|---|
+| `fronta` | the client, `fronta worker` and the other commands |
+| `fronta[server]` | `fronta server` with REST and the dashboard |
+| `fronta[dashboard]` | the same packages as `fronta[server]`: the dashboard is one page of the server |
+| `fronta[mcp]` | `fronta server` with REST, the dashboard and `/mcp` |
+| `fronta[bubblewrap]` | no Python package: process tasks need `bwrap` and `prlimit` of the [operating system](#sandboxed-processes) |
+
+Without an extra, the command or `/mcp` (404) says which one to install.
 
 | Operation | REST | MCP tool |
 |---|---|---|
@@ -584,27 +731,36 @@ It needs only the database.
 | get task | `GET /api/v1/tasks/{id}` | `get_task` |
 | list tasks | `GET /api/v1/tasks?type&state&key&before&limit` → `{items, next}` | `list_tasks` |
 | cancel | `POST /api/v1/tasks/{id}/cancel` → `{id, state}` | `cancel` |
-| pause / resume type | `POST /api/v1/task-types/{type}/pause` or `/resume` → `{paused}`; true after a resume: one of its tags is paused | `pause` / `resume` |
+| pause / resume | `POST /api/v1/pause` or `/resume` `{task}` or `{tag}` → `{paused_types}`: all types that are paused now | `pause` / `resume` |
 | requeue | `POST /api/v1/tasks/{id}/requeue` → `{id, state}` | `requeue` |
+| limits | `GET /api/v1/limits` | `limits` |
+| set a limit | `POST /api/v1/limits` `{name, rate?, per?, burst?, running?, running_per_key?}` → the limit | `set_limit` |
 | stats | `GET /api/v1/stats` | `stats` |
 
-Enqueue validates the input against the published JSON schema and the caps. List returns
+Names, values and rules are those of the [client](#operator-actions); `per` is in seconds. Enqueue validates the input against the published JSON schema and the caps. List returns
 summaries without the JSON columns, newest first, keyset-paginated by id (`before`). Errors: 401
-missing/invalid token, 404 unknown type or id, 409 not cancellable or not requeueable, 413 over
-the cap, 422 invalid input (schema mismatch, `priority` or `retries` outside their range, NUL or lone
-surrogates, an oversized key, a naive `run_at`, for REST also an unknown field). MCP reports the same cases as tool errors.
+missing/invalid token, 404 unknown type or id, or a pause of a name that no task type has, 409 not
+cancellable or not requeueable, 413 over the cap, 422 invalid input (schema mismatch, `priority` or
+`retries` outside their range, NUL or lone surrogates, an oversized key, a `run_at` that is not ISO 8601 text with a time zone, a wrong number
+of a limit, an unknown field or query parameter). MCP reports the same cases as tool errors.
 Request bodies over `payload_cap + progress_cap + 64 KiB` are refused with 413 before parsing.
 
 **Authentication:** `FRONTA_SERVER_TOKEN` is required; the server refuses to start without it,
 so a page in a browser on the same host cannot enqueue or cancel tasks with a cross-origin
 request. Every REST and MCP request needs `Authorization: Bearer <token>`. The dashboard HTML is
-public, asks for the token once and keeps it in the browser's local storage. The server is
+public and tells nothing about the system: it asks for the token, sends no request before, and keeps the
+token in the browser's local storage until "Sign out". The server is
 single-tenant, binds 127.0.0.1 by default and is meant for a trusted network or a reverse proxy
 that terminates TLS.
 
-**Dashboard:** task list with filters, task detail (input, result, reason, error, progress, attempts),
-cancel, task types and an enqueue form, hydrated with the vendored Alpine.js over the REST
-endpoints. Every control is labelled and keyboard-operable, and the page fits a 375 px viewport.
+**Dashboard:** the first view says if the system is healthy, and if not, what blocks: a limit that
+nobody has set, tasks that are due for more than a minute and no worker takes them, workers without a free
+place, no worker at all, a subscription whose events nobody takes. Pauses and the last failures are
+below. The other views show the tasks with filters, one task with why it waits or why its last attempt
+ended, all limits with their use, all pauses, and an enqueue form. An operator can set a limit, pause,
+resume and cancel. The address holds the view, so a link to a task works. It is one static page with the
+vendored Alpine.js over the REST endpoints. Every control is labelled and keyboard-operable, and the page
+fits a 375 px viewport.
 
 ### Reverse proxy
 
@@ -640,9 +796,9 @@ at startup. Durations are seconds and must be finite; caps are bytes.
 | `FRONTA_DSN` | — | PostgreSQL connection string or [SQLite address](#sqlite); required wherever Fronta opens its own connections |
 | `FRONTA_CONCURRENCY` | 10 | attempts a worker runs at once (both executors) |
 | `FRONTA_POOL_SIZE` | 4 | ordinary connections of a client, and the most that its open `transaction()` blocks use in addition; renewals have a reserved connection |
-| `FRONTA_CONNECT_TIMEOUT_S` / `FRONTA_STATEMENT_TIMEOUT_S` | 10 / 30 | connection/readiness and statement deadlines; an operation without any answer ends after the sum of both, so a connection that falls silent cannot hang a worker or a client; your own statements in `transaction()` and `bind()` have only the limit of the server |
+| `FRONTA_CONNECT_TIMEOUT_S` / `FRONTA_STATEMENT_TIMEOUT_S` | 10 / 30 | connection/readiness and statement deadlines; each answer of the database may take the sum of both, so a connection that falls silent cannot hang a worker or a client; your own statements in `transaction()` and `bind()` have only the limit of the server |
 | `FRONTA_LEASE_S` / `FRONTA_HEARTBEAT_S` | 30 / 10 | lease length and heartbeat interval (at most half the lease) |
-| `FRONTA_ATTEMPT_TIMEOUT_S` | 3600 | an attempt that takes longer is stopped |
+| `FRONTA_ATTEMPT_TIMEOUT_S` | 3600 | an attempt that takes longer is stopped; `Sandbox(max_seconds=)` replaces it for one process task |
 | `FRONTA_BACKOFF_S` | 1 | delay before the first retry after an error or a timeout, 0 to 3600; it doubles with each attempt, at most one hour |
 | `FRONTA_GRACE_S` | 30 | time a stopped attempt gets to end before it is killed (shutdown, cancel, timeout) |
 | `FRONTA_KILL_TIMEOUT_S` | 5 | each hard-stop/verification wait |
@@ -821,8 +977,8 @@ on the same device, and a host that swaps heavily cannot certify performance.
   retry; unencodable exception text is sanitized, so the outcome is always recorded.
 - Run workers under a supervisor: exit status 70 means a handler ignored cancellation or blocked
   the event loop for a lease, 71 that an essential background loop died.
-- On Linux, CPU time and memory rlimits are per process; the PID limit and the tmpfs bounds are
-  sandbox-wide.
+- The limits for memory and CPU time count for a whole sandbox only if the worker has its own
+  cgroup ([table](#limits-of-a-sandbox)).
 
 ## Performance
 
@@ -848,8 +1004,8 @@ seconds to flush, an immediate close discards them.
   the server never exposes them.
 - **Server.** Loopback bind and a mandatory bearer token by default; see [server](#server).
   Request bodies are capped before parsing.
-- **Sandbox.** Contains hostile input, not hostile executables; see
-  [sandboxed processes](#sandboxed-processes).
+- **Sandbox.** Holds a hostile program as far as the shared kernel does; see the
+  [threat model](#threat-model) and [what the sandbox does not do](#what-the-sandbox-does-not-do).
 - **Handlers.** asyncio handlers run in the worker process with the worker's privileges and
   database access; they are trusted code.
 

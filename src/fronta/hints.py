@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import psycopg
 
-from fronta.silence import AnswerLimit
+from fronta.silence import Connection
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -43,19 +43,16 @@ class Hints:
             if self._task is None or self._task.done():
                 self._task = asyncio.create_task(self._run(), name="fronta-hints")
 
-    async def _send(
-        self, conn: psycopg.AsyncConnection[Any], notices: list[tuple[str, str]]
-    ) -> None:
-        with AnswerLimit(conn, _SEND_LIMIT_S):
-            async with conn.transaction():
-                await conn.execute("SET LOCAL synchronous_commit = off")
-                await conn.execute(
-                    "SELECT pg_notify(c, CASE WHEN c='fronta_feed' THEN '' ELSE p END) "
-                    "FROM unnest(%s::text[], %s::text[]) AS n(c, p) "
-                    "WHERE c<>'fronta_feed' OR EXISTS (SELECT FROM fronta.subscriptions "
-                    "WHERE states && string_to_array(p, ','))",
-                    ([c for c, _ in notices], [p for _, p in notices]),
-                )
+    async def _send(self, conn: Connection, notices: list[tuple[str, str]]) -> None:
+        async with conn.transaction():
+            await conn.execute("SET LOCAL synchronous_commit = off")
+            await conn.execute(
+                "SELECT pg_notify(c, CASE WHEN c='fronta_feed' THEN '' ELSE p END) "
+                "FROM unnest(%s::text[], %s::text[]) AS n(c, p) "
+                "WHERE c<>'fronta_feed' OR EXISTS (SELECT FROM fronta.subscriptions "
+                "WHERE states && string_to_array(p, ','))",
+                ([c for c, _ in notices], [p for _, p in notices]),
+            )
 
     async def _run(self) -> None:
         conn = None
@@ -72,7 +69,8 @@ class Hints:
                     notices.append((CHANNELS["feed"], ",".join(states)))
                 try:
                     if conn is None:
-                        conn = await psycopg.AsyncConnection.connect(self.dsn, **self.kwargs)
+                        conn = await Connection.connect(self.dsn, **self.kwargs)
+                        conn.answer_limit_s = _SEND_LIMIT_S
                     await self._send(conn, notices)
                     delay = 0.1
                     if self._closing:

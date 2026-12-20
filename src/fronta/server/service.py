@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from jsonschema import Draft202012Validator
@@ -11,20 +12,33 @@ from jsonschema import Draft202012Validator
 from fronta import codec
 from fronta.client import encode_metadata
 from fronta.errors import InvalidInput, PayloadTooLarge, UnknownTaskType
-from fronta.model import JSON, NewTask
+from fronta.model import JSON, NewTask, period
 
 _VALIDATOR_CACHE_SIZE = 128
 """Compiled schema validators kept per fingerprint (a republish changes the fingerprint)."""
 
 if TYPE_CHECKING:
-    from datetime import datetime
-
     from fronta.client import Client
-    from fronta.model import State, TaskRow, TaskTypeRow
+    from fronta.model import LimitRow, State, TaskRow, TaskTypeRow
 
 
 def task_to_dict(row: TaskRow) -> dict[str, Any]:
     return {**asdict(row), "token": None}  # never expose the execution token
+
+
+def _limit_to_dict(row: LimitRow) -> dict[str, Any]:
+    return {**asdict(row), "per": row.per.total_seconds()}
+
+
+def parse_run_at(value: str | None) -> datetime | None:
+    """Only ISO 8601 text: a number could mean seconds or milliseconds."""
+    if value is None:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError as exc:
+        msg = f"run_at must be an ISO 8601 timestamp, got {value!r}"
+        raise InvalidInput(msg) from exc
 
 
 class Service:
@@ -54,11 +68,54 @@ class Service:
         async with self.client.store.short() as tx:
             return [asdict(row) for row in await self.client.store.get_task_types(tx)]
 
-    async def set_paused(self, task_type: str, paused: bool) -> dict[str, bool]:
-        """Answers with the state of the type: a pause of one of its tags can still hold it."""
-        await self._task_type(task_type)  # a wrong name is an error here: nobody reads the log
-        await (self.client.pause if paused else self.client.resume)(task=task_type)
-        return {"paused": (await self._task_type(task_type)).paused}
+    async def set_paused(
+        self, *, task: str | None, tag: str | None, paused: bool
+    ) -> dict[str, list[str]]:
+        """Answers with all paused types: after a resume, another pause can still hold a type."""
+        if (task is None) == (tag is None):
+            msg = "give exactly one of `task` and `tag`"
+            raise InvalidInput(msg)
+        store = self.client.store
+        async with store.short() as tx:
+            types, pauses = await store.get_task_types(tx), await store.pauses(tx)
+        # A wrong name is an error here: nobody reads the warning in the log.
+        if not any(task == t.name or tag in t.tags for t in types) and not any(
+            (task, tag) == (p.task, p.tag) for p in pauses
+        ):
+            what = f"task type {task!r}" if tag is None else f"task type with the tag {tag!r}"
+            msg = f"no worker has published a {what}"
+            raise UnknownTaskType(msg)
+        await (self.client.pause if paused else self.client.resume)(task=task, tag=tag)
+        async with store.short() as tx:
+            types = await store.get_task_types(tx)
+        return {"paused_types": [t.name for t in types if t.paused]}
+
+    async def limits(self) -> list[dict[str, Any]]:
+        return [_limit_to_dict(row) for row in await self.client.limits()]
+
+    async def set_limit(  # noqa: PLR0913  # the operation's parameters, as specified
+        self,
+        name: str,
+        *,
+        rate: float | None = None,
+        per: float = 1.0,
+        burst: int | None = None,
+        running: int | None = None,
+        running_per_key: int | None = None,
+    ) -> dict[str, Any]:
+        """Answers with the limit as it is now, for example with the default burst."""
+        await self.client.set_limit(
+            name,
+            rate=rate,
+            per=period(per),
+            burst=burst,
+            running=running,
+            running_per_key=running_per_key,
+        )
+        return next(row for row in await self.limits() if row["name"] == name)
+
+    async def stats(self) -> dict[str, Any]:
+        return asdict(await self.client.stats())
 
     async def _task_type(self, name: str) -> TaskTypeRow:
         async with self.client.store.short() as tx:

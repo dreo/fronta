@@ -206,6 +206,7 @@ async def test_no_call_of_sqlite_runs_on_the_event_loop(address, monkeypatch):
             await tx.enqueue(limited_task, In(), limit_key="a")
         for n in range(5):
             await client.enqueue(limited_task, In(n=n), limit_key="a")
+        await client.enqueue_many(limited_task, [In(), In()], key="b")
         assert await client.cancel(await client.enqueue(sleep_task, In())) is State.CANCELLED
         await Worker(client, [limited_task, sleep_task]).run(until_idle=True)
         await client.stats()
@@ -427,6 +428,34 @@ async def test_a_connection_that_commits_by_itself_needs_a_begin(address, path, 
             if sql != "COMMIT":
                 await client.bind(conn).enqueue(sleep_task, In())
         assert len(await client.list_tasks()) == 2
+
+
+@pytest.mark.parametrize("connect", [_sqlite3, _aiosqlite])
+async def test_a_bound_call_adds_all_its_tasks_or_none(address, path, connect):
+    """One task that the file refuses takes the whole call with it, but not the transaction."""
+    async with Client(address) as client, connect(path) as (conn, _execute, commit):
+        async with client.transaction() as tx:
+            await tx.conn.execute(
+                "CREATE TRIGGER no BEFORE INSERT ON fronta_tasks WHEN new.limit_key = 'bad'"
+                " BEGIN SELECT RAISE(ABORT, 'refused'); END"
+            )
+        conn.row_factory, conn.text_factory = sqlite3.Row, bytes  # only for the application
+        bound = client.bind(conn)
+        first = await bound.enqueue(sleep_task, In(), key="b")
+        keys, inputs = ["a", "b", None, "a", "é"], [In(n=n) for n in range(5)]
+        with pytest.raises(sqlite3.IntegrityError, match="refused"):
+            await bound.enqueue_many(sleep_task, inputs, limit_key=["c", "c", "c", "c", "bad"])
+        ids = await bound.enqueue_many(sleep_task, inputs, key=keys)
+        assert (ids[1], ids[3]) == (first, ids[0])
+        assert first < ids[0] < ids[2] < ids[4]
+        assert await bound.enqueue_many(sleep_task, inputs[:2], key=["é", "b"]) == [ids[4], first]
+        assert await client.list_tasks() == []
+        await commit()
+        assert [t.id for t in reversed(await client.list_tasks())] == sorted(set(ids))
+        assert [(await client.get_task(i)).input["n"] for i in ids] == [0, 0, 2, 0, 4]
+        with pytest.raises(sqlite3.IntegrityError, match="refused"):
+            await client.enqueue_many(sleep_task, inputs, limit_key=["c", "c", "c", "c", "bad"])
+        assert len(await client.list_tasks()) == 4
 
 
 async def test_bind_names_the_connections_that_it_takes(address):
