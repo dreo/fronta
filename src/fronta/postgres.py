@@ -31,7 +31,6 @@ from fronta.cleanup import finish_cleanup
 from fronta.errors import (
     ConfigurationError,
     InvalidInput,
-    KeyInUse,
     NotRequeueable,
     ResultSerializationError,
     TaskNotFound,
@@ -58,6 +57,7 @@ from fronta.model import (
 from fronta.pace import Pace
 from fronta.postgres_runs import PostgresRuns
 from fronta.silence import GIVE_UP_LIMIT_S, Connection
+from fronta.store import key_in_use
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
@@ -582,13 +582,6 @@ def _task_type(rec: dict[str, Any]) -> TaskTypeRow:
     return TaskTypeRow(**{**rec, "executor": Executor(rec["executor"])})
 
 
-def _key_in_use(id: int, type: str, key: str | None) -> KeyInUse:
-    return KeyInUse(
-        f"task {id} of type {type!r} has the key {key!r} and is not a task of this run, so the run"
-        " would never hear of it"
-    )
-
-
 def _shared_params(task: NewTask) -> dict[str, Any]:
     """What the tasks of one insert have in common."""
     return {
@@ -880,8 +873,11 @@ class PostgresStore(PostgresRuns):
             yield conn
 
     @contextlib.asynccontextmanager
-    async def long(self, *, workflow: bool = False) -> AsyncIterator[Conn]:
+    async def long(
+        self, *, workflow: bool = False, limit: asyncio.Timeout | None = None
+    ) -> AsyncIterator[Conn]:
         """The time of the application has no limit, the begin and the end of the block have one."""
+        del limit  # workflow code waits for no other writer
         pool = self._connections.workflow if workflow else self._connections.long
         await pool.open()
         async with pool.connection() as conn:
@@ -961,7 +957,7 @@ class PostgresStore(PostgresRuns):
             existing = await cur.fetchone()
             if existing is not None:
                 if task.run_id is not None and existing[1] != task.run_id:
-                    raise _key_in_use(existing[0], task.type, task.key)
+                    raise key_in_use(existing[0], task)
                 return int(existing[0])
             # The conflicting row turned terminal between the two statements: insert again.
             if time.monotonic() > deadline:
@@ -1014,7 +1010,7 @@ class PostgresStore(PostgresRuns):
         ids = []
         for task, (id, owner) in zip(tasks, await cur.fetchall(), strict=True):
             if id is None and task.run_id is not None and owner[1] != task.run_id:
-                raise _key_in_use(owner[0], task.type, task.key)
+                raise key_in_use(owner[0], task)
             ids.append(owner[0] if id is None else id)
         return ids
 

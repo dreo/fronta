@@ -25,8 +25,6 @@ from fronta import (
 from tests.conftest import running, wait_until
 from tests.test_operators import run_cli
 
-pytestmark = pytest.mark.postgres  # SQLite has no workflow runs yet
-
 
 class Job(BaseModel):
     n: int = 0
@@ -382,6 +380,8 @@ async def test_a_lost_answer_of_the_commit_costs_no_task(client, run_worker, mon
         if not cut:
             cut.append(1)
             await tx.execute("COMMIT")
+            if client.settings.dsn.startswith("sqlite"):
+                raise store.TEMPORARY_ERRORS[0]
             tx.pgconn.finish()
         return started
 
@@ -429,6 +429,7 @@ async def test_a_missing_class_holds_up_only_its_tasks(client, run_worker, caplo
     assert sorted(STARTED) == [(1, 1), (2, 1), (3, 1)]
 
 
+@pytest.mark.postgres  # tests/test_sqlite.py has the same for SQLite
 async def test_tasks_of_a_missing_class_cost_a_claim_nothing(client, conn):
     await client.store.publish_types(conn, [job_task.spec])
     await client.enqueue(job_task, Job(n=1))
@@ -490,7 +491,6 @@ async def test_a_held_back_task_gives_its_token_back(client, run_worker):
     assert {r.waiting for r in left if r.state == "queued"} == {"rate_limit"}
 
 
-@pytest.mark.postgres
 async def test_feeds_hear_of_a_start_and_not_of_a_claim(client, run_worker):
     gate = Gate({1: [_soon, _raise], 2: [Stop("no")]})
     events = []

@@ -170,7 +170,6 @@ class Chain:
         return None
 
 
-@pytest.mark.postgres  # SQLite has no workflow runs yet
 @pytest.mark.usefixtures("no_looks")
 async def test_a_chain_of_events_and_tasks_needs_no_looks(client, dsn):
     """The tasks and the events are in different processes or clients, so only NOTIFY helps."""
@@ -215,7 +214,6 @@ async def test_a_worker_looks_for_events_when_its_listener_is_back(client, conn,
         await wait_until(seen, timeout=5)
 
 
-@pytest.mark.postgres  # SQLite has no workflow runs yet
 @pytest.mark.usefixtures("no_looks")
 async def test_a_task_whose_class_is_missing_wakes_nobody(client, dsn, monkeypatch):
     counter = _Counter(client, monkeypatch)
@@ -308,7 +306,6 @@ async def test_the_next_wake_names_the_first_task_that_can_start(client, conn):
     assert await wake(types=["sleep"]) is None
 
 
-@pytest.mark.postgres  # SQLite has no workflow runs yet
 async def test_the_next_wake_leaves_out_parked_tasks_and_missing_classes(client, conn):
     await client.store.publish_types(conn, [sleep_task.spec, limited_task.spec])
     await client.set_limit("service", running_per_key=1)

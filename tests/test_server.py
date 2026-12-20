@@ -215,8 +215,10 @@ async def test_enqueue_validates_against_the_published_schema(api):
 
 @pytest.mark.usefixtures("published")
 async def test_unknown_task_ids_are_404(api):
-    assert (await api.get("/tasks/424242")).status_code == 404
-    assert (await api.post("/tasks/424242/cancel")).status_code == 404
+    for absent in (424242, 10**30):
+        assert (await api.get(f"/tasks/{absent}")).status_code == 404
+        for action in ("cancel", "requeue"):
+            assert (await api.post(f"/tasks/{absent}/{action}")).status_code == 404
 
 
 @pytest.mark.usefixtures("published")

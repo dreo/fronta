@@ -22,7 +22,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from fronta import (
     Client,
     ConfigurationError,
-    RunNotFound,
     Settings,
     State,
     Worker,
@@ -154,13 +153,6 @@ async def test_a_read_only_file_or_directory_is_refused(path, address):
         await client.stats()
 
 
-class Orders:
-    """A workflow."""
-
-    async def on_events(self, run, events):
-        raise NotImplementedError
-
-
 async def test_a_listener_tells_when_it_begins_to_see_the_commits(address, monkeypatch):
     look, broken, heard = sqlite._news, [], []
 
@@ -184,26 +176,6 @@ async def test_a_listener_tells_when_it_begins_to_see_the_commits(address, monke
         await wait_until(lambda: has(3))
         listening.cancel()
     assert [hint.kind for hint in heard] == ["missed", "task", "missed"]
-
-
-async def test_workflow_runs_name_the_database_that_has_them(address):
-    async with Client(address) as client:
-        with pytest.raises(ConfigurationError, match="need PostgreSQL"):
-            async with client.run(Orders(), "order-1"):
-                pass
-        async with client.transaction() as tx:
-            with pytest.raises(ConfigurationError, match="need PostgreSQL"):
-                async with tx.run(Orders(), "order-1"):
-                    pass
-        with pytest.raises(ConfigurationError, match="need PostgreSQL"):
-            await Worker(client, [sleep_task], workflows=[Orders()]).run()
-        assert await client.list_runs() == (await client.stats()).workflows == []
-        await client.enqueue(sleep_task, In())  # nothing holds the lock
-        assert await client.list_tasks(run_id=1) == []  # the task belongs to no run
-        with pytest.raises(RunNotFound):
-            await client._get_run(1)
-        with pytest.raises(ConfigurationError, match="need PostgreSQL"):
-            await client.cancel_run(1)
 
 
 async def test_many_processes_can_create_the_tables_at_the_same_time(tmp_path):
@@ -542,7 +514,9 @@ async def test_a_full_disk_fails_only_what_does_not_fit(address, monkeypatch):
             assert await _succeeded(client, task_id)
 
 
-@pytest.mark.parametrize("shape", ["paused", "full limit", "due later", "full key"])
+@pytest.mark.parametrize(
+    "shape", ["paused", "full limit", "due later", "full key", "missing class"]
+)
 async def test_a_claim_does_not_read_the_tasks_that_cannot_start(address, shape):
     """Counted in instructions of SQLite: a time would depend on the machine."""
 
@@ -557,7 +531,7 @@ async def test_a_claim_does_not_read_the_tasks_that_cannot_start(address, shape)
         db.set_progress_handler(count, 10)
         try:
             rows, _ = claim_tasks(
-                db, ["limited", "sleep"], 1, worker="w", lease_s=30, token=uuid4()
+                db, ["limited", "sleep"], ["Mine"], 1, worker="w", lease_s=30, token=uuid4()
             )
         finally:
             db.set_progress_handler(None, 0)
@@ -566,8 +540,8 @@ async def test_a_claim_does_not_read_the_tasks_that_cannot_start(address, shape)
 
     insert = """
         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
-        INSERT INTO fronta_tasks (type, state, priority, input, max_attempts, run_at, limit_key)
-        SELECT 'limited', 'queued', 5, '{}', 1, ?, 'k' FROM n
+        INSERT INTO fronta_tasks (type, state, priority, input, max_attempts, run_at, limit_key,
+            gate) SELECT 'limited', 'queued', 5, '{}', 1, ?, 'k', ? FROM n
     """
     async with Client(address) as client:
         await client.set_limit("service", running=1 if shape == "full limit" else 9)
@@ -581,9 +555,10 @@ async def test_a_claim_does_not_read_the_tasks_that_cannot_start(address, shape)
             if shape == "paused":
                 await client.pause(task="limited")
             later = 3600 if shape == "due later" else -1
+            gate = "Gone" if shape == "missing class" else ""
             instructions = []
             for more in (100, 20_000):
-                await tx.execute(insert, (more, time.time() + later))
+                await tx.execute(insert, (more, time.time() + later, gate))
                 for _ in range(1 + (more // 500 if shape == "full key" else 0)):
                     await client.enqueue(sleep_task, In())
                     await client.store.claim(tx, ["limited"], "w", 30, 1)  # parks a full key

@@ -104,6 +104,11 @@ def patiently[T](run: Callable[[], T], limit_s: float) -> T:
         time.sleep(pause_s())
 
 
+def row_id(id: int) -> int:
+    """The driver refuses a number of more than 64 bits. No row has the largest id."""
+    return max(-1, min(id, 2**63 - 1))
+
+
 def in_savepoint[T](db: sqlite3.Connection, run: Run[T]) -> T:
     """Everything that `run` writes, or nothing of it. The transaction goes on after an error."""
     db.execute("SAVEPOINT fronta")
@@ -478,6 +483,9 @@ class Short:
     async def execute(self, sql: str, params: Params = ()) -> Rows:
         return await self.write(lambda db: Rows(db.execute(sql, params)))
 
+    async def rows(self, sql: str, params: Params) -> list[Any]:
+        return await self.write(lambda db: db.execute(sql, params).fetchall())
+
 
 class Open:
     """A transaction that stays open over application code, on a connection of its own.
@@ -516,6 +524,9 @@ class Open:
     async def commit(self) -> None:
         await self.read(_commit)
 
+    async def rows(self, sql: str, params: Params) -> list[Any]:
+        return await self.write(lambda db: db.execute(sql, params).fetchall())
+
 
 async def _awaited(value: Any) -> Any:  # noqa: ANN401  # sqlite3 answers at once, aiosqlite later
     return await value if inspect.isawaitable(value) else value
@@ -531,18 +542,24 @@ class Bound:
         cursor = await _awaited(self._conn.execute(sql, params))
         return Rows(cursor) if isinstance(cursor, sqlite3.Cursor) else cursor
 
-    async def insert(self, sql: str, params: Params) -> list[Any]:
-        """One statement of Fronta in the transaction of the application."""
+    async def begin(self) -> bool:
+        """Whether a transaction is open now. If not, each statement commits by itself.
+
+        In the default mode of `sqlite3`, the first write opens the transaction. This one changes
+        nothing.
+        """
         if not self._conn.in_transaction:
-            # In the default mode of `sqlite3`, the first write opens the transaction. If it stays
-            # closed, the connection commits each statement by itself. This one changes nothing.
             await self.execute("DELETE FROM fronta_meta WHERE false")
-            if not self._conn.in_transaction:
-                msg = (
-                    "client.bind(conn) needs an open transaction, and this connection commits each"
-                    " statement by itself: execute BEGIN IMMEDIATE first"
-                )
-                raise ConfigurationError(msg)
+        return bool(self._conn.in_transaction)
+
+    async def rows(self, sql: str, params: Params) -> list[Any]:
+        """One statement of Fronta in the transaction of the application."""
+        if not await self.begin():
+            msg = (
+                "client.bind(conn) needs an open transaction, and this connection commits each"
+                " statement by itself: execute BEGIN IMMEDIATE first"
+            )
+            raise ConfigurationError(msg)
         cursor = await _awaited(self._conn.cursor())
         try:
             cursor.row_factory = None  # not the one of the application

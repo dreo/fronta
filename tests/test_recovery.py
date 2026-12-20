@@ -226,11 +226,10 @@ async def slow_to_stop_task(_ctx, inp):
 async def test_a_lost_lease_stops_the_heartbeats(client, dsn, run_worker, monkeypatch):
     """After the store reports the lease lost, the attempt is stopped and never beaten again,
     however long its handler takes to wind down."""
-    calls = 0
+    beats = []  # under load, the first can come before the handler: then the task is claimed again
 
-    async def heartbeat_lost(*_args):
-        nonlocal calls
-        calls += 1
+    async def heartbeat_lost(_tx, leases, _lease_s):
+        beats.extend(leases)
         return {}
 
     quick = Client(settings=Settings(dsn=dsn, **{**FAST, "heartbeat_s": 0.05, "lease_s": 60.0}))
@@ -238,9 +237,9 @@ async def test_a_lost_lease_stops_the_heartbeats(client, dsn, run_worker, monkey
     async with run_worker(Worker(quick, [slow_to_stop_task])):
         task_id = await client.enqueue(slow_to_stop_task, In(sleep_s=30))
         await wait_until(lambda: _state(client, task_id, State.RUNNING), timeout=10)
-        await wait_until(lambda: _beats_at_least(lambda: calls, 1), timeout=10)
+        await wait_until(lambda: _beats_at_least(lambda: len(beats), 1), timeout=10)
         await asyncio.sleep(1.0)  # the handler winds down; twenty intervals pass
-    assert calls == 1
+    assert len(beats) == len(set(beats))
 
 
 async def _beats_at_least(count, n):

@@ -20,6 +20,7 @@ _DIALECT = {
     r"\bfronta\.": "fronta_",
     r" ?= ?ANY\((%s|%\(\w+\)s)\)": r" IN (SELECT value FROM json_each(\1))",
     r"interval '(\d+) s\w*'": r"\1",
+    r"interval '(\d+) minutes'": r"\1 * 60",
     r"interval '(\d+) hour'": r"\1 * 3600",
     r"interval '(\d+) day'": r"\1 * 86400",
     r"extract\(epoch FROM": "(",
@@ -56,6 +57,9 @@ class SqliteConn:
 
     async def read(self, run: Any) -> Any:
         return await self._tx.read(run)
+
+    async def rows(self, sql: str, params: Any) -> Any:
+        return await self._tx.rows(sql, params)
 
     async def execute(self, sql: str, params: Any = ()) -> Any:
         for pattern, text in _DIALECT.items():

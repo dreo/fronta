@@ -77,9 +77,7 @@ LOOKS = {
 
 
 @pytest.mark.parametrize("look", LOOKS.values(), ids=LOOKS)
-async def test_stats_says_why_no_task_of_a_type_starts(client, conn, dsn, look):
-    if look.gated and dsn.startswith("sqlite"):
-        pytest.skip("SQLite has no workflow runs yet")
+async def test_stats_says_why_no_task_of_a_type_starts(client, conn, look):
     store = client.store
     await store.publish_types(conn, [a.spec, b.spec])
     if look.limit is not None:

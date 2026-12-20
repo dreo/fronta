@@ -13,7 +13,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol
 
+from fronta.errors import KeyInUse, NotRequeueable, TaskNotFound
+from fronta.model import State
+
 if TYPE_CHECKING:
+    import asyncio
     from collections.abc import Callable, Iterable, Sequence
     from contextlib import AbstractAsyncContextManager
     from datetime import datetime
@@ -32,7 +36,6 @@ if TYPE_CHECKING:
         RunDetail,
         RunEvent,
         RunRow,
-        State,
         TaskEvent,
         TaskFilter,
         TaskRow,
@@ -41,6 +44,35 @@ if TYPE_CHECKING:
         TaskTypeSpec,
         WorkflowStats,
     )
+
+
+class RunChanged(Exception):
+    """Somebody else has changed the run since it was read. Nothing of the block has happened.
+
+    Only from a block of `long(workflow=True)`, if the store does not keep others away from the run
+    until its first write. Do the same again at once: the store sees to it that it goes on.
+    """
+
+
+def key_in_use(owner_id: int, task: NewTask) -> KeyInUse:
+    return KeyInUse(
+        f"task {owner_id} of type {task.type!r} has the key {task.key!r} and is not a task of this"
+        " run, so the run would never hear of it"
+    )
+
+
+def retried(run: RunRow, task_id: int, outcome: str, task_type: str | None) -> str | None:
+    """The answer of `Store.retry`. `outcome`: `missing`, `duplicate` or the state of the task."""
+    if outcome == "duplicate":
+        msg = f"task {task_id} has an active duplicate"
+        raise NotRequeueable(msg)
+    if outcome == "missing":
+        msg = f"run {run.key!r} has no task {task_id}, or it was purged"
+        raise TaskNotFound(msg)
+    if outcome == State.SUCCEEDED:
+        msg = f"task {task_id} has succeeded; only failed or cancelled tasks can run again"
+        raise NotRequeueable(msg)
+    return task_type if outcome == State.QUEUED else None
 
 
 class Store[TxT](Protocol):
@@ -73,11 +105,14 @@ class Store[TxT](Protocol):
     def reserved(self, limit_s: float) -> AbstractAsyncContextManager[TxT]:
         """For lease renewals: never waits for `short()` or `long()` work, ends at the limit."""
 
-    def long(self, *, workflow: bool = False) -> AbstractAsyncContextManager[TxT]:
+    def long(
+        self, *, workflow: bool = False, limit: asyncio.Timeout | None = None
+    ) -> AbstractAsyncContextManager[TxT]:
         """A transaction that stays open over application code; it never takes a `short()` slot.
 
         `workflow`: for `on_events` and `decide_start` in a worker. Open transactions of the
-        application do not keep them waiting.
+        application do not keep them waiting. It can raise `RunChanged`. `limit` is the time limit
+        of this code: if its first write must wait for other writers, the store stops the clock.
 
         It commits or it raises, also if the application has caught an error of the database.
         """

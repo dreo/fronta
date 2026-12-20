@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 from fronta import codec
 from fronta.client import LOOK_S
 from fronta.model import Completion, Hint, Reason, State
+from fronta.store import RunChanged
 from fronta.workflow import Run, RunAt, Stop, decide_start
 
 if TYPE_CHECKING:
@@ -111,11 +112,9 @@ class Deliveries:
         row: RunRow | None = None
         seqs: list[int] = []
         in_code = False
+        limit = asyncio.timeout(self.settings.workflow_timeout_s)
         try:
-            async with (
-                client._transaction(workflow=True) as tx,
-                asyncio.timeout(self.settings.workflow_timeout_s) as limit,
-            ):
+            async with client._transaction(workflow=True, limit=limit) as tx, limit:
                 row = await store.next_run(tx.conn, name, self._after[name])
                 if row is None:
                     return False
@@ -127,6 +126,8 @@ class Deliveries:
                     if events and not run.cancelled:
                         await self.code.call(self.workflows[name].on_events(run, events))
                     in_code = False
+        except RunChanged:
+            log.debug("a run of %s has changed during on_events: called again", name)
         except Exception as exc:  # the transaction is rolled back, and the events stay
             if row is None or (isinstance(exc, store.TEMPORARY_ERRORS) and not in_code):
                 log.warning("delivery of run events failed (%s); trying again", exc)
@@ -244,7 +245,7 @@ class Decisions:
         limit = asyncio.timeout(self.settings.workflow_timeout_s)
         in_code = False
         try:
-            async with self.client._transaction(workflow=True) as tx, limit:
+            async with self.client._transaction(workflow=True, limit=limit) as tx, limit:
                 locked = await store.lock_run(tx.conn, run_id)
                 answers: dict[int, Completion] = {}
                 if locked is None or locked[0].cancelled_at is not None:
@@ -267,6 +268,9 @@ class Decisions:
                 if answers:
                     applied = await store.complete(tx.conn, list(answers.values()))
                     tx._hints |= self.client._news(applied)
+        except RunChanged:
+            log.debug("a run of %s has changed during decide_start: called again", name)
+            return await self._ask(questions)
         except Exception as exc:  # the transaction is rolled back
             return await self._failed(questions, exc, in_code=in_code, late=limit.expired())
         for question in questions:

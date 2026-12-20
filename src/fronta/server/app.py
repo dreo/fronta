@@ -53,7 +53,6 @@ _STATUS_BY_ERROR: dict[type[Exception], int] = {
     NotCancellable: 409,
     NotRequeueable: 409,
     TimeoutError: 503,  # a run that others have open
-    ConfigurationError: 501,  # SQLite has no workflow runs yet
     PayloadTooLarge: 413,
     InvalidInput: 422,
 }

@@ -58,3 +58,30 @@ async def test_tasks_that_nothing_can_start_are_an_error_and_not_a_test_that_han
     with pytest.raises(ConfigurationError, match=r"1 of 'limited': the type is paused"):
         await _until_idle(client, limited_task, sleep_task)
     assert (await client.get_task(done)).state is State.SUCCEEDED
+
+
+class Chain:
+    async def on_events(self, run, events):
+        run.state["done"] += len(events)
+        if run.state["done"] < run.state["wanted"]:
+            await run.enqueue(sleep_task, In())
+
+
+async def test_it_waits_for_the_events_of_its_workflows(client):
+    async def work():
+        async with asyncio.timeout(30):
+            await Worker(client, [sleep_task], workflows=[Chain()]).run(until_idle=True)
+
+    for number, wanted in enumerate((1, 2, 5) * 3):
+        async with client.run(Chain(), f"{number}") as run:
+            run.state.update(done=0, wanted=wanted)
+            await run.enqueue(sleep_task, In())
+        await work()
+        (row,) = await client.list_runs(id=f"{number}")
+        assert row.state["done"] == wanted
+    async with client.run(Chain(), "broken") as run:
+        run.state["done"] = 0
+        await run.enqueue(sleep_task, In())
+    await _until_idle(client, sleep_task)  # the events are for another worker
+    with pytest.raises(ConfigurationError, match=r"run 'broken' of 'Chain': .* KeyError: 'wanted'"):
+        await work()

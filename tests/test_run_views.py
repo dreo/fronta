@@ -17,7 +17,6 @@ from tests.test_operators import run_cli
 from tests.test_server import TOKEN, api, mcp_session, server  # noqa: F401  # fixtures
 from tests.workers import In, progress_task, sleep_task
 
-pytestmark = pytest.mark.postgres  # SQLite has no workflow runs yet
 HOSTILE = "a/b?c=<b>&\x1b[31m\u202e%00"
 
 
@@ -189,6 +188,8 @@ async def test_a_run_that_stays_in_use_is_an_answer_and_no_server_error(client, 
     hasty = {"statement_timeout_s": 0.3, "server_token": TOKEN}
     app = create_app(Client(settings=client.settings.model_copy(update=hasty)))
     text = f"run {order} is in use for longer than 0.3 s"
+    if client.settings.dsn.startswith("sqlite"):  # the lock is the one of the file, not of the run
+        text = "the database does not answer in time: try again"
     async with client.run(Orders(), "order-999"):
         async for base in serve(app, free_port()):
             async with httpx.AsyncClient(headers={"Authorization": f"Bearer {TOKEN}"}) as http:
@@ -201,6 +202,7 @@ async def test_a_run_that_stays_in_use_is_an_answer_and_no_server_error(client, 
     assert (await client._get_run(order)).run.cancelled_at is None
 
 
+@pytest.mark.postgres  # its planner; SQLite names the index
 @pytest.mark.parametrize(
     "call",
     [

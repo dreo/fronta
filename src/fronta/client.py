@@ -468,8 +468,10 @@ class Client:
             yield tx
 
     @contextlib.asynccontextmanager
-    async def _transaction(self, *, workflow: bool = False) -> AsyncIterator[Transaction]:
-        async with self.store.long(workflow=workflow) as conn:
+    async def _transaction(
+        self, *, workflow: bool = False, limit: asyncio.Timeout | None = None
+    ) -> AsyncIterator[Transaction]:
+        async with self.store.long(workflow=workflow, limit=limit) as conn:
             tx = Transaction(self, conn, owned=True)
             try:
                 yield tx
@@ -726,6 +728,11 @@ class Client:
         batch_size: int = 256,
     ) -> AsyncIterator[Feed]:
         """Consume durable events, optionally projecting retained tasks on first registration.
+
+            async with client.subscribe("my-feed") as feed:
+                async for batch in feed:
+                    ...  # use batch.events
+                    await batch.ack()
 
         Backfill accepts True (all retained matches), seconds, or a timedelta. A duration limits
         terminal rows by finished_at; queued/running rows always describe current state. Pending

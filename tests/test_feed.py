@@ -29,8 +29,8 @@ from tests.stress.backfill import feed_backfill_soak
 from tests.workers import In, sleep_task
 
 
-async def pull(feed):
-    return await asyncio.wait_for(anext(feed), 3)
+async def pull(feed, timeout=3):
+    return await asyncio.wait_for(anext(feed), timeout)
 
 
 @pytest.mark.postgres
@@ -171,7 +171,6 @@ async def _documents(client):
     return {run.key: run.state for run in await client.list_runs()}
 
 
-@pytest.mark.postgres  # SQLite has no workflow runs yet
 async def test_a_run_in_a_batch_commits_with_the_ack(client, conn):
     async with client.subscribe("workflow", states=[State.QUEUED], types=["source"]) as feed:
         await client.store.enqueue(conn, NewTask("source", "{}"))
@@ -187,12 +186,11 @@ async def test_a_run_in_a_batch_commits_with_the_ack(client, conn):
         assert await _documents(client) == {"a": {"seen": 1}}
         assert sorted(t.id for t in await client.list_tasks(type="sleep")) == children
         assert await backlog(conn) == []
-        with pytest.raises(RuntimeError, match="ended"):
+        with pytest.raises(RuntimeError, match=r"ended|no longer active"):
             async with batch.run(Document(), "a"):
                 pytest.fail("the batch is over")
 
 
-@pytest.mark.postgres  # SQLite has no workflow runs yet
 async def test_an_error_in_a_run_of_a_batch_undoes_only_that_run(client, conn):
     async with client.subscribe("workflow", states=[State.QUEUED], types=["source"]) as feed:
         await client.store.enqueue(conn, NewTask("source", "{}"))
@@ -214,7 +212,6 @@ async def test_an_error_in_a_run_of_a_batch_undoes_only_that_run(client, conn):
     assert await backlog(conn) == []
 
 
-@pytest.mark.postgres  # SQLite has no workflow runs yet
 async def test_an_ack_in_the_block_of_a_run_is_refused(client):
     """The run saves its state at the end of the block: the commit would be too early."""
     async with client.subscribe("workflow", states=[State.QUEUED]) as feed:
@@ -229,7 +226,6 @@ async def test_an_ack_in_the_block_of_a_run_is_refused(client):
     assert [t.id for t in await client.list_tasks()] == [task_id]
 
 
-@pytest.mark.postgres  # SQLite has no workflow runs yet
 async def test_a_consumer_killed_before_the_ack_leaves_nothing_of_its_run(client, conn, settings):
     consumer = """
 import asyncio, os, signal
@@ -258,7 +254,7 @@ asyncio.run(main())
     )
     assert killed.returncode == -signal.SIGKILL
     async with client.subscribe("workflow", states=[State.QUEUED], types=["source"]) as feed:
-        batch = await pull(feed)
+        batch = await pull(feed, timeout=10)  # on SQLite after the lease of the killed consumer
         assert len(batch.events) == 1
         async with batch.run(Document(), "a") as run:
             assert run.state == {}

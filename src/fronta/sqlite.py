@@ -13,12 +13,13 @@ import sys
 import tempfile
 import time
 import weakref
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from functools import cached_property, partial
 from importlib import resources
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple, NoReturn
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple
 from uuid import UUID, uuid4
 
 from fronta import sqlite_queue as queue
@@ -54,7 +55,10 @@ from fronta.sqlite_file import (
     end,
     patiently,
     pause_s,
+    row_id,
 )
+from fronta.sqlite_runs import SqliteRuns, backlog
+from fronta.store import key_in_use
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable, Sequence
@@ -65,10 +69,8 @@ if TYPE_CHECKING:
         Completion,
         NewLimit,
         NewTask,
-        RunRow,
         TaskFilter,
         TaskTypeSpec,
-        WorkflowStats,
     )
 
 log = logging.getLogger(__name__)
@@ -116,6 +118,7 @@ def _select(columns: list[str], rest: str) -> str:
 class _News(NamedTuple):
     version: int
     types: list[str]
+    workflows: list[str]  # with undelivered events
     cancelled: set[int]
 
 
@@ -129,7 +132,14 @@ def _news(seen: int | None, db: sqlite3.Connection) -> _News | None:
         "SELECT id FROM fronta_tasks INDEXED BY fronta_tasks_cancel_idx"
         " WHERE state = 'running' AND cancel_requested_at IS NOT NULL"
     )
-    return _News(version, types, {task_id for (task_id,) in cancelled})
+    workflows = db.execute(
+        "WITH RECURSIVE news(name) AS (SELECT min(workflow) FROM fronta_run_events UNION ALL"
+        " SELECT (SELECT min(workflow) FROM fronta_run_events WHERE workflow > n.name) FROM news n"
+        " WHERE n.name IS NOT NULL) SELECT name FROM news WHERE name IS NOT NULL"
+    )
+    return _News(
+        version, types, [name for (name,) in workflows], {task_id for (task_id,) in cancelled}
+    )
 
 
 def _begin_immediate(db: sqlite3.Connection) -> None:
@@ -141,6 +151,7 @@ class _Connections:
     writer: Writer
     reader: Connection
     long: asyncio.LifoQueue[Connection | None]  # None: the client is closed
+    code: asyncio.LifoQueue[Connection | None]  # workflow code: only one can have the write lock
     all: list[Connection]
     users: int = 0
     closed: bool = False
@@ -150,13 +161,25 @@ class _Connections:
             await connection.close()
 
 
-class SqliteStore(SqliteFeeds):
+class _Code:
+    """Workflow code. It will need the write lock, also if it does not have it yet."""
+
+    def __init__(self, path: Path) -> None:
+        self.path, self.runs = path, True
+
+
+# A context variable is also set in the tasks that the code creates.
+_CODE: ContextVar[_Code | None] = ContextVar("fronta_sqlite_code", default=None)
+
+
+class SqliteStore(SqliteFeeds, SqliteRuns):
     """`fronta.store.Store` on SQLite. `tx` is a handle of `fronta.sqlite_file`."""
 
     ERRORS: ClassVar[tuple[type[Exception], ...]] = (sqlite3.Error,)
     TEMPORARY_ERRORS: ClassVar[tuple[type[Exception], ...]] = (Unavailable,)
 
     def __init__(self, settings: Settings) -> None:
+        super().__init__()
         self.settings = settings
         self._open: _Connections | None = None
         self._in_transaction: set[asyncio.Task[Any] | None] = set()
@@ -190,11 +213,12 @@ class SqliteStore(SqliteFeeds):
     async def open(self) -> None:
         limit_s = self.settings.connect_timeout_s
         writer, reader = Writer(self._file, limit_s), Connection(self._file, limit_s)
-        more = [Connection(self._file, limit_s) for _ in range(_OPEN_TRANSACTIONS)]
-        free: asyncio.LifoQueue[Connection | None] = asyncio.LifoQueue()
-        for connection in more:
-            free.put_nowait(connection)  # it connects on first use
-        connections = _Connections(writer, reader, free, [*more, reader, writer])
+        more = [Connection(self._file, limit_s) for _ in range(_OPEN_TRANSACTIONS + 1)]
+        long: asyncio.LifoQueue[Connection | None] = asyncio.LifoQueue()
+        code: asyncio.LifoQueue[Connection | None] = asyncio.LifoQueue()
+        for connection in more:  # it connects on first use
+            (code if code.empty() else long).put_nowait(connection)
+        connections = _Connections(writer, reader, long, code, [*more, reader, writer])
         try:
             for connection in (writer, reader):
                 await connection.call(lambda _: None)
@@ -280,11 +304,13 @@ class SqliteStore(SqliteFeeds):
             raise self._other_schema(installed)
 
     def _refuse_in_transaction(self) -> None:
-        if asyncio.current_task() in self._in_transaction:
+        code = _CODE.get()
+        is_in_code = code is not None and code.runs and code.path == self._file.path
+        if is_in_code or asyncio.current_task() in self._in_transaction:
             msg = (
                 "SQLite has one writer: this call would wait for the open transaction of its own"
-                " code. Use the transaction object (in a feed batch: `batch.enqueue`), or call it"
-                " after the block"
+                " code. Use the transaction object (in a feed batch: `batch.enqueue`, in a"
+                " workflow: `run.enqueue`), or call it after the block"
             )
             raise RuntimeError(msg)
 
@@ -309,37 +335,49 @@ class SqliteStore(SqliteFeeds):
         )
 
     @contextlib.asynccontextmanager
-    async def long(self, *, workflow: bool = False) -> AsyncIterator[Open]:
-        if workflow:
-            self.atomic()
+    async def long(
+        self, *, workflow: bool = False, limit: asyncio.Timeout | None = None
+    ) -> AsyncIterator[Open]:
         self._refuse_in_transaction()
-        task = asyncio.current_task()
-        async with self._used() as connections, self._borrowed(connections.long) as connection:
-            await self._begin(connection, self.settings.statement_timeout_s)
-            tx = Open(connection)
-            self._in_transaction.add(task)
-            try:
-                yield tx
-            finally:
-                self._in_transaction.discard(task)
-            await finish_cleanup(tx.commit())
+        async with self._used() as connections:
+            if workflow:
+                locked, reader = partial(self._locked, connections.code), connections.reader
+                code = _Code(self._file.path)
+                _CODE.set(code)
+                try:
+                    async with self._code_transaction(self.settings, reader, locked, limit) as lazy:
+                        yield lazy
+                finally:
+                    code.runs = False
+                return
+            task = asyncio.current_task()
+            async with self._locked(connections.long) as connection:
+                tx = Open(connection)
+                self._in_transaction.add(task)
+                try:
+                    yield tx
+                finally:
+                    self._in_transaction.discard(task)
+                await finish_cleanup(tx.commit())
 
     @contextlib.asynccontextmanager
-    async def _borrowed(
+    async def _locked(
         self, free: asyncio.LifoQueue[Connection | None]
     ) -> AsyncIterator[Connection]:
+        """A connection with the write lock. What is not committed is rolled back."""
         limit_s = self.settings.statement_timeout_s
         try:
             async with asyncio.timeout(limit_s):
                 connection = await free.get()
         except TimeoutError:
-            msg = f"{_OPEN_TRANSACTIONS} transactions of this client are open for {limit_s:g} s"
+            msg = f"the open transactions of this client have not ended within {limit_s:g} s"
             raise Unavailable(msg) from None
         if connection is None:
             free.put_nowait(None)  # for the next one that waits
             msg = "the client was closed"
             raise Unavailable(msg)
         try:
+            await self._begin(connection, limit_s)
             yield connection
         finally:
             try:
@@ -359,7 +397,9 @@ class SqliteStore(SqliteFeeds):
             else:
                 return
 
-    def join(self, conn: Any) -> Bound:  # noqa: ANN401  # the driver connection of the application
+    def join(self, conn: Any) -> Open | Bound:  # noqa: ANN401  # of the driver, or `run.conn`
+        if isinstance(conn, Open):
+            return conn
         aiosqlite = sys.modules.get("aiosqlite")  # not imported: then `conn` has another type
         if isinstance(conn, sqlite3.Connection) or (
             aiosqlite is not None and isinstance(conn, aiosqlite.Connection)
@@ -371,7 +411,7 @@ class SqliteStore(SqliteFeeds):
         )
         raise TypeError(msg)
 
-    def in_transaction(self, tx: Bound) -> bool:
+    def in_transaction(self, tx: Open | Bound) -> bool:
         """So the hints go out at once. Each worker sees the commit itself, see `listen()`.
 
         And nobody could wait for the end: `sqlite3.Connection` permits no weak reference.
@@ -402,6 +442,8 @@ class SqliteStore(SqliteFeeds):
                 else:
                     for name in news.types:
                         on_hint(Hint("task", name))
+                    for name in news.workflows:
+                        on_hint(Hint("run", name))
                 seen = news.version
                 for task_id in news.cancelled - cancelled:
                     on_hint(Hint("cancel", str(task_id)))
@@ -417,7 +459,9 @@ class SqliteStore(SqliteFeeds):
             "limit_key": task.limit_key,
             "input": task.input_json,
         }
-        [(task_id, _)] = await _insert(tx, queue.ENQUEUE, values)
+        [(task_id, _, run_id)] = await tx.rows(queue.ENQUEUE, values)
+        if task.run_id is not None and run_id != task.run_id:
+            raise key_in_use(task_id, task)
         return int(task_id)
 
     async def enqueue_many(self, tx: Handle | Bound, tasks: list[NewTask]) -> list[int]:
@@ -426,8 +470,18 @@ class SqliteStore(SqliteFeeds):
             return []
         texts = await asyncio.to_thread(_json_list, tasks)  # a large call: not on the event loop
         values = {**_shared_values(tasks[0]), "tasks": texts}
-        rows = await _insert(tx, queue.ENQUEUE_MANY, values)
-        return await asyncio.to_thread(_ids, tasks, rows)
+        if tasks[0].run_id is None:
+            rows = await tx.rows(queue.ENQUEUE_MANY, values)
+            return await asyncio.to_thread(_ids, tasks, rows)
+        assert not isinstance(tx, Short)  # noqa: S101  # a run always has an open transaction
+        async with self.atomic(tx):
+            rows = await tx.rows(queue.ENQUEUE_MANY, values)
+            foreign = {id for id, _, run_id in rows if run_id != tasks[0].run_id}
+            ids = await asyncio.to_thread(_ids, tasks, rows)
+            for task, task_id in zip(tasks, ids, strict=True) if foreign else ():
+                if task_id in foreign:
+                    raise key_in_use(task_id, task)
+        return ids
 
     async def claim(  # noqa: PLR0913  # every argument is a distinct input of the claim
         self,
@@ -440,20 +494,17 @@ class SqliteStore(SqliteFeeds):
         workflows: Sequence[str] = (),
         token: UUID | None = None,
     ) -> Claim:
-        del workflows  # a worker that has some does not start
         token = token or uuid4()
-        if not await tx.read(lambda db: queue.can_start(db, types)):
+        if not await tx.read(lambda db: queue.can_start(db, types, workflows)):
             return Claim([])
-        rows, again = await tx.write(
-            lambda db: queue.claim(db, types, count, worker=worker, lease_s=lease_s, token=token)
-        )
+        start = partial(queue.claim, worker=worker, lease_s=lease_s, token=token)
+        rows, again = await tx.write(lambda db: start(db, types, workflows, count))
         return Claim([TaskRow(**_record(queue.TASK_COLUMNS, row)) for row in rows], again)
 
     async def next_wake(
         self, tx: Handle, types: list[str], since_s: float, *, workflows: Sequence[str] = ()
     ) -> float | None:
-        del workflows
-        return await tx.read(lambda db: queue.next_wake(db, types, since_s))
+        return await tx.read(lambda db: queue.next_wake(db, types, workflows, since_s))
 
     async def complete(self, tx: Handle, completions: list[Completion]) -> list[Applied]:
         if len(completions) > 256 or len({c.id for c in completions}) != len(completions):  # noqa: PLR2004
@@ -461,6 +512,11 @@ class SqliteStore(SqliteFeeds):
             raise InvalidInput(msg)
         backoff_s = self.settings.backoff_s
         return await tx.write(lambda db: queue.complete(db, completions, backoff_s))
+
+    async def mark_started(
+        self, tx: Handle, leases: list[tuple[int, UUID]], lease_s: float
+    ) -> set[int]:
+        return await tx.write(lambda db: queue.mark_started(db, leases, lease_s))
 
     async def renew(
         self, tx: Handle, leases: list[tuple[int, UUID]], lease_s: float
@@ -506,7 +562,7 @@ class SqliteStore(SqliteFeeds):
                     finished_at = CASE WHEN state = 'queued' THEN :now ELSE finished_at END
                 WHERE id = :id AND state IN ('queued', 'running') RETURNING state
                 """,
-                {"id": task_id, "now": time.time()},
+                {"id": row_id(task_id), "now": time.time()},
             ).fetchone()
         )
         return None if row is None else State(row[0])
@@ -519,9 +575,10 @@ class SqliteStore(SqliteFeeds):
                     UPDATE fronta_tasks SET state = 'queued', parked = 0, reason = NULL,
                         run_at = ?, max_attempts = attempt + 1, cancel_requested_at = NULL,
                         finished_at = NULL
-                    WHERE id = ? AND state IN ('failed', 'cancelled') RETURNING type
+                    WHERE id = ? AND state IN ('failed', 'cancelled') AND run_id IS NULL
+                    RETURNING type
                     """,
-                    (time.time(), task_id),
+                    (time.time(), row_id(task_id)),
                 ).fetchone()
             )
         except sqlite3.IntegrityError as exc:
@@ -531,37 +588,44 @@ class SqliteStore(SqliteFeeds):
         task = await self.get_task(tx, task_id)
         if task is None:
             raise TaskNotFound(f"no task {task_id}")
+        if task.run_id is not None:
+            raise NotRequeueable(
+                f"task {task_id} belongs to a run of {task.workflow!r}: only the workflow can start"
+                " it again (`run.retry`)"
+            )
         raise NotRequeueable(
             f"task {task_id} is {task.state.value}; only failed or cancelled tasks can be requeued"
         )
 
     async def get_task(self, tx: Handle, task_id: int) -> TaskRow | None:
-        query = _select(queue.TASK_COLUMNS, "fronta_tasks WHERE id = ?")
+        columns = [*queue.TASK_COLUMNS, "gate"]
+        query = _select(columns, "fronta_tasks WHERE id = ?")
 
         def get(db: sqlite3.Connection) -> TaskRow | None:
-            row = db.execute(query, (task_id,)).fetchone()
+            row = db.execute(query, (row_id(task_id),)).fetchone()
             if row is None:
                 return None
-            values = dict(zip(queue.TASK_COLUMNS, row, strict=True))
-            waiting = queue.waiting(db, values, time.time())
-            return TaskRow(**_record(queue.TASK_COLUMNS, row), waiting=waiting)
+            waiting = queue.waiting(db, dict(zip(columns, row, strict=True)), time.time())
+            return TaskRow(**_record(queue.TASK_COLUMNS, row[:-1]), waiting=waiting)
 
         return await tx.read(get)
 
     async def list_tasks(self, tx: Handle, flt: TaskFilter) -> list[TaskSummary]:
-        if flt.run_id is not None:
-            return []  # there are no runs
         conditions = ["id < :before"]
         values: dict[str, Any] = {
-            "before": sys.maxsize if flt.before is None else flt.before,
+            "before": sys.maxsize if flt.before is None else row_id(flt.before),
             "type": flt.type,
             "key": flt.key,
+            "run_id": None if flt.run_id is None else row_id(flt.run_id),
             "limit": flt.limit,
         }
         states: list[State | None] = [flt.state]
-        if flt.key is not None:
+        if flt.run_id is not None:
+            source = "fronta_tasks INDEXED BY fronta_tasks_run_idx"
+            conditions.append("run_id = :run_id")
+            states = list(State) if flt.state is None else states
+        elif flt.key is not None:
             source = "fronta_tasks INDEXED BY fronta_tasks_key_idx"
-            conditions.append("key = :key")
         elif flt.type is not None:
             # One range for each state: the index gives the order of the ids only within one.
             source = "fronta_tasks INDEXED BY fronta_tasks_type_state_idx"
@@ -570,6 +634,8 @@ class SqliteStore(SqliteFeeds):
             source = "fronta_tasks INDEXED BY fronta_tasks_state_idx"
         else:
             source = "fronta_tasks"
+        if flt.key is not None:
+            conditions.append("key = :key")
         if flt.type is not None:
             conditions.append("type = :type")
         if states != [None]:
@@ -683,9 +749,12 @@ class SqliteStore(SqliteFeeds):
         return await tx.read(_stats)
 
     async def purge_tasks(self, tx: Handle, retention_s: float, batch: int) -> int:
+        # The events of a run bring the results of its tasks.
         old = """
-            SELECT id FROM fronta_tasks INDEXED BY fronta_tasks_finished_idx
+            SELECT id FROM fronta_tasks t INDEXED BY fronta_tasks_finished_idx
             WHERE state IN ('succeeded', 'failed', 'cancelled') AND finished_at < ?
+                AND (run_id IS NULL OR NOT EXISTS (SELECT 1 FROM fronta_run_events e
+                    WHERE e.workflow = t.workflow AND e.run_id = t.run_id))
             ORDER BY finished_at LIMIT ?
         """
         before = time.time() - retention_s
@@ -693,33 +762,6 @@ class SqliteStore(SqliteFeeds):
             return 0
         purge = f"DELETE FROM fronta_tasks WHERE id IN ({old})"  # noqa: S608  # constant text
         return await tx.write(lambda db: db.execute(purge, (before, batch)).rowcount)
-
-    # ------------------------------------------------------------------ runs
-
-    def atomic(self, *_: Any, **__: Any) -> NoReturn:  # noqa: ANN401
-        msg = (
-            "client.run() and Worker(workflows=...) need PostgreSQL: the SQLite store has no"
-            " workflow runs"
-        )
-        raise ConfigurationError(msg)
-
-    async def open_run(self, *_: Any, **__: Any) -> NoReturn:  # noqa: ANN401
-        self.atomic()
-
-    lock_run = next_run = run_events = save_run = fail_run = open_run
-    retry = cancel_run = mark_started = open_run
-
-    async def list_runs(self, *_: Any) -> list[RunRow]:  # noqa: ANN401
-        return []
-
-    async def get_run(self, *_: Any) -> None:  # noqa: ANN401
-        """There is none."""
-
-    async def workflow_backlog(self, *_: Any) -> list[WorkflowStats]:  # noqa: ANN401
-        return []
-
-    async def purge_runs(self, *_: Any) -> int:  # noqa: ANN401
-        return 0
 
 
 def _shared_values(task: NewTask) -> dict[str, Any]:
@@ -731,13 +773,10 @@ def _shared_values(task: NewTask) -> dict[str, Any]:
         "run_at": None if task.run_at is None else task.run_at.timestamp(),
         "metadata": task.metadata_json,
         "now": time.time(),
+        "run_id": task.run_id,
+        "workflow": task.workflow,
+        "gate": task.gate,
     }
-
-
-async def _insert(tx: Handle | Bound, sql: str, values: dict[str, Any]) -> list[Any]:
-    if isinstance(tx, Bound):
-        return await tx.insert(sql, values)
-    return await tx.write(lambda db: db.execute(sql, values).fetchall())
 
 
 def _json_list(tasks: list[NewTask]) -> str:
@@ -749,17 +788,17 @@ def _json_list(tasks: list[NewTask]) -> str:
     return f"[{','.join(texts)}]"
 
 
-def _ids(tasks: list[NewTask], rows: list[tuple[int, str | bytes | None]]) -> list[int]:
+def _ids(tasks: list[NewTask], rows: list[tuple[int, str | bytes | None, Any]]) -> list[int]:
     """The ids in the order of `tasks`. That of RETURNING is not specified.
 
     A connection of the application can give its texts as bytes: these are always UTF-8.
     """
     of_key = {
         key if isinstance(key, str) else key.decode(): task_id
-        for task_id, key in rows
+        for task_id, key, _ in rows
         if key is not None
     }
-    without_key = iter(sorted(task_id for task_id, key in rows if key is None))
+    without_key = iter(sorted(task_id for task_id, key, _ in rows if key is None))
     return [next(without_key) if task.key is None else of_key[task.key] for task in tasks]
 
 
@@ -905,6 +944,20 @@ def _pauses(db: sqlite3.Connection) -> list[PauseRow]:
     ]
 
 
+_ACTIVE = """
+SELECT count(*) FILTER (WHERE state = 'queued' AND run_at <= :now),
+    count(*) FILTER (WHERE state = 'queued' AND run_at > :now),
+    count(*) FILTER (WHERE state = 'queued' AND parked),
+    count(*) FILTER (WHERE state = 'running'),
+    min(run_at) FILTER (WHERE state = 'queued'), min(lease_until),
+    max(state = 'queued' AND NOT parked AND run_at < :since)
+        AND NOT max(max(coalesce(started_at, 0), coalesce(claimed_at, 0)) > :since),
+    max(gate)
+FROM fronta_tasks INDEXED BY fronta_tasks_type_state_idx
+WHERE type = :type AND state IN ('queued', 'running')
+"""
+
+
 def _stats(db: sqlite3.Connection) -> dict[str, Any]:
     now = time.time()
     since = now - 60
@@ -920,18 +973,14 @@ def _stats(db: sqlite3.Connection) -> dict[str, Any]:
     )
     types = []
     for name in sorted({name for (name,) in named} | published.keys()):
-        due, scheduled, parked, oldest, running, lease_until, late = db.execute(
-            "SELECT count(*) FILTER (WHERE state = 'queued' AND run_at <= :now),"
-            " count(*) FILTER (WHERE state = 'queued' AND run_at > :now),"
-            " count(*) FILTER (WHERE state = 'queued' AND parked),"
-            " min(run_at) FILTER (WHERE state = 'queued'),"
-            " count(*) FILTER (WHERE state = 'running'), min(lease_until),"
-            " max(state = 'queued' AND NOT parked AND run_at < :since)"
-            " AND NOT max(coalesce(started_at, 0) > :since)"
-            " FROM fronta_tasks INDEXED BY fronta_tasks_type_state_idx"
-            " WHERE type = :type AND state IN ('queued', 'running')",
-            {"type": name, "now": now, "since": since},
-        ).fetchone()
+        values = {"type": name, "now": now, "since": since}
+        queues = db.execute(_ACTIVE, values).fetchall()
+        if queues[0][-1]:  # each workflow with `decide_start` counts for itself: it needs its class
+            queues = db.execute(f"{_ACTIVE} GROUP BY gate", values).fetchall()
+        due, scheduled, parked, running = (sum(q[n] for q in queues) for n in range(4))
+        oldest = min((q[4] for q in queues if q[4] is not None), default=0.0)
+        lease_until = min((q[5] for q in queues if q[5] is not None), default=0.0)
+        workflow = None
         tags, limit, paused = published.get(name, ("[]", None, False))
         if name not in published:
             if not due + scheduled + running:
@@ -941,15 +990,19 @@ def _stats(db: sqlite3.Connection) -> dict[str, Any]:
             waiting = queue.blocked(db, limit, now, paused=bool(paused))
             if waiting is None and due and due == parked:
                 waiting = Waiting.KEY_LIMIT
-            elif waiting is None and late and not _has_ended(db, name, since):
-                waiting = Waiting.NO_STARTS
+            elif waiting is None:
+                late = (gate for *_, is_late, gate in queues if is_late)
+                stuck = next((gate for gate in late if not _has_ended(db, name, gate, since)), None)
+                if stuck is not None:
+                    waiting = Waiting.WORKFLOW if stuck else Waiting.NO_STARTS
+                    workflow = stuck or None
         types.append(
             {
                 "type": name,
                 "tags": json.loads(tags),
                 "limit": limit,
                 "waiting": waiting,
-                "workflow": None,
+                "workflow": workflow,
                 "queued_due": due,
                 "queued_scheduled": scheduled,
                 "queued_parked": parked,
@@ -971,18 +1024,19 @@ def _stats(db: sqlite3.Connection) -> dict[str, Any]:
         "types": types,
         "pauses": _pauses(db),
         "subscriptions": subscriptions(db, now),
-        "workflows": [],
+        "workflows": [asdict(found) for found in backlog(db, None)],
         "recent_failures": recent,
         "last_failures": [_record(columns, row) for row in last],
     }
 
 
-def _has_ended(db: sqlite3.Connection, task_type: str, since: float) -> bool:
-    """Whether a task of this type has started and ended since then."""
+def _has_ended(db: sqlite3.Connection, task_type: str, gate: str, since: float) -> bool:
+    """Whether a task of this type and gate has started and ended since then."""
     row = db.execute(
         "SELECT 1 FROM fronta_tasks INDEXED BY fronta_tasks_finished_idx"
         " WHERE state IN ('succeeded', 'failed', 'cancelled') AND finished_at > :since"
-        " AND started_at > :since AND type = :type LIMIT 1",
-        {"type": task_type, "since": since},
+        " AND max(coalesce(started_at, 0), coalesce(claimed_at, 0)) > :since AND type = :type"
+        " AND gate = :gate LIMIT 1",
+        {"type": task_type, "gate": gate, "since": since},
     ).fetchone()
     return row is not None

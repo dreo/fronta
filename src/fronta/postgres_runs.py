@@ -10,8 +10,8 @@ from psycopg import errors, sql
 from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row, tuple_row
 
-from fronta.errors import NotRequeueable, TaskNotFound
 from fronta.model import Reason, RunDetail, RunEvent, RunRow, State, WorkflowStats
+from fronta.store import retried
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -131,27 +131,17 @@ class PostgresRuns:
         finished_at: datetime | None,
         delay_s: float,
     ) -> str | None:
-        duplicate = f"task {task_id} has an active duplicate"
         async with conn.cursor(row_factory=tuple_row) as cur:
             try:
                 await cur.execute(
                     "SELECT * FROM fronta.retry(%s, %s, %s, %s, %s)",
                     (run.workflow, run.id, task_id, finished_at, delay_s),
                 )
-            except errors.UniqueViolation as exc:  # it came in this moment; nothing commits
-                raise NotRequeueable(duplicate) from exc
-            row = await cur.fetchone()
+                row = await cur.fetchone()
+            except errors.UniqueViolation:  # it came in this moment; nothing commits
+                row = ("duplicate", None)
         assert row is not None  # noqa: S101  # it always answers
-        outcome, task_type = row
-        if outcome == "duplicate":
-            raise NotRequeueable(duplicate)
-        if outcome == "missing":
-            msg = f"run {run.key!r} has no task {task_id}, or it was purged"
-            raise TaskNotFound(msg)
-        if outcome == State.SUCCEEDED:
-            msg = f"task {task_id} has succeeded; only failed or cancelled tasks can run again"
-            raise NotRequeueable(msg)
-        return str(task_type) if outcome == State.QUEUED else None
+        return retried(run, task_id, *row)
 
     async def list_runs(
         self,
