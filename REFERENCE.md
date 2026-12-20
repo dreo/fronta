@@ -244,7 +244,7 @@ heartbeat, progress, a running cancellation request, pause/resume and purge do n
 - **Claim order** is best-effort among unlocked eligible rows: priority desc, `run_at` asc, id
   asc. A task that its limit does not permit now is skipped and does not block the tasks behind it.
   A claim locks at most as many limits as it wants tasks, those with the best tasks first, so the order
-  between tasks of different limits is approximate.
+  between tasks of different limits is approximate. Without limits it is exact.
 - **Dispatch:** each claim takes up to the worker's free slots and 256 rows, bounded by 512 KiB
   of stored input (`pg_column_size`); the first candidate is always admitted. The worker renews the
   leases of a claim whose answer took long. The last decision comes in the same step of the event
@@ -639,7 +639,7 @@ at startup. Durations are seconds and must be finite; caps are bytes.
 | `FRONTA_DSN` | — | PostgreSQL connection string; required wherever Fronta opens its own connections |
 | `FRONTA_CONCURRENCY` | 10 | attempts a worker runs at once (both executors) |
 | `FRONTA_POOL_SIZE` | 4 | ordinary connections of a client, and the most that its open `transaction()` blocks use in addition; renewals have a reserved connection |
-| `FRONTA_CONNECT_TIMEOUT_S` / `FRONTA_STATEMENT_TIMEOUT_S` | 10 / 30 | connection/readiness and statement deadlines; an operation without any answer ends after the sum of both, so a connection that falls silent cannot hang a worker or a client; your own statements in `transaction()` and `bind()` have only the limit of the server |
+| `FRONTA_CONNECT_TIMEOUT_S` / `FRONTA_STATEMENT_TIMEOUT_S` | 10 / 30 | connection/readiness and statement deadlines; each answer of the database may take the sum of both, so a connection that falls silent cannot hang a worker or a client; your own statements in `transaction()` and `bind()` have only the limit of the server |
 | `FRONTA_LEASE_S` / `FRONTA_HEARTBEAT_S` | 30 / 10 | lease length and heartbeat interval (at most half the lease) |
 | `FRONTA_ATTEMPT_TIMEOUT_S` | 3600 | an attempt that takes longer is stopped |
 | `FRONTA_BACKOFF_S` | 1 | delay before the first retry after an error or a timeout, 0 to 3600; it doubles with each attempt, at most one hour |
