@@ -231,7 +231,8 @@ class Store[TxT](Protocol):
     async def unpark(self, tx: TxT, keys: list[tuple[str, str]]) -> dict[str, int]:
         """Return the next tasks of these (type, limit_key) to the queue: limit -> number."""
 
-    async def stats(self, tx: TxT) -> dict[str, Any]: ...
+    async def stats(self, tx: TxT) -> dict[str, Any]:
+        """The fields of `Stats` as JSON, all from one snapshot."""
 
     async def purge_tasks(self, tx: TxT, retention_s: float, batch: int) -> int:
         """Delete up to `batch` old terminal tasks; returns their number.

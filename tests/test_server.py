@@ -24,7 +24,7 @@ from fronta.model import NewTask
 from fronta.server import create_app
 from fronta.server.service import Service
 from tests.conftest import FAST, free_port, serve, wait_until
-from tests.workers import In, limited_task, sleep_task, timed_task
+from tests.workers import In, limited_task, progress_task, sleep_task, timed_task
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -610,6 +610,19 @@ async def test_mcp_behind_a_reverse_proxy_accepts_the_configured_names_only(prox
             proxied + "/api/v1/task-types", headers={**bearer, "Host": PROXY_HOST}
         )
         assert rest.status_code == 200
+
+
+@pytest.mark.usefixtures("published")
+async def test_rest_and_mcp_show_a_type_that_nobody_has_published(client, api, server):
+    await client.enqueue(progress_task, In())
+    async with mcp_session(server) as session:
+        shown = (await session.call_tool("stats", {})).structured_content
+    for now in (shown, (await api.get("/stats")).json()):
+        assert [(t["type"], t["waiting"]) for t in now["types"]] == [
+            ("progress", "not_published"),
+            ("sleep", None),
+        ]
+        assert (now["recent_failures"], now["last_failures"]) == (0, [])
 
 
 @pytest.mark.usefixtures("published")

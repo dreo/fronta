@@ -314,22 +314,64 @@ RETURNING id, type, state, attempt, reason
     "type",
 )
 
+# `stuck`: nothing holds the type, but a task is due for more than a minute and none has started in
+# the last minute. A free place of a limit is no proof of a missing worker: with short tasks, nearly
+# every look finds one. Each workflow with `decide_start` counts for itself: it needs its class.
+# `recent` is a short range of an index, and only read if a task is late.
 _STATS = sql.SQL("""
+WITH queues AS (
+    SELECT type, gate, count(*) FILTER (WHERE state = 'queued' AND run_at <= now()) AS queued_due,
+        count(*) FILTER (WHERE state = 'queued' AND run_at > now()) AS queued_scheduled,
+        count(*) FILTER (WHERE state = 'queued' AND parked) AS queued_parked,
+        count(*) FILTER (WHERE state = 'running') AS running,
+        min(run_at) FILTER (WHERE state = 'queued' AND run_at <= now()) AS oldest_due,
+        min(lease_until) FILTER (WHERE state = 'running' AND lease_until < now()) AS lease_ended,
+        bool_or(state = 'queued' AND NOT parked AND run_at < now() - interval '1 minute')
+            AND bool_or(greatest(started_at, claimed_at) > now() - interval '1 minute')
+                IS NOT TRUE AS late
+    FROM fronta.tasks WHERE state IN ('queued', 'running') GROUP BY type, gate
+), recent AS MATERIALIZED (
+    SELECT DISTINCT type, gate FROM fronta.tasks
+    WHERE state IN ('succeeded', 'failed', 'cancelled')
+        AND finished_at > now() - interval '1 minute'
+        AND greatest(started_at, claimed_at) > now() - interval '1 minute'
+), active AS (
+    SELECT type, sum(queued_due)::bigint AS queued_due,
+        sum(queued_scheduled)::bigint AS queued_scheduled,
+        sum(queued_parked)::bigint AS queued_parked, sum(running)::bigint AS running,
+        min(oldest_due) AS oldest_due, min(lease_ended) AS lease_ended,
+        min(gate) FILTER (WHERE late AND (type, gate) NOT IN (SELECT type, gate FROM recent))
+            AS stuck
+    FROM queues GROUP BY type
+)
 SELECT jsonb_build_object(
     'types', coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY x.type) FROM (
-        SELECT ty.name AS type, ty.tags, ty.limit_name AS limit,
-            fronta.blocked(ty) AS waiting,  -- why its due tasks cannot start now
-            count(t.id) FILTER (WHERE t.state='queued' AND t.run_at <= now()) AS queued_due,
-            count(t.id) FILTER (WHERE t.state='queued' AND t.run_at > now()) AS queued_scheduled,
-            count(t.id) FILTER (WHERE t.parked AND t.state='queued') AS queued_parked,
-            count(t.id) FILTER (WHERE t.state='running') AS running,
-            extract(epoch FROM now() - min(t.run_at) FILTER (
-                WHERE t.state='queued' AND t.run_at <= now())) AS oldest_due_age_s,
-            extract(epoch FROM now() - min(t.lease_until) FILTER (
-                WHERE t.state='running' AND t.lease_until < now())) AS lease_ended_s
-        FROM fronta.task_types ty LEFT JOIN fronta.tasks t
-            ON t.type=ty.name AND t.state IN ('queued','running') GROUP BY ty.name
+        SELECT coalesce(ty.name, a.type) AS type, coalesce(ty.tags, '{}') AS tags,
+            ty.limit_name AS limit,
+            w.waiting, CASE w.waiting WHEN 'workflow' THEN a.stuck END AS workflow,
+            coalesce(a.queued_due, 0) AS queued_due,
+            coalesce(a.queued_scheduled, 0) AS queued_scheduled,
+            coalesce(a.queued_parked, 0) AS queued_parked, coalesce(a.running, 0) AS running,
+            extract(epoch FROM now() - a.oldest_due) AS oldest_due_age_s,
+            extract(epoch FROM now() - a.lease_ended) AS lease_ended_s
+        FROM fronta.task_types ty FULL JOIN active a ON a.type = ty.name
+            CROSS JOIN LATERAL (SELECT CASE WHEN ty.name IS NULL THEN 'not_published'
+                ELSE coalesce(fronta.blocked(ty), CASE
+                    WHEN a.queued_due > 0 AND a.queued_due = a.queued_parked THEN 'key_limit'
+                    WHEN a.stuck = '' THEN 'no_starts'
+                    WHEN a.stuck <> '' THEN 'workflow' END) END) w(waiting)
     ) x), '[]'::jsonb),
+    'pauses', coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY x.tag, x.task) FROM (
+        SELECT CASE kind WHEN 'task' THEN name END AS task,
+            CASE kind WHEN 'tag' THEN name END AS tag, created_at
+        FROM fronta.pauses
+    ) x), '[]'::jsonb),
+    'recent_failures', (SELECT count(*) FROM (
+        SELECT FROM fronta.tasks
+        WHERE state = 'failed' AND finished_at > now() - interval '15 minutes' LIMIT 1000) x),
+    'last_failures', (SELECT coalesce(jsonb_agg(to_jsonb(x)), '[]'::jsonb) FROM (
+        SELECT id, type, reason, attempt, finished_at FROM fronta.tasks WHERE state = 'failed'
+        ORDER BY finished_at DESC, id DESC LIMIT 5) x),
     'subscriptions', coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY x.name) FROM (
         SELECT s.name, count(e.seq) AS backlog,
             s.backfill IS NOT NULL AS backfill_pending,

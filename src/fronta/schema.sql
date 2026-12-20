@@ -124,6 +124,8 @@ CREATE INDEX IF NOT EXISTS tasks_run_idx ON fronta.tasks (run_id)
     WHERE run_id IS NOT NULL AND state IN ('queued', 'running');
 CREATE INDEX IF NOT EXISTS tasks_finished_idx ON fronta.tasks (finished_at)
     WHERE state IN ('succeeded', 'failed', 'cancelled');
+-- The last failures. A task that succeeds costs it nothing.
+CREATE INDEX IF NOT EXISTS tasks_failed_idx ON fronta.tasks (finished_at, id) WHERE state = 'failed';
 CREATE INDEX IF NOT EXISTS tasks_type_state_idx ON fronta.tasks (type, state, id);
 -- Nearly all tasks succeed. A query that uses this index repeats its condition in its text.
 CREATE INDEX IF NOT EXISTS tasks_state_idx ON fronta.tasks (state, id) WHERE state <> 'succeeded';

@@ -391,7 +391,8 @@ await client.set_limit(name, *, rate=None, per=timedelta(seconds=1), burst=None,
   (`is_set` is false, the numbers are null): `name`, `rate`, `per`, `burst`, `running`,
   `running_per_key`, `updated_at`, `types` that name it, and the use now: `running_now`, `full_keys`
   (keys with `running_per_key` running tasks) and `next_start_s`. If `next_start_s` is above zero, the
-  rate permits the next start after this time. Below zero, it has permitted one for this time.
+  rate permits the next start after this time. Otherwise it permits one now. The number does not say since
+  when, because each start moves it.
 - A task type has the limit of its last publication, also in workers that know an older definition.
 - `running` and `running_per_key` count valid leases, not live processes: a worker that stalled for
   longer than its lease can still execute until its next token check. `rate` counts claims, also those
@@ -411,18 +412,27 @@ neither its name nor one of its tags is paused. A name that no published type ha
 warning in the log. `fronta pause --tag external` and `fronta resume` do the same and print the paused types.
 `stats()` and `fronta stats` show all pauses.
 
-A queued task says why it waits, in `waiting` of `get_task`, and `stats()` says it for each type:
+A queued task says why it waits, in `waiting` of `get_task`, and `stats()` says it for each type. Both tell
+what holds at this moment:
 
 | `waiting` | Meaning |
 |---|---|
+| `not_published` | no worker has ever published its type: none runs yet, or the name is wrong |
 | `scheduled` | `run_at` is in the future (only for a task) |
 | `paused` | its type or one of its tags is paused |
 | `limit_not_set` | nobody has called `set_limit` for its limit |
-| `key_limit` | `running_per_key` tasks with its key run (only for a task) |
+| `key_limit` | `running_per_key` tasks with its key run. For a type: this holds all its due tasks |
 | `parallel_limit` | `running` tasks of the limit run |
 | `rate_limit` | the rate permits the next start later |
-| `workflow` | its workflow has `decide_start`, and it waits for a worker with this class (only for a task) |
-| null | it waits for a free worker that has the type |
+| `workflow` | its workflow has `decide_start`, and it waits for a worker with this class. For a type: `no_starts` for the tasks of one workflow, which `workflow` of the type names |
+| `no_starts` | only for a type: nothing above holds it, but a task is due for more than a minute, and none has started in the last minute |
+| null | it waits for a free worker that has the type. For a type: one may start now, or none is due |
+
+`no_starts` is an observation. Nearly always no worker has the type, or its workers are busy with tasks of
+more than a minute. It is wrong in two cases: under a limit that permits less than one start in a
+minute, for the moment between a free place and the next start; and if other types of a shared limit
+take every place before this one. The opposite also exists: a type that starts some tasks, but too few, has
+null, and `oldest_due_age_s` grows.
 
 How it works:
 
@@ -457,11 +467,14 @@ How it works:
   retries: if it fails, the task is `failed` again. The last error and the attempt count stay; the
   reason and the cancel request are cleared. Missing rows raise
   `TaskNotFound`; other states or an active dedupe-key conflict raise `NotRequeueable`.
-- `await client.stats()` returns `types` (`type`, `tags`, `limit`, `waiting`, `queued_due`,
+- `await client.stats()` returns, all from one moment: `types` (`type`, `tags`, `limit`,
+  [`waiting`](#limits-and-pauses), `workflow`, `queued_due`,
   `queued_scheduled`, `queued_parked` (a part of `queued_due`: their key has no free slot), `running`,
   `oldest_due_age_s`, `lease_ended_s`), `pauses` (`task` or `tag`, `created_at`),
-  `subscriptions` (`name`, `backlog`, `oldest_event_age_s`, `backfill_pending`) and `workflows`
-  ([runs](#errors-in-workflow-code)). Empty ages are null.
+  `subscriptions` (`name`, `backlog`, `oldest_event_age_s`, `backfill_pending`), `workflows`
+  ([runs](#errors-in-workflow-code)), `recent_failures` (the number of the last 15 minutes, at most 1,000)
+  and `last_failures` (five: `id`, `type`, `reason`, `attempt`, `finished_at`). Empty ages are null.
+  `types` also has a type that nobody has published, as long as tasks of it are queued.
   `lease_ended_s` is the age of the oldest lease that ended while its task was running: every worker
   looks for such tasks, so if it grows over a minute, no worker runs. These scan active tasks and
   unacknowledged events; cost grows with both backlogs.
@@ -935,8 +948,9 @@ single-tenant, binds 127.0.0.1 by default and is meant for a trusted network or 
 that terminates TLS.
 
 **Dashboard:** the first view says if the system is healthy, and if not, what blocks: a limit that
-nobody has set, tasks that are due for more than a minute and no worker takes them, workers without a free
-place, no worker at all, a subscription whose events nobody takes. Pauses and the last failures are
+nobody has set, tasks whose type nobody has published, a type of which no task has started in the last
+minute, a workflow whose class no worker has, no worker at all. It also says if tasks start late or fail,
+and if the events of a subscription or a workflow wait, and for how long. Pauses and the last failures are
 below. The other views show the tasks with filters, one task with why it waits or why its last attempt
 ended, all limits with their use, all pauses, and an enqueue form. An operator can set a limit, pause,
 resume and cancel. The address holds the view, so a link to a task works. It is one static page with the
@@ -1037,7 +1051,8 @@ WAL). `tasks_key_idx (key, id) WHERE key IS NOT NULL` serves listing by key over
 events table has an index on `created_at` so expiry checks never scan an unexpired backlog.
 
 `tasks_state_idx` does not contain succeeded tasks, because nearly all old tasks have succeeded. Your own
-query for another state uses it only if its text contains `state <> 'succeeded'`.
+query for another state uses it only if its text contains `state <> 'succeeded'`. `tasks_failed_idx` finds
+the last failures for `stats()`; only a task that fails writes to it.
 
 `gate` is the name of the workflow whose `decide_start` must permit the start, or `''`. It is in the queue
 indexes, so a claim does not read tasks that its worker cannot ask for. `claimed_at` is the time of a

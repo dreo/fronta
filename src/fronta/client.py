@@ -13,6 +13,8 @@ from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal, Self
 from weakref import WeakValueDictionary
 
+from pydantic import TypeAdapter
+
 from fronta import codec
 from fronta.cleanup import finish_cleanup
 from fronta.config import Settings
@@ -30,11 +32,7 @@ from fronta.model import (
     NewTask,
     State,
     Stats,
-    SubscriptionStats,
     TaskFilter,
-    TypeStats,
-    Waiting,
-    WorkflowStats,
     check_name,
 )
 from fronta.postgres import PostgresStore
@@ -53,6 +51,8 @@ if TYPE_CHECKING:
     from fronta.workflow import Workflow
 
 log = logging.getLogger(__name__)
+
+_STATS = TypeAdapter(Stats)  # from the JSON of the store
 
 _UNPARK_KEYS = 500
 """In one transaction, so that a check with many keys does not hold many locks for long."""
@@ -605,19 +605,9 @@ class Client:
             return await self.store.list_runs(conn, workflow, id, before, limit)
 
     async def stats(self) -> Stats:
-        """The active tasks and the waiting reason of each task type, and what else may wait."""
+        """The active tasks of each type, why they wait, and what else may need an operator."""
         async with self.store.short() as conn:
-            counts = await self.store.stats(conn)
-            pauses = await self.store.pauses(conn)
-        return Stats(
-            types=[
-                TypeStats(**{**t, "waiting": t["waiting"] and Waiting(t["waiting"])})
-                for t in counts["types"]
-            ],
-            pauses=pauses,
-            subscriptions=[SubscriptionStats(**s) for s in counts["subscriptions"]],
-            workflows=[WorkflowStats(**w) for w in counts["workflows"]],
-        )
+            return _STATS.validate_python(await self.store.stats(conn))
 
     # ------------------------------------------------------------------ feeds
 

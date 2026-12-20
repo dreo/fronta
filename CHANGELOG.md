@@ -35,8 +35,9 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - Tags: `tags=[...]` of a task type, and `client.pause(tag=)`. After a pause has returned, no worker
   starts such a task, also of a type that a worker publishes later.
 - `fronta pause` and `fronta resume`, each with `--task` or `--tag`.
-- `waiting` in `get_task` and `stats()` says why a task does not start: `scheduled`, `paused`,
-  `limit_not_set`, `key_limit`, `parallel_limit` or `rate_limit`.
+- `waiting` in `get_task` and `stats()` says why a task does not start: `not_published`, `scheduled`,
+  `paused`, `limit_not_set`, `key_limit`, `parallel_limit` or `rate_limit`. For a task type also `no_starts`:
+  nothing holds it, but no task has started in the last minute.
 - `reason` says why the last attempt ended: `error`, `non_retryable`, `invalid_input`,
   `invalid_result`, `timeout`, `shutdown`, `worker_lost` or `cancelled`. It is in `get_task`,
   `list_tasks`, events, REST, MCP, the dashboard and the column `fronta.tasks.reason`.
@@ -61,7 +62,8 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   `fronta[bubblewrap]`. [What each one is for](REFERENCE.md#server).
 - Limits in REST (`GET` and `POST /api/v1/limits`), MCP (`limits`, `set_limit`) and the dashboard.
 - `limits()` also returns the use of each limit now and the limits that nobody has set.
-- `stats()` also returns all pauses, and for each task type how long the worker of a running task is gone.
+- `stats()` also returns all pauses, the number of recent failures, the last five failures, the types that
+  only queued tasks name, and for each task type how long the worker of a running task is gone.
 - `fronta stats`, `fronta task list` and `fronta task get`.
 - The first view of the dashboard says if the system is healthy, and if not, what blocks. Each view and each
   task has its own address.

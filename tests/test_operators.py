@@ -332,6 +332,7 @@ async def test_stats_match_seeded_tasks_and_subscription_backlog(client, conn):
         tags=[],
         limit=None,
         waiting=None,
+        workflow=None,
         queued_due=2,
         queued_scheduled=1,
         queued_parked=0,

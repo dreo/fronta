@@ -210,8 +210,9 @@ def make_mcp(service: Service, body_limit: int) -> tuple[MCPServer[Any], ASGIApp
 
     @tool(
         name="stats",
-        description="What the queue does now: for each task type its active tasks and why the due"
-        " ones wait, all pauses, and the backlog of each subscription.",
+        description="What the queue does now: for each task type its active tasks and why the"
+        " due ones wait, all pauses, the last failures, and the backlog of each subscription and"
+        " workflow.",
     )
     async def stats() -> dict[str, Any]:
         return await service.stats()
