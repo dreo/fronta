@@ -42,21 +42,18 @@ async def _remaining_lease(conn, task_id) -> float:
 
 
 @pytest.mark.postgres
-async def test_a_claim_does_not_wait_for_a_change_of_types_and_later_returns_a_full_lease(
-    client, conn, dsn
-):
+async def test_a_claim_that_waits_for_a_change_returns_a_full_lease(client, conn, dsn):
     await client.set_limit("service", running=2)
     await client.store.publish_types(conn, [limited_task.spec])
     await client.store.enqueue(conn, NewTask("limited", "{}"))
     async with await psycopg.AsyncConnection.connect(dsn) as holder:
         await holder.execute(STOP_CLAIMS)
-        assert await asyncio.wait_for(
-            client.store.claim(conn, types=["limited"], worker="w", lease_s=2, count=16),
-            0.5,
-        ) == Claim([], again=True)
-    rows = (
-        await client.store.claim(conn, types=["limited"], worker="w", lease_s=2, count=16)
-    ).tasks
+        claiming = asyncio.create_task(
+            client.store.claim(conn, types=["limited"], worker="w", lease_s=2, count=16)
+        )
+        await asyncio.sleep(1)
+        assert not claiming.done()
+    rows = (await asyncio.wait_for(claiming, 1)).tasks
     assert len(rows) == 1
     assert await _remaining_lease(conn, rows[0].id) > 1.5
 

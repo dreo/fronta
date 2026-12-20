@@ -38,6 +38,7 @@ from fronta.errors import (
 )
 from fronta.hints import CHANNEL, FEED_CHANNEL, Hints, parse
 from fronta.model import (
+    KIB,
     MIB,
     Applied,
     Claim,
@@ -84,6 +85,8 @@ _OTHER_SCHEMA = (
 
 _CLAIM_DEADLINE_S = 1.0
 """Then a claim returns what it has and asks for another look."""
+_CLAIM_BYTES = 64 * KIB
+"""Values of this size come with the claim."""
 _INSERT_ROWS = 1_000
 _INSERT_BYTES = 4 * MIB
 """Of the inputs in one statement, as JSON in UTF-8; a larger input has its own."""
@@ -106,6 +109,8 @@ _TASK_COLUMNS = (
     "cancel_requested_at", "created_at", "run_at", "started_at", "finished_at", "metadata",
     "run_id", "workflow",
 )  # fmt: skip
+
+_LARGE_COLUMNS = ("input", "error", "metadata")
 
 _SUMMARY_COLUMNS = (
     "id", "type", "state", "reason", "priority", "key", "limit_key", "attempt",
@@ -202,11 +207,28 @@ FROM new LEFT JOIN applied a ON a.id = new.id ORDER BY new.n
 """).format(published=sql.SQL(_PUBLISHED))
 _NEW_IDS = "SELECT nextval('fronta.tasks_id_seq') FROM generate_series(1, %s)"
 
+# The server commits a claim after it has sent the rows. If they do not fit into the buffers of the
+# network and the worker does not read, because its process is stopped or a handler blocks the event
+# loop, the claim stays open, and a pause waits for it. So large values come after the commit.
 _CLAIM = sql.SQL("""
-SELECT {cols} FROM fronta.claim(
-    %(types)s::text[], %(workflows)s::text[], %(worker)s::text, %(lease_s)s::float8,
-    %(deadline_s)s::float8, %(count)s::integer, %(token)s::uuid)
-""").format(cols=_columns(_TASK_COLUMNS))
+SELECT {cols}, small FROM (
+    SELECT *, sum(CASE WHEN pg_column_size(input) > {most} THEN {most} + 1
+        ELSE octet_length(concat(input, error, metadata)) END) OVER () <= {most} AS small
+    FROM fronta.claim(%(types)s::text[], %(workflows)s::text[], %(worker)s::text,
+        %(lease_s)s::float8, %(deadline_s)s::float8, %(count)s::integer, %(token)s::uuid)
+) t
+""").format(
+    cols=sql.SQL(", ").join(
+        sql.SQL("CASE WHEN small THEN {0} END AS {0}").format(sql.Identifier(c))
+        if c in _LARGE_COLUMNS
+        else sql.Identifier(c)
+        for c in _TASK_COLUMNS
+    ),
+    most=_CLAIM_BYTES,
+)
+_LARGE_VALUES = sql.SQL("SELECT {cols} FROM fronta.tasks WHERE id = ANY(%s) AND token = %s").format(
+    cols=_columns(("id", *_LARGE_COLUMNS))
+)
 
 
 def _resource(name: str) -> str:
@@ -264,19 +286,8 @@ SELECT t.id, t.token FROM fronta.tasks t
 JOIN unnest(%(ids)s::bigint[], %(tokens)s::uuid[]) AS r(id, token) ON t.id = r.id
 WHERE t.token = r.token
 """)
-_MARK_STARTED = _with_events(
-    sql.SQL("""
-UPDATE fronta.tasks t SET attempt = t.attempt + 1, started_at = clock_timestamp(),
-    lease_until = clock_timestamp() + make_interval(secs => %(lease_s)s)
-FROM (
-    SELECT t.id, t.token FROM fronta.tasks t
-    JOIN unnest(%(ids)s::bigint[], %(tokens)s::uuid[]) AS r(id, token) ON t.id = r.id
-    WHERE t.token = r.token AND t.started_at IS NULL AND t.cancel_requested_at IS NULL
-    ORDER BY t.id FOR UPDATE OF t
-) l WHERE t.id = l.id AND t.token = l.token
-RETURNING t.id, t.type, t.state, t.attempt, t.reason
-"""),
-    "id",
+_MARK_STARTED = (
+    "SELECT * FROM fronta.mark_started(%(ids)s::bigint[], %(tokens)s::uuid[], %(lease_s)s::float8)"
 )
 
 _PROGRESS = sql.SQL("""
@@ -421,8 +432,10 @@ ON CONFLICT (name) DO UPDATE SET states = EXCLUDED.states, types = EXCLUDED.type
 RETURNING generation, backfill
 """)
 
+# First the row: an open transaction can hold it, and nothing starts as long as `stop_claims` holds.
 _SET_LIMIT = sql.SQL("""
-WITH alone AS MATERIALIZED (SELECT fronta.stop_claims())
+WITH held AS MATERIALIZED (SELECT 1 FROM fronta.limits WHERE name = %(name)s FOR UPDATE),
+    alone AS MATERIALIZED (SELECT fronta.stop_claims() FROM (SELECT count(*) FROM held) held)
 INSERT INTO fronta.limits (name, rate, per_s, burst, running, running_per_key)
 SELECT %(name)s, %(rate)s, %(per_s)s, %(burst)s, %(running)s, %(running_per_key)s FROM alone
 ON CONFLICT (name) DO UPDATE SET rate = EXCLUDED.rate, per_s = EXCLUDED.per_s,
@@ -1049,8 +1062,17 @@ class PostgresStore(PostgresRuns):
         async with conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(_CLAIM, params, binary=True)
             rows = await cur.fetchall()
-        again = bool(rows) and rows[-1]["id"] is None
-        return Claim([_task(rec) for rec in (rows[:-1] if again else rows)], again)
+            again = bool(rows) and rows[-1]["id"] is None
+            if again:
+                rows.pop()
+            small = [rec.pop("small") for rec in rows]
+            if not all(small):
+                await cur.execute(
+                    _LARGE_VALUES, ([rec["id"] for rec in rows], params["token"]), binary=True
+                )
+                large = {rec["id"]: rec for rec in await cur.fetchall()}
+                rows = [rec | large[rec["id"]] for rec in rows if rec["id"] in large]
+        return Claim([_task(rec) for rec in rows], again)
 
     async def next_wake(
         self, conn: Conn, types: list[str], since_s: float, *, workflows: Sequence[str] = ()

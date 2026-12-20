@@ -1,5 +1,5 @@
--- Starts due tasks, best one first. It never waits for another worker: SKIP LOCKED everywhere, and it
--- returns nothing while somebody changes a type, a pause or a limit (see `stop_claims`).
+-- Starts due tasks, best one first. It never waits for another worker: SKIP LOCKED everywhere. Only a change
+-- of a type, a pause or a limit comes first (see `stop_claims`).
 -- A last row without values says that the claim left something out for now: look again soon.
 --
 -- A claim locks the limits under which it starts tasks, so its counts are exact. VOLATILE gives each
@@ -51,10 +51,7 @@ BEGIN
     IF p_count < 1 THEN RETURN; END IF;
     -- If the connection breaks, the release of this claim waits here for its commit.
     PERFORM pg_advisory_xact_lock(hashtextextended(p_token::text, 0));
-    IF NOT pg_try_advisory_xact_lock_shared(hashtextextended('fronta.claim', 0)) THEN
-        RETURN NEXT NULL::fronta.tasks;
-        RETURN;
-    END IF;
+    PERFORM pg_advisory_xact_lock_shared(hashtextextended('fronta.claim', 0));
 
     IF EXISTS (SELECT 1 FROM fronta.task_types ty WHERE ty.name = ANY(p_types) AND ty.limit_name IS NOT NULL) THEN
         v_wanted := ARRAY(
@@ -210,6 +207,27 @@ BEGIN
     IF cardinality(v_ids) < v_cap AND v_again THEN
         RETURN NEXT NULL::fronta.tasks;
     END IF;
+END;
+$fronta$;
+
+-- Starts claimed tasks that waited for `decide_start`, and returns their ids. The others have lost their lease,
+-- are cancelled, or their type was paused in the meantime. The lock is as in a claim: it is a statement of its
+-- own, so the next one sees a pause that has just returned.
+CREATE OR REPLACE FUNCTION fronta.mark_started(p_ids bigint[], p_tokens uuid[], p_lease double precision)
+RETURNS SETOF bigint LANGUAGE plpgsql VOLATILE AS $fronta$
+BEGIN
+    PERFORM pg_advisory_xact_lock_shared(hashtextextended('fronta.claim', 0));
+    RETURN QUERY WITH applied AS (
+        UPDATE fronta.tasks t SET attempt = t.attempt + 1, started_at = clock_timestamp(),
+            lease_until = clock_timestamp() + make_interval(secs => p_lease)
+        FROM (
+            SELECT t.id, t.token FROM fronta.tasks t JOIN unnest(p_ids, p_tokens) r(id, token) ON t.id = r.id
+            WHERE t.token = r.token AND t.started_at IS NULL AND t.cancel_requested_at IS NULL
+                AND NOT EXISTS (SELECT 1 FROM fronta.task_types ty WHERE ty.name = t.type AND ty.paused)
+            ORDER BY t.id FOR UPDATE OF t
+        ) l WHERE t.id = l.id AND t.token = l.token
+        RETURNING t.id, t.type, t.state, t.attempt, t.reason
+    ), published AS ({published}) SELECT applied.id FROM applied;
 END;
 $fronta$;
 

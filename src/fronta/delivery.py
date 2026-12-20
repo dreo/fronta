@@ -198,8 +198,9 @@ class Question(NamedTuple):
 class Decisions:
     """Asks `decide_start` about claimed tasks, for up to `workflow_concurrency` runs at once.
 
-    One transaction holds the lock of the run, asks about each of its tasks and writes all answers
-    together with the changes of the run. The leases of the tasks are renewed meanwhile.
+    One transaction holds the lock of the run, asks about each of its tasks and writes `RunAt` and
+    `Stop` together with the changes of the run. The start of the permitted tasks follows directly.
+    The leases of the tasks are renewed meanwhile.
     """
 
     def __init__(self, client: Client, workflows: dict[str, Workflow], code: WorkflowCode) -> None:
@@ -253,7 +254,10 @@ class Decisions:
                 question.decide(Decision("release"))
 
     async def _ask(self, questions: list[Question]) -> bool:
-        """All answers commit, or nothing. False: the class failed for one of several tasks."""
+        """All answers commit, or nothing. Then the permitted tasks start, if they are not paused.
+
+        False: the class failed for one of several tasks.
+        """
         store, first = self.client.store, questions[0].task
         name, run_id = first.workflow, first.run_id
         assert name is not None and run_id is not None  # noqa: S101, PT018  # a gate needs a run
@@ -274,19 +278,21 @@ class Decisions:
                             if answer is not None:
                                 answers[answer.id] = answer
                     in_code = False
-                renewed_at = time.monotonic()
-                leases = [q.lease for q in questions if q.task.id not in answers]
-                started: set[int] = set()
-                if leases:
-                    started = await store.mark_started(tx.conn, leases, self.settings.lease_s)
-                    tx._hints.add(Hint("feed", State.RUNNING))
                 if answers:
                     applied = await store.complete(tx.conn, list(answers.values()))
                     tx._hints |= self.client._news(applied)
+            # A step of its own: a pause waits for starts, and it must not wait for workflow code.
+            renewed_at = time.monotonic()
+            leases = [q.lease for q in questions if q.task.id not in answers]
+            started: set[int] = set()
+            if leases:
+                async with store.short() as conn:
+                    started = await store.mark_started(conn, leases, self.settings.lease_s)
+                self.client._wake([Hint("feed", State.RUNNING)])
         except RunChanged:
             log.debug("a run of %s has changed during decide_start: called again", name)
             return await self._ask(questions)
-        except Exception as exc:  # the transaction is rolled back
+        except Exception as exc:  # rolled back, or the answers are stored and nothing has started
             return await self._failed(questions, exc, in_code=in_code, late=limit.expired())
         for question in questions:
             self.code.failed_tasks.pop(question.task.id, None)

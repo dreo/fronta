@@ -153,9 +153,11 @@ CREATE OR REPLACE FUNCTION fronta.is_paused(p_type text, p_tags text[]) RETURNS 
         WHERE (p.kind = 'task' AND p.name = p_type) OR (p.kind = 'tag' AND p.name = ANY(p_tags)))
 $fronta$;
 
--- A claim holds this lock in share mode until it commits, and whatever changes a type, a pause or a limit takes
--- it alone and first. So a claim sees one state of them, and after pause() nothing starts. Locks of the rows
--- cannot do it: claims that overlap kept a pause out until its timeout. Here, one that waits stops new claims.
+-- Whatever starts tasks holds this lock in share mode until it commits, and whatever changes a type, a pause or
+-- a limit takes it alone. So a claim sees one state of them, and after pause() nothing starts. Locks of the
+-- rows cannot do it: claims that overlap kept a pause out until its timeout. Here, one that waits stops new
+-- claims. So each of these must be one statement with a short answer, in a transaction of its own: else a
+-- process that is stopped in between would stop all workers.
 CREATE OR REPLACE FUNCTION fronta.stop_claims() RETURNS void LANGUAGE sql VOLATILE AS $fronta$
     SELECT pg_advisory_xact_lock(hashtextextended('fronta.claim', 0))
 $fronta$;

@@ -1,6 +1,8 @@
 """Pauses, limits by the CLI, requeue, stats and task metadata."""
 
 import asyncio
+import secrets
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -18,10 +20,11 @@ from fronta import (
     TypeStats,
     Waiting,
     Worker,
+    codec,
     task,
 )
 from fronta.cli import main
-from fronta.model import Claim
+from fronta.model import NewTask
 from tests.conftest import CLAIM_TOKEN, running_all, settle, wait_until
 from tests.workers import In, fail_task, limited_task, sleep_task
 
@@ -162,8 +165,49 @@ async def test_no_claim_overtakes_a_change_that_waits(client, conn, dsn, change)
         )
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(asyncio.shield(changing), 0.1)
-        assert await client.store.claim(conn, ["limited"], "w", 30, 1) == Claim([], again=True)
+        next_claim = asyncio.create_task(client.store.claim(conn, ["limited"], "w", 30, 1))
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(next_claim), 0.1)
         await claiming.commit()
+        await asyncio.wait_for(changing, 5)
+        assert len((await next_claim).tasks) == (0 if change == "pause" else 1)
+
+
+@pytest.mark.postgres
+async def test_a_claim_ends_also_if_its_worker_does_not_read(client, conn, dsn):
+    """A handler that blocked the event loop kept the claim of a large task open, and any pause."""
+    data = secrets.token_hex(12 * 2**20)  # more than all buffers on the way take
+    async with conn.transaction():
+        await client.store.publish_types(conn, [sleep_task.spec])
+        await client.store.enqueue(conn, NewTask("sleep", codec.encode({"data": data})))
+    claiming = asyncio.create_task(client.store.claim(conn, ["sleep"], "w", 30, 5))
+    for _ in range(20):
+        await asyncio.sleep(0)  # it sends the claim
+    with psycopg.connect(dsn, autocommit=True) as other:  # blocks the event loop
+        other.execute("SET statement_timeout = '2s'")
+        until = time.monotonic() + 2
+        while not (other.execute("SELECT 1 FROM fronta.tasks WHERE state = 'running'").fetchone()):
+            assert time.monotonic() < until
+            time.sleep(0.01)  # as a bad handler
+        other.execute("SELECT fronta.set_paused('task', 'sleep', true)")
+    ((row,), _) = await asyncio.wait_for(claiming, 5)
+    assert row.input == {"data": data}
+
+
+@pytest.mark.postgres
+async def test_a_limit_in_use_by_an_open_transaction_stops_no_other_task(client, conn, dsn):
+    """Then `set_limit` waits. It must not hold the lock of all claims meanwhile."""
+    await client.set_limit("service", running=5)
+    await publish(client, sleep_task.spec)
+    await client.enqueue(sleep_task, In())
+    async with await psycopg.AsyncConnection.connect(dsn) as other:
+        await other.execute("SELECT 1 FROM fronta.limits FOR UPDATE")  # as the end of an attempt
+        changing = asyncio.create_task(client.set_limit("service", running=6))
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(changing), 0.1)
+        claim = await asyncio.wait_for(client.store.claim(conn, ["sleep"], "w", 30, 1), 2)
+        assert len(claim.tasks) == 1
+        await other.commit()
         await asyncio.wait_for(changing, 5)
 
 
