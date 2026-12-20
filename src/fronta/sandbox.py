@@ -15,7 +15,7 @@ import asyncio
 import contextlib
 import ctypes
 import errno
-import fcntl
+import functools
 import json
 import math
 import os
@@ -55,23 +55,26 @@ _CA_FILES = (
 _RESOLVER_FILES = ("/etc/resolv.conf", "/etc/hosts")
 _SYS_PIDFD_OPEN = 434
 _SYS_PIDFD_SEND_SIGNAL = 424
+_MFD_CLOEXEC = 1
 _STATUS_LINE_TIMEOUT_S = 30.0
 _STDERR_CAP = 64 * 1024
 _WORKER_ID_PARTS = 3  # host:pid:starttime
 
-_libc: ctypes.CDLL | None = None
-"""Lazy: portable SDK imports must not load Linux-only APIs. Some Linux CPython builds,
-including uv-managed builds, omit the pidfd wrappers despite a capable running kernel."""
+
+@functools.cache
+def _libc() -> ctypes.CDLL:
+    """Only when needed: portable SDK imports must not load Linux-only APIs.
+
+    Some Linux CPython builds, including those of uv, omit the wrappers for pidfds and
+    `memfd_create` despite a capable running kernel.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    return libc
 
 
 def _syscall(number: int, *args: object) -> int:
-    global _libc  # noqa: PLW0603  # lazy, process-wide handle
-    libc = _libc
-    if libc is None:
-        libc = ctypes.CDLL(None, use_errno=True)
-        libc.syscall.restype = ctypes.c_long
-        _libc = libc
-    return int(libc.syscall(number, *args))
+    return int(_libc().syscall(number, *args))
 
 
 def require_linux() -> None:
@@ -375,19 +378,20 @@ def bwrap_options(sandbox: Sandbox, env: dict[str, str]) -> list[str]:
     return cmd
 
 
-def _pipe_with(data: bytes) -> int:
-    """A descriptor from which bwrap reads `data`; not a file, and not visible to other users."""
-    read_fd, write_fd = os.pipe()
-    try:
-        if len(data) > fcntl.fcntl(write_fd, fcntl.F_GETPIPE_SZ):
-            fcntl.fcntl(write_fd, fcntl.F_SETPIPE_SZ, len(data))  # OSError above 1 MiB
-        os.write(write_fd, data)
-    except BaseException:
-        os.close(read_fd)
-        raise
-    finally:
-        os.close(write_fd)
-    return read_fd
+def _memory_file(data: bytes) -> int:
+    """A descriptor from which bwrap reads `data`: not on a disk, not visible to other users.
+
+    Not a pipe: the kernel limits the pages in all pipes of a user together, so the program in one
+    sandbox could prevent the start of the next one.
+    """
+    fd = int(_libc().memfd_create(b"fronta", _MFD_CLOEXEC))
+    if fd < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    with open(fd, "wb", closefd=False) as file:
+        file.write(data)
+    os.lseek(fd, 0, os.SEEK_SET)
+    return fd
 
 
 def command_env(
@@ -505,9 +509,9 @@ class SandboxProcess:
             options = bwrap_options(sandbox, env)
             options += ["--json-status-fd", str(their_status), "--block-fd", str(their_start)]
             if seccomp := _seccomp_filter():
-                theirs.append(_pipe_with(seccomp))
+                theirs.append(_memory_file(seccomp))
                 options += ["--seccomp", str(theirs[-1])]
-            theirs.append(_pipe_with(b"".join(os.fsencode(text) + b"\0" for text in options)))
+            theirs.append(_memory_file(b"".join(os.fsencode(text) + b"\0" for text in options)))
             proc = await asyncio.create_subprocess_exec(
                 shutil.which(bwrap_path) or bwrap_path,
                 *("--args", str(theirs[-1]), "--", *argv),

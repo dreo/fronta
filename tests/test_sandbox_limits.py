@@ -147,6 +147,15 @@ print(sorted(os.listdir("/proc/self/fd")), [p for p in os.listdir("/proc") if p.
     assert row.result["stdout"].splitlines() == ["False"] * 2 + ["['0', '1', '2', '3'] ['1', '2']"]
 
 
+async def test_the_environment_can_be_large(client, run_worker):
+    """It went to bwrap through a pipe, whose size has a limit, also one for all of a user."""
+    box = Sandbox(env={f"PART_{number}": "x" * 100_000 for number in range(12)})
+    code = "import os; print(sum(len(os.environ[f'PART_{number}']) for number in range(12)))"
+    row = await run_code(client, run_worker, code, box)
+    assert row.state is State.SUCCEEDED, row.error
+    assert row.result["stdout"] == "1200000\n"
+
+
 async def test_the_values_of_env_are_not_in_the_process_list(client, run_worker):
     """Each user of the host can read the command line of each process."""
     key = secrets.token_hex()
