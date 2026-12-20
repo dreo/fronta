@@ -73,6 +73,10 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
 - `stats()` also returns all pauses, the number of recent failures, the last five failures, the types that
   only queued tasks name, and for each task type how long the worker of a running task is gone.
 - `fronta stats`, `fronta task list` and `fronta task get`.
+- Workflow runs in REST (`GET /api/v1/runs`, `/runs/{id}`), MCP (`list_runs`, `get_run`), the CLI (`fronta run
+  list`, `fronta run get`) and the dashboard: the state, the last error with the time of the next try, and
+  the tasks. `list_tasks(run_id=)` lists the tasks of one run.
+  [Rules](REFERENCE.md#look-at-a-run).
 - The first view of the dashboard says if the system is healthy, and if not, what blocks. Each view and each
   task has its own address.
 

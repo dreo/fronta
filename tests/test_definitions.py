@@ -101,6 +101,7 @@ async def test_a_worker_without_a_dsn_fails_at_start_with_a_clear_error(monkeypa
         await Worker(Client(), [sleep_task]).run()  # ... and only a DSN is missing
 
 
+@pytest.mark.postgres  # SQLite stores this schema
 async def test_definitions_are_published_atomically(client, conn):
     """A failed publish leaves no partial definition set behind."""
 

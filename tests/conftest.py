@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import faulthandler
 import os
 import secrets
 import shutil
@@ -34,6 +35,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from fronta import Client, Reason, Settings, State, Worker, sandbox
 from fronta.model import Completion
+from fronta.worker import EXIT_FATAL
 from tests import sqlite_conn
 
 if TYPE_CHECKING:
@@ -206,11 +208,18 @@ async def running(worker: Worker[Any], *, start_timeout: float = 15) -> AsyncIte
 
 @pytest.fixture(autouse=True)
 def _patient_watchdog(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Workers in this process: an overloaded host can stop it for 2 s, which must not end the run.
+    """Workers in this process: an overloaded host can stop it for seconds. The run must go on.
 
-    The watchdog still ends a run that hangs. Workers in their own process test the real one.
+    A loop that is really blocked still ends it. Workers in their own process test the real one.
     """
-    monkeypatch.setattr("fronta.worker._WATCHDOG_TICK_S", 10.0)
+
+    def watch(worker: Worker[Any]) -> None:
+        while not worker._background_stop.wait(1):
+            if time.monotonic() - worker._last_tick > 30:
+                faulthandler.dump_traceback(sys.__stderr__)
+                os._exit(EXIT_FATAL)
+
+    monkeypatch.setattr(Worker, "_watchdog", watch)
 
 
 @pytest.fixture

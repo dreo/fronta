@@ -44,6 +44,7 @@ from fronta.sqlite_file import (
     Connection,
     File,
     Handle,
+    Locked,
     Open,
     Params,
     Short,
@@ -52,6 +53,7 @@ from fronta.sqlite_file import (
     end,
     patiently,
     pause_s,
+    row_id,
 )
 from fronta.sqlite_runs import SqliteRuns, backlog
 from fronta.store import key_in_use
@@ -313,7 +315,8 @@ class SqliteStore(SqliteRuns):
             block = block.outside
 
     @contextlib.asynccontextmanager
-    async def short(self, *, fresh: bool = False) -> AsyncIterator[Short]:  # noqa: ARG002 - a file does not go silent
+    async def short(self, *, fresh: bool = False) -> AsyncIterator[Short]:
+        del fresh  # a file does not fall silent
         async with self._used() as connections:
             yield self._short(connections, self.settings.statement_timeout_s)
 
@@ -385,7 +388,7 @@ class SqliteStore(SqliteRuns):
         while True:
             try:
                 await connection.call(_begin_immediate)
-            except Unavailable:
+            except Locked:
                 if time.monotonic() >= ends:
                     raise
                 await asyncio.sleep(pause_s())
@@ -557,7 +560,7 @@ class SqliteStore(SqliteRuns):
                     finished_at = CASE WHEN state = 'queued' THEN :now ELSE finished_at END
                 WHERE id = :id AND state IN ('queued', 'running') RETURNING state
                 """,
-                {"id": task_id, "now": time.time()},
+                {"id": row_id(task_id), "now": time.time()},
             ).fetchone()
         )
         return None if row is None else State(row[0])
@@ -573,7 +576,7 @@ class SqliteStore(SqliteRuns):
                     WHERE id = ? AND state IN ('failed', 'cancelled') AND run_id IS NULL
                     RETURNING type
                     """,
-                    (time.time(), task_id),
+                    (time.time(), row_id(task_id)),
                 ).fetchone()
             )
         except sqlite3.IntegrityError as exc:
@@ -597,7 +600,7 @@ class SqliteStore(SqliteRuns):
         query = _select(columns, "fronta_tasks WHERE id = ?")
 
         def get(db: sqlite3.Connection) -> TaskRow | None:
-            row = db.execute(query, (task_id,)).fetchone()
+            row = db.execute(query, (row_id(task_id),)).fetchone()
             if row is None:
                 return None
             waiting = queue.waiting(db, dict(zip(columns, row, strict=True)), time.time())
@@ -608,15 +611,19 @@ class SqliteStore(SqliteRuns):
     async def list_tasks(self, tx: Handle, flt: TaskFilter) -> list[TaskSummary]:
         conditions = ["id < :before"]
         values: dict[str, Any] = {
-            "before": sys.maxsize if flt.before is None else flt.before,
+            "before": sys.maxsize if flt.before is None else row_id(flt.before),
             "type": flt.type,
             "key": flt.key,
+            "run_id": None if flt.run_id is None else row_id(flt.run_id),
             "limit": flt.limit,
         }
         states: list[State | None] = [flt.state]
-        if flt.key is not None:
+        if flt.run_id is not None:
+            source = "fronta_tasks INDEXED BY fronta_tasks_run_idx"
+            conditions.append("run_id = :run_id")
+            states = list(State) if flt.state is None else states
+        elif flt.key is not None:
             source = "fronta_tasks INDEXED BY fronta_tasks_key_idx"
-            conditions.append("key = :key")
         elif flt.type is not None:
             # One range for each state: the index gives the order of the ids only within one.
             source = "fronta_tasks INDEXED BY fronta_tasks_type_state_idx"
@@ -625,6 +632,8 @@ class SqliteStore(SqliteRuns):
             source = "fronta_tasks INDEXED BY fronta_tasks_state_idx"
         else:
             source = "fronta_tasks"
+        if flt.key is not None:
+            conditions.append("key = :key")
         if flt.type is not None:
             conditions.append("type = :type")
         if states != [None]:

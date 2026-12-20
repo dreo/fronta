@@ -108,6 +108,8 @@ async def test_requests_without_a_valid_token_get_401(server):
             ("GET", "/api/v1/tasks"),
             ("GET", "/api/v1/tasks/1"),
             ("POST", "/api/v1/tasks/1/cancel"),
+            ("GET", "/api/v1/runs"),
+            ("GET", "/api/v1/runs/1"),
             ("POST", "/api/v1/pause"),
             ("POST", "/api/v1/resume"),
             ("GET", "/api/v1/limits"),
@@ -212,8 +214,10 @@ async def test_enqueue_validates_against_the_published_schema(api):
 
 @pytest.mark.usefixtures("published")
 async def test_unknown_task_ids_are_404(api):
-    assert (await api.get("/tasks/424242")).status_code == 404
-    assert (await api.post("/tasks/424242/cancel")).status_code == 404
+    for absent in (424242, 10**30):
+        assert (await api.get(f"/tasks/{absent}")).status_code == 404
+        for action in ("cancel", "requeue"):
+            assert (await api.post(f"/tasks/{absent}/{action}")).status_code == 404
 
 
 @pytest.mark.usefixtures("published")
@@ -310,6 +314,8 @@ async def test_mcp_tools_mirror_the_rest_operations(client, server):
             "enqueue",
             "get_task",
             "list_tasks",
+            "list_runs",
+            "get_run",
             "cancel",
             "pause",
             "resume",
@@ -389,6 +395,9 @@ async def test_mcp_takes_only_integers_as_ids(client, published, server):
                 ("cancel", {"id": wrong}),
                 ("requeue", {"id": wrong}),
                 ("get_task", {"id": wrong}),
+                ("get_run", {"id": wrong}),
+                ("list_runs", {"before": wrong}),
+                ("list_tasks", {"run_id": wrong}),
                 ("list_tasks", {"before": wrong}),
                 ("list_tasks", {"limit": wrong}),
             ):
@@ -404,9 +413,12 @@ async def test_rest_takes_only_digits_as_ids(client, api, published):
     for wrong in ("true", f"{task_id}.0", f"0_{task_id}", f"%20{task_id}", f"+{task_id}"):
         for method, path in (
             ("GET", f"/tasks/{wrong}"),
+            ("GET", f"/runs/{wrong}"),
             ("POST", f"/tasks/{wrong}/cancel"),
             ("POST", f"/tasks/{wrong}/requeue"),
             ("GET", f"/tasks?before={wrong}"),
+            ("GET", f"/tasks?run_id={wrong}"),
+            ("GET", f"/runs?before={wrong}"),
             ("GET", f"/tasks?limit={wrong}"),
         ):
             response = await api.request(method, path)

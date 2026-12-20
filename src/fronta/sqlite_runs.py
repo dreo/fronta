@@ -23,8 +23,8 @@ from weakref import WeakValueDictionary
 from fronta import codec
 from fronta import sqlite_queue as queue
 from fronta.cleanup import finish_cleanup
-from fronta.model import Reason, RunEvent, RunRow, State, WorkflowStats
-from fronta.sqlite_file import Bound, Open
+from fronta.model import Reason, RunDetail, RunEvent, RunRow, State, WorkflowStats
+from fronta.sqlite_file import Bound, Open, row_id
 from fronta.store import RunChanged, retried
 
 if TYPE_CHECKING:
@@ -437,7 +437,7 @@ class SqliteRuns:
     async def list_runs(
         self, tx: Handle, workflow: str | None, key: str | None, before: int | None, limit: int
     ) -> list[RunRow]:
-        given = {"workflow = ?": workflow, "key = ?": key, "id < ?": before}
+        given = {"workflow = ?": workflow, "key = ?": key, "id < ?": before and row_id(before)}
         known = {text: value for text, value in given.items() if value is not None}
         query = (
             f"SELECT {_COLUMNS} FROM fronta_runs WHERE {' AND '.join([*known, 'true'])}"  # noqa: S608
@@ -445,6 +445,29 @@ class SqliteRuns:
         )
         rows = await tx.read(lambda db: db.execute(query, (*known.values(), limit)).fetchall())
         return [_run(row) for row in rows]
+
+    async def get_run(self, tx: Handle, run_id: int) -> RunDetail | None:
+        query = f"SELECT {_COLUMNS} FROM fronta_runs WHERE id = ?"  # noqa: S608  # our own names
+
+        def read(db: sqlite3.Connection) -> RunDetail | None:
+            row = db.execute(query, (row_id(run_id),)).fetchone()
+            if row is None:
+                return None
+            run = _run(row)
+            (events,) = db.execute(
+                "SELECT count(*) FROM fronta_run_events WHERE workflow = ? AND run_id = ?",
+                (run.workflow, run.id),
+            ).fetchone()
+            tasks = dict(
+                db.execute(
+                    "SELECT state, count(*) FROM fronta_tasks INDEXED BY fronta_tasks_run_idx"
+                    " WHERE run_id = ? GROUP BY state",
+                    (run.id,),
+                ).fetchall()
+            )
+            return RunDetail(run, events, {s: tasks[s] for s in State if s in tasks})
+
+        return await tx.read(read)
 
     async def workflow_backlog(self, tx: Handle, types: list[str]) -> list[WorkflowStats]:
         return await tx.read(lambda db: backlog(db, types))
@@ -545,12 +568,18 @@ def backlog(db: sqlite3.Connection, types: list[str] | None) -> list[WorkflowSta
     for workflow in sorted(news.keys() | failing.keys() | due.keys()):
         last_error = None
         if workflow in failing:
-            error, key, failures = db.execute(
-                "SELECT error, key, failures FROM fronta_runs INDEXED BY fronta_runs_failing_idx"
-                " WHERE workflow = ? AND failures > 0 ORDER BY updated_at DESC LIMIT 1",
+            error, key, id, failures = db.execute(
+                "SELECT error, key, id, failures FROM fronta_runs"
+                " INDEXED BY fronta_runs_failing_idx WHERE workflow = ? AND failures > 0"
+                " ORDER BY updated_at DESC LIMIT 1",
                 (workflow,),
             ).fetchone()
-            last_error = {**json.loads(error or "{}"), "run": key, "failures": failures}
+            last_error = {
+                **json.loads(error or "{}"),
+                "run": key,
+                "run_id": id,
+                "failures": failures,
+            }
         events, oldest = news.get(workflow, (0, None))
         queued, first = due.get(workflow, (0, None))
         found.append(

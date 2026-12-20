@@ -9,7 +9,7 @@ security model. Pre-1.0, minor versions may change any of it; see the [changelog
 - Python client (enqueue, transactions, task lookup, cancel, durable event subscriptions, limits,
   pause/resume, requeue, stats),
   asyncio and sandboxed-process executors, PostgreSQL queue, `fronta worker`, `fronta server`
-  (REST + MCP + dashboard), `fronta db`, `fronta stats`, `fronta task`, `fronta limit`, `fronta pause`
+  (REST + MCP + dashboard), `fronta db`, `fronta stats`, `fronta task`, `fronta run`, `fronta limit`, `fronta pause`
   and `fronta resume`.
 - Hosts: Linux and macOS for the client, the server and asyncio-only workers; Linux for workers
   containing process tasks.
@@ -426,9 +426,8 @@ await client.set_limit(name, *, rate=None, per=timedelta(seconds=1), burst=None,
 - `await client.limits()` returns all limits, also those that task types name and nobody has set
   (`is_set` is false, the numbers are null): `name`, `rate`, `per`, `burst`, `running`,
   `running_per_key`, `updated_at`, `types` that name it, and the use now: `running_now`, `full_keys`
-  (keys with `running_per_key` running tasks) and `next_start_s`. If `next_start_s` is above zero, the
-  rate permits the next start after this time. Otherwise it permits one now. The number does not say since
-  when, because each start moves it.
+  (keys with `running_per_key` running tasks) and `next_start_s`: the rate permits the next start after
+  this time, at zero now.
 - A task type has the limit of its last publication, also in workers that know an older definition.
 - `running` and `running_per_key` count valid leases, not live processes: a worker that stalled for
   longer than its lease can still execute until its next token check. `rate` counts claims, also those
@@ -493,8 +492,9 @@ How it works:
 
 - `await client.get_task(id)` returns the latest durable row (not an event snapshot), with
   [`waiting`](#limits-and-pauses) for a queued task, and raises `TaskNotFound` when it is absent or
-  purged. `await client.list_tasks(type=, state=, key=,
-  before=, limit=50)` returns summaries, newest first; `before` is the last id of the previous page.
+  purged. `await client.list_tasks(type=, state=, key=, run_id=,
+  before=, limit=50)` returns summaries, newest first; `before` is the last id of the previous page, and
+  `run_id` the number of a [run](#look-at-a-run).
 - `await client.cancel(id)` cancels a queued task at once or asks a running one to stop, and returns
   the state; a finished task raises `NotCancellable`.
 - `pause`, `resume`, `set_limit` and `limits`: [limits and pauses](#limits-and-pauses).
@@ -514,7 +514,7 @@ How it works:
   looks for such tasks, so if it grows over a minute, no worker runs. These scan active tasks and
   unacknowledged events; cost grows with both backlogs.
 - The CLI does the same for an operator: `fronta stats`, `fronta task list --state failed`, `fronta task
-  get ID`, `fronta limit list`. It never prints the token of an attempt, and shows control characters in
+  get ID`, `fronta run list`, `fronta run get ID`, `fronta limit list`. It never prints the token of an attempt, and shows control characters in
   the data of a task as `�`.
 
 ## Workflow runs
@@ -674,9 +674,20 @@ again after 0.5 s, 1 s, 2 s and so on, at most 60 s. Other runs go on. The log h
 `await client.list_runs(workflow=, id=, before=, limit=50)` returns it with the `key`, `state`,
 `cancelled_at`, `failures`, `not_before` and the times of each run, newest first. `workflows` of `stats()`
 has one entry for each workflow with undelivered events, errors, or due tasks that wait for `decide_start`:
-`workflow`, `events`, `oldest_event_age_s`, `failing_runs`, `last_error`, `queued_due` and
-`oldest_due_age_s`. After you have deployed the repaired class, the
+`workflow`, `events`, `oldest_event_age_s`, `failing_runs`, `last_error` (with the `run` and its number
+`run_id`), `queued_due` and `oldest_due_age_s`. After you have deployed the repaired class, the
 runs go on by themselves.
+
+### Look at a run
+
+The dashboard, REST, MCP and the CLI show the runs. A run has two names there: `key` is the id that your
+code gave (`"monday"`), and `id` is the number of its row. Only the number finds one run, because two
+workflows can use the same `key`. The list has no `state` and no traceback. The view of one run has both,
+and also `events` (not delivered yet) and `tasks` (how many in each state). Nothing here locks a run or
+creates one, so you see the last commit, also while `on_events` works.
+
+An operator cannot change a run. Only the code of the workflow starts a task of it again, with `run.retry`
+(`requeue` refuses such a task), and only your code stops it, with `run.cancel`.
 
 ### Retention of runs
 
@@ -972,7 +983,9 @@ Without an extra, the command or `/mcp` (404) says which one to install.
 | list task types | `GET /api/v1/task-types` | `list_task_types` |
 | enqueue | `POST /api/v1/tasks` `{type, input, retries?, priority?, run_at?, key?, limit_key?, metadata?}` → 201 `{id}` | `enqueue` |
 | get task | `GET /api/v1/tasks/{id}` | `get_task` |
-| list tasks | `GET /api/v1/tasks?type&state&key&before&limit` → `{items, next}` | `list_tasks` |
+| list tasks | `GET /api/v1/tasks?type&state&key&run_id&before&limit` → `{items, next}` | `list_tasks` |
+| list runs | `GET /api/v1/runs?workflow&key&before&limit` → `{items, next}` | `list_runs` |
+| get [run](#look-at-a-run) | `GET /api/v1/runs/{id}` | `get_run` |
 | cancel | `POST /api/v1/tasks/{id}/cancel` → `{id, state}` | `cancel` |
 | pause / resume | `POST /api/v1/pause` or `/resume` `{task}` or `{tag}` → `{paused_types}`: all types that are paused now | `pause` / `resume` |
 | requeue | `POST /api/v1/tasks/{id}/requeue` → `{id, state}` | `requeue` |
@@ -982,7 +995,7 @@ Without an extra, the command or `/mcp` (404) says which one to install.
 
 Names, values and rules are those of the [client](#operator-actions); `per` is in seconds. Enqueue validates the input against the published JSON schema and the caps. List returns
 summaries without the JSON columns, newest first, keyset-paginated by id (`before`). Errors: 401
-missing/invalid token, 404 unknown type or id, or a pause of a name that no task type has, 409 not
+missing/invalid token, 404 unknown type, task or run, or a pause of a name that no task type has, 409 not
 cancellable or not requeueable, 413 over the cap, 422 invalid input (schema mismatch, `priority` or
 `retries` outside their range, NUL or lone surrogates, an oversized key, a `run_at` that is not ISO 8601 text with a time zone, a wrong number
 of a limit, an unknown field or query parameter). MCP reports the same cases as tool errors.
@@ -1004,10 +1017,11 @@ that terminates TLS.
 
 **Dashboard:** the first view says if the system is healthy, and if not, what blocks: a limit that
 nobody has set, tasks whose type nobody has published, a type of which no task has started in the last
-minute, a workflow whose class no worker has, no worker at all. It also says if tasks start late or fail,
+minute, a workflow whose class no worker has or whose code fails, no worker at all. It also says if tasks start late or fail,
 and if the events of a subscription or a workflow wait, and for how long. Pauses and the last failures are
 below. The other views show the tasks with filters, one task with why it waits or why its last attempt
-ended, all limits with their use, all pauses, and an enqueue form. An operator can set a limit, pause,
+ended, the [runs](#look-at-a-run) with their state, error and tasks, all limits with their use, all pauses,
+and an enqueue form. An operator can set a limit, pause,
 resume and cancel. The address holds the view, so a link to a task works. It is one static page with the
 vendored Alpine.js over the REST endpoints. Every control is labelled and keyboard-operable, and the page
 fits a 375 px viewport.
@@ -1107,7 +1121,8 @@ events table has an index on `created_at` so expiry checks never scan an unexpir
 
 `tasks_state_idx` does not contain succeeded tasks, because nearly all old tasks have succeeded. Your own
 query for another state uses it only if its text contains `state <> 'succeeded'`. `tasks_failed_idx` finds
-the last failures for `stats()`; only a task that fails writes to it.
+the last failures for `stats()`; only a task that fails writes to it. `tasks_run_idx (run_id, state, id)`
+has only the tasks of runs, and adds about 10% to their WAL.
 
 `gate` is the name of the workflow whose `decide_start` must permit the start, or `''`. It is in the queue
 indexes, so a claim does not read tasks that its worker cannot ask for. `claimed_at` is the time of a
@@ -1129,7 +1144,9 @@ not imported. SQLite 3.37 or later is necessary.
 **What is different.** Tasks, limits, pauses, retries, leases and the server work as on PostgreSQL.
 [Workflow runs](#workflow-runs) keep the same promises, with the rules below. `client.subscribe()` raises
 `ConfigurationError`. All processes must run on one machine, on a local disk. The file is in WAL mode: a
-backup needs `VACUUM INTO` or the backup call of SQLite, not a copy of the file while a process uses it.
+backup needs `VACUUM INTO` or the backup call of SQLite, not a copy of the file while a process uses it. Do
+not delete, move or replace the file while a process uses it: from then on each call raises
+`sqlite3.OperationalError`, until you restart the processes.
 
 **Wake-up.** There is no NOTIFY. Each worker looks every 50 ms if the file has a new commit, so it also
 hears of your own commit after `bind`. It starts scheduled tasks, retries and the tasks of a rate exactly on

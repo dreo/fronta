@@ -547,10 +547,6 @@ class Worker[StateT]:
         self._ends = math.inf  # time (monotonic) when a shutdown gives up on the database
         self._tries: set[asyncio.Timeout] = set()
         self._silent = False  # the last try in the shutdown got no answer
-        self._no_answer: tuple[type[Exception], ...] = (
-            TimeoutError,
-            *client.store.TEMPORARY_ERRORS,
-        )
         self._not_stored: list[str] = []
         self._exit_code = 0
         self._last_tick = time.monotonic()
@@ -601,6 +597,10 @@ class Worker[StateT]:
             finally:
                 self._tries.discard(limit)
                 self._silent = limit.expired()
+
+    @property
+    def _no_answer(self) -> tuple[type[Exception], ...]:
+        return (TimeoutError, *self.client.store.TEMPORARY_ERRORS)
 
     async def run(self, *, until_idle: bool = False) -> int:
         """Work until SIGTERM, SIGINT or `request_shutdown()`, and return the exit code.
