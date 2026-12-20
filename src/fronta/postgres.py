@@ -526,6 +526,7 @@ class PostgresStore:
         pool = self._connections.reserved
         await pool.open()
         async with pool.connection() as conn:
+            conn.prepare_threshold = None  # PREPARE is a second round trip in the same time limit
             yield conn
 
     @contextlib.asynccontextmanager

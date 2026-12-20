@@ -149,9 +149,13 @@ class Attempt:
 
     @property
     def stop_at(self) -> float:
-        """Without another confirmed renewal, the handler must stop now to end before its lease."""
+        """Without another confirmed renewal, the handler must stop now to end before its lease.
+
+        The margin is short enough for a second try: a first renewal starts at most `heartbeat_s`
+        after the last one and takes at most `renew_timeout_s`.
+        """
         settings = self.worker.settings
-        return self._renewed_at + settings.lease_s - settings.heartbeat_s / 2
+        return self._renewed_at + settings.lease_s - settings.heartbeat_s / 4
 
     def stop(self, cause: Reason) -> None:
         """Record the cause (first one wins) and ask the attempt to end.
@@ -196,15 +200,9 @@ class Attempt:
         runner = asyncio.create_task(self.execution.run(), name=f"run-{self.row.id}")
         stop = asyncio.create_task(self._stop_event.wait(), name=f"stop-{self.row.id}")
         try:
-            await asyncio.wait(
-                {runner, stop},
-                timeout=settings.attempt_timeout_s,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
+            await self._watch(runner, stop)
             stopped = not runner.done()
             if stopped:
-                if self.cause is None:
-                    self.cause = Reason.TIMEOUT
                 self.ctx.log.info("stopping attempt: %s", self.cause)
                 await self._stop_execution()
                 await asyncio.wait({runner}, timeout=settings.grace_s)
@@ -238,6 +236,27 @@ class Attempt:
         finally:
             await self._end_runner(runner)
             stop.cancel()
+
+    async def _watch(self, runner: asyncio.Task[str], stop: asyncio.Task[Any]) -> None:
+        """Wait until the execution ends or must stop.
+
+        The attempt watches its lease itself: the renewal loop can wait for a silent connection
+        until long after the lease.
+        """
+        deadline = time.monotonic() + self.worker.settings.attempt_timeout_s
+        while not runner.done() and self.cause is None:
+            now = time.monotonic()
+            if now >= deadline:
+                self.stop(Reason.TIMEOUT)
+            elif now >= self.stop_at:
+                self.ctx.log.warning("lease lost: no confirmed renewal before the deadline")
+                self.stop(Reason.WORKER_LOST)
+            else:  # each confirmed renewal moves `stop_at`
+                await asyncio.wait(
+                    {runner, stop},
+                    timeout=min(deadline, self.stop_at) - now,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
 
     async def _end_runner(self, runner: asyncio.Task[str]) -> None:
         """A controller owns its runner through cleanup, even if cancelled or failed early."""
@@ -843,19 +862,14 @@ class Worker[StateT]:
                 and a.cause is not Reason.WORKER_LOST
                 and (a._renew_requested or started - a._renewed_at >= interval)
             ]
+            due.sort(key=lambda a: a._renewed_at)  # a slow chunk must not delay the oldest leases
             for attempt in due:
                 attempt._renew_requested = False
             for offset in range(0, len(due), 1000):
                 await self._renew_attempts(due[offset : offset + 1000])
-                for attempt in self.attempts.values():
-                    if time.monotonic() >= attempt.stop_at:
-                        attempt.stop(Reason.WORKER_LOST)
-            # The leases began at different times, so a stop can be due before the next tick.
-            now = time.monotonic()
-            ticks = [started + interval, *(a.stop_at for a in self.attempts.values())]
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(
-                    self._renew_now.wait(), min((t - now for t in ticks if t > now), default=0)
+                    self._renew_now.wait(), max(0, interval - (time.monotonic() - started))
                 )
 
     async def _reaper(self) -> None:

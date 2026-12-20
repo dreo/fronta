@@ -195,11 +195,11 @@ adapter prefixed with the correlation fields), `cancelled` (an `asyncio.Event`),
 of the worker) and `progress(value)`. Handlers must honor `asyncio.CancelledError`; a handler whose
 tasks have retries must be safe to run twice.
 
-One worker loop runs every `heartbeat_s / 2` and renews due attempts in chunks of 1,000
-through a reserved connection. Each renewal statement's end-to-end budget is
+One worker loop runs every `heartbeat_s / 2` and renews due attempts in chunks of 1,000, oldest
+lease first, through a reserved connection. Each renewal statement's end-to-end budget is
 `min(statement timeout, (lease - heartbeat) / 2)`, further bounded by the earliest local stop time.
 A missing fenced row stops its attempt as lost; a returned cancellation flag stops it as cancelled.
-Without a confirmed renewal, the worker stops an attempt as lost `heartbeat_s / 2` before its lease
+Without a confirmed renewal, the worker stops an attempt as lost `heartbeat_s / 4` before its lease
 ends, so a handler that honors cancellation has ended before another worker can start the task.
 `heartbeat_s` must be at most `lease_s / 2`.
 

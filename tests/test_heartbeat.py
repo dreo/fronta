@@ -9,6 +9,9 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
+import psycopg
+import pytest
+
 from fronta import Client, Context, Reason, Settings, State, Worker, task
 from fronta.model import NewTask
 from fronta.worker import Attempt
@@ -137,7 +140,7 @@ async def test_expired_attempt_does_not_consume_healthy_renewal_budget(
     assert seen == [healthy.row.id]
 
 
-async def test_renewal_loop_splits_more_than_one_thousand_attempts(
+async def test_renewal_loop_splits_more_than_one_thousand_attempts_oldest_first(
     client, conn, settings, monkeypatch
 ):
     await client.store.publish_types(conn, [sleep_task.spec])
@@ -155,20 +158,22 @@ async def test_renewal_loop_splits_more_than_one_thousand_attempts(
     worker.attempts = {
         row.token: Attempt(worker, row, claimed_at=time.monotonic() - 10) for row in rows
     }
+    worker.attempts[rows[-1].token]._renewed_at -= 1
     original = slow.store.renew
     batches = []
 
     async def observed(c, renewals, lease_s):
         result = await original(c, renewals, lease_s)
-        batches.append(len(renewals))
-        if sum(batches) == 1001:
+        batches.append([i for i, _ in renewals])
+        if sum(map(len, batches)) == 1001:
             worker._background_stop.set()
         return result
 
     monkeypatch.setattr(slow.store, "renew", observed)
     async with slow:
         await asyncio.wait_for(worker._renewals(), 10)
-    assert batches == [1000, 1]
+    assert [len(batch) for batch in batches] == [1000, 1]
+    assert batches[0][0] == rows[-1].id  # the oldest lease goes first
     assert worker.attempts[rows[-1].token].cause is Reason.CANCELLED
     assert all(a.cause is not Reason.WORKER_LOST for a in worker.attempts.values())
 
@@ -209,39 +214,80 @@ async def test_many_running_tasks_share_renewal_statements(
     ) == (0, 1)
 
 
+async def _enqueue_spread(client, definition, count, seconds, sleep_s):
+    """Claims at different times, so that the leases have every phase against the renewal loop."""
+    ids = []
+    for _ in range(count):
+        ids.append(await client.enqueue(definition, In(sleep_s=sleep_s)))
+        await asyncio.sleep(seconds / count)
+    return ids
+
+
+async def test_slow_renewals_keep_the_lease(client, conn, settings, run_worker):
+    """Each answer takes longer than the interval of the loop, but less than the time limit."""
+    slow = Client(settings=settings.model_copy(update={"lease_s": 3.0, "heartbeat_s": 1.0}))
+    async with run_worker(Worker(slow, [sleep_task])):
+        task_id = await client.enqueue(sleep_task, In(sleep_s=5))
+        await wait_until(lambda: _state(client, task_id, State.RUNNING))
+        while await _state(client, task_id, State.RUNNING):
+            async with conn.transaction():
+                await conn.execute("SELECT 1 FROM fronta.tasks FOR UPDATE")
+                await asyncio.sleep(0.7)
+            await asyncio.sleep(0.1)
+    row = await client.get_task(task_id)
+    assert (row.state, row.reason, row.attempt) == (State.SUCCEEDED, None, 1)
+
+
+async def test_one_stuck_renewal_costs_no_lease(client, settings, run_worker, monkeypatch):
+    """The retry fits before the stop, also with the longest heartbeat that a lease permits."""
+    tight = Client(settings=settings.model_copy(update={"lease_s": 6.0, "heartbeat_s": 3.0}))
+    original = tight.store.renew
+    stuck = []
+
+    async def renew(tx, leases, lease_s):
+        if len(leases) == tight.settings.concurrency and not stuck:  # some are due since long
+            stuck.append(len(leases))
+            await asyncio.sleep(60)
+        return await original(tx, leases, lease_s)
+
+    monkeypatch.setattr(tight.store, "renew", renew)
+    async with run_worker(Worker(tight, [sleep_task])):
+        ids = await _enqueue_spread(client, sleep_task, tight.settings.concurrency, 1.5, 8)
+        for task_id in ids:
+            await wait_until(lambda i=task_id: _state(client, i, State.SUCCEEDED), timeout=20)
+    assert stuck
+    assert {(await client.get_task(i)).attempt for i in ids} == {1}
+
+
+@pytest.mark.parametrize("failure", ["refused", "stuck"])
 async def test_unconfirmed_renewals_stop_all_attempts_before_their_lease_ends(
-    client, conn, settings, run_worker, monkeypatch
+    client, settings, run_worker, monkeypatch, failure
 ):
-    stopped, began = {}, []
+    stopped = {}
 
     @task("lease_cascade", input=In)
     async def sleeper(ctx, inp):
-        del inp
-        began.append(ctx.task_id)
         try:
-            await asyncio.sleep(60)
+            await asyncio.sleep(inp.sleep_s)
         finally:
             stopped[ctx.task_id] = datetime.now(UTC)
 
-    async def stall(*_args):
+    async def renew(*_args):
+        if failure == "refused":
+            raise psycopg.OperationalError("simulated outage")
         await asyncio.sleep(60)
 
     slow = {"concurrency": 40, "reaper_interval_s": 60, "lease_s": 3.0, "heartbeat_s": 1.5}
     wide = Client(settings=settings.model_copy(update=slow))
-    monkeypatch.setattr(wide.store, "renew", stall)
-    await client.store.publish_types(conn, [sleeper.spec])
-    ids = [
-        await client.store.enqueue(conn, NewTask(sleeper.name, "{}"), notify=False)
-        for _ in range(40)
-    ]
+    monkeypatch.setattr(wide.store, "renew", renew)
     worker = Worker(wide, [sleeper])
     async with run_worker(worker):
+        ids = await _enqueue_spread(client, sleeper, 40, 0.75, 60)
 
         async def done():
             return len(stopped) == len(ids)
 
         await wait_until(done, timeout=10)
-        assert sorted(stopped) == sorted(began) == ids
-        for row in await client.list_tasks():
-            assert stopped[row.id] < (await client.get_task(row.id)).lease_until
+        ends = {i: (await client.get_task(i)).lease_until for i in ids}
+        assert [i for i in ids if stopped[i] >= ends[i]] == []
     assert not worker.attempts
