@@ -42,6 +42,9 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   `run.cancel` commit together with the events. `Worker(..., workflows=[...])`, `client.list_runs()`,
   `workflows` in `stats()`, and the settings `FRONTA_WORKFLOW_CONCURRENCY`, `FRONTA_WORKFLOW_TIMEOUT_S`,
   `FRONTA_RUN_STATE_CAP` and `FRONTA_RUN_RETENTION_S`. [Rules](REFERENCE.md#workflow-runs).
+- `decide_start` of a workflow decides about each start of its tasks: start, `RunAt(time)` or
+  `Stop(reason)`. New reason `stopped` and new value `workflow` of `waiting`.
+  [Rules](REFERENCE.md#decide_start).
 - The settings `FRONTA_ATTEMPT_TIMEOUT_S` (3600) and `FRONTA_BACKOFF_S` (1) of the worker.
 
 ### Fixed

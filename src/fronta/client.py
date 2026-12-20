@@ -97,7 +97,7 @@ class Transaction:
         except TimeoutError:
             msg = f"run {id!r} of {name!r} is in use for longer than {limit:g} s"
             raise TimeoutError(msg) from None
-        async with Run(self, row)._block() as run:
+        async with Run(self, row, workflow)._block() as run:
             yield run
 
     def _check_active(self) -> None:
@@ -109,13 +109,13 @@ class Transaction:
         self,
         task: TaskDefinition[I, Any],
         input: I | Mapping[str, Any],
-        run: RunRow | None,
+        run: Run | None,
         **options: Any,  # noqa: ANN401  # the options of `enqueue`
     ) -> int:
         self._check_active()
         new = _new_task(self._client.settings, task, input, **options)
         if run is not None:
-            new = replace(new, run_id=run.id, workflow=run.workflow)
+            new = replace(new, run_id=run._row.id, workflow=run._row.workflow, gate=run._gate)
         task_id = await self._client.store.enqueue(self.conn, new, notify=not self._owned)
         self._hints |= _queued(task.name)
         return task_id
@@ -301,7 +301,12 @@ class Client:
     @contextlib.asynccontextmanager
     async def transaction(self) -> AsyncIterator[Transaction]:
         """Commit tasks and your own writes together at the end of the block, or nothing."""
-        async with self.store.long() as conn:
+        async with self._transaction() as tx:
+            yield tx
+
+    @contextlib.asynccontextmanager
+    async def _transaction(self, *, workflow: bool = False) -> AsyncIterator[Transaction]:
+        async with self.store.long(workflow=workflow) as conn:
             tx = Transaction(self, conn, owned=True)
             try:
                 yield tx
@@ -338,7 +343,11 @@ class Client:
         self.store.wake(hints)
 
     def _announce(self, applied: Iterable[Applied]) -> None:
-        """After a commit of the worker: new states for feeds, queued tasks and free limits."""
+        """After a commit of the worker."""
+        self._wake(self._news(applied))
+
+    def _news(self, applied: Iterable[Applied]) -> set[Hint]:
+        """New states for feeds, queued tasks, free limits and events of runs."""
         hints = set()
         for task in applied:
             hints.add(Hint("feed", task.state))
@@ -348,7 +357,7 @@ class Client:
                 hints.add(Hint("limit", task.limit))
             if task.workflow is not None:
                 hints.add(Hint("run", task.workflow))
-        self._wake(hints)
+        return hints
 
     # ------------------------------------------------------------------ tasks
 

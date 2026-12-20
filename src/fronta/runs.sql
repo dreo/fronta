@@ -70,6 +70,26 @@ BEGIN
 END;
 $fronta$;
 
+-- Records that the delivery of these events failed, and returns the seconds until the next try. After the
+-- rollback, somebody else may work on the run or have delivered them already: then it records nothing.
+CREATE OR REPLACE FUNCTION fronta.fail_run(p_run bigint, p_failures integer, p_seqs bigint[], p_error jsonb)
+RETURNS double precision LANGUAGE plpgsql VOLATILE SET enable_seqscan = off AS $fronta$
+DECLARE
+    v_workflow text;
+    v_pause double precision := least(60, 0.5 * power(2, least(p_failures, 10)));
+BEGIN
+    SELECT r.workflow INTO v_workflow FROM fronta.runs r
+        WHERE r.id = p_run AND r.failures = p_failures FOR UPDATE SKIP LOCKED;
+    IF NOT FOUND OR (cardinality(p_seqs) > 0 AND NOT EXISTS (SELECT 1 FROM fronta.run_events e
+            WHERE e.workflow = v_workflow AND e.run_id = p_run AND e.seq = ANY(p_seqs))) THEN
+        RETURN 0;
+    END IF;
+    UPDATE fronta.runs r SET failures = r.failures + 1, error = p_error, updated_at = now(),
+        not_before = now() + make_interval(secs => v_pause) WHERE r.id = p_run;
+    RETURN v_pause;
+END;
+$fronta$;
+
 -- Closes a run and cancels its open tasks. Returns the running ones: they get a cancel request.
 CREATE OR REPLACE FUNCTION fronta.cancel_run(p_workflow text, p_run bigint) RETURNS SETOF bigint
 LANGUAGE plpgsql VOLATILE SET enable_seqscan = off AS $fronta$
@@ -163,21 +183,42 @@ RETURNS bigint LANGUAGE sql VOLATILE SET enable_seqscan = off AS $fronta$
     SELECT count(*) FROM gone
 $fronta$;
 
--- The news and the errors of each workflow that has any.
-CREATE OR REPLACE FUNCTION fronta.workflow_backlog() RETURNS TABLE (workflow text, events bigint,
-    oldest_event_age_s double precision, failing_runs bigint, last_error jsonb)
+-- The news, the errors, and the due tasks that wait for decide_start, of each workflow that has any. With
+-- `p_types`, only the tasks of these types that nothing else holds up: no pause, no limit, and none of
+-- their workflow runs now.
+CREATE OR REPLACE FUNCTION fronta.workflow_backlog(p_types text[]) RETURNS TABLE (workflow text, events bigint,
+    oldest_event_age_s double precision, failing_runs bigint, last_error jsonb, queued_due bigint,
+    oldest_due_age_s double precision)
 LANGUAGE sql STABLE SET enable_seqscan = off AS $fronta$
     WITH news AS (
         SELECT e.workflow, count(*) AS events, min(e.seq) AS first FROM fronta.run_events e GROUP BY e.workflow
     ), failing AS (
         SELECT r.workflow, count(*) AS runs FROM fronta.runs r WHERE r.failures > 0 GROUP BY r.workflow
+    ), due AS (
+        SELECT g.gate AS workflow, sum(d.n)::bigint AS n, min(d.first) AS first
+        FROM fronta.task_types ty CROSS JOIN LATERAL (
+            WITH RECURSIVE gates(gate) AS (  -- one index step for each
+                SELECT ''
+                UNION ALL
+                SELECT (SELECT q.gate FROM fronta.tasks q WHERE q.type = ty.name AND q.state = 'queued'
+                    AND NOT q.parked AND q.gate > g.gate ORDER BY q.gate LIMIT 1)
+                FROM gates g WHERE g.gate IS NOT NULL)
+            SELECT gate FROM gates WHERE gate <> '') g
+        CROSS JOIN LATERAL (
+            SELECT count(*) AS n, min(q.run_at) AS first FROM fronta.tasks q WHERE q.type = ty.name
+                AND q.gate = g.gate AND q.state = 'queued' AND NOT q.parked AND q.run_at <= now()) d
+        WHERE d.n > 0 AND (p_types IS NULL OR (ty.name = ANY(p_types) AND fronta.blocked(ty) IS NULL
+            AND NOT EXISTS (SELECT 1 FROM fronta.tasks r
+                WHERE r.type = ty.name AND r.state = 'running' AND r.gate = g.gate)))
+        GROUP BY g.gate
     )
-    SELECT coalesce(n.workflow, f.workflow), coalesce(n.events, 0), (
+    SELECT workflow, coalesce(n.events, 0), (
             SELECT extract(epoch FROM clock_timestamp() - coalesce(t.finished_at, t.run_at))
             FROM fronta.run_events e JOIN fronta.tasks t ON t.id = e.task_id
             WHERE e.workflow = n.workflow AND e.seq = n.first),
         coalesce(f.runs, 0), (
             SELECT r.error || jsonb_build_object('run', r.key, 'failures', r.failures) FROM fronta.runs r
-            WHERE r.workflow = f.workflow AND r.failures > 0 ORDER BY r.updated_at DESC LIMIT 1)
-    FROM news n FULL JOIN failing f ON f.workflow = n.workflow
+            WHERE r.workflow = f.workflow AND r.failures > 0 ORDER BY r.updated_at DESC LIMIT 1),
+        coalesce(d.n, 0), extract(epoch FROM now() - d.first)
+    FROM news n FULL JOIN failing f USING (workflow) FULL JOIN due d USING (workflow)
 $fronta$;

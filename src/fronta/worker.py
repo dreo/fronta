@@ -25,13 +25,14 @@ import threading
 import time
 from collections import deque
 from contextlib import AbstractAsyncContextManager
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 from fronta import codec, sandbox
 from fronta.cleanup import finish_cleanup
 from fronta.definitions import ProcessTaskDefinition
-from fronta.delivery import Deliveries, WorkflowCode
+from fronta.delivery import Decision, Decisions, Deliveries, Question, WorkflowCode
 from fronta.errors import (
     ConfigurationError,
     InputValidationError,
@@ -126,6 +127,9 @@ class Attempt:
         self, worker: Worker[Any], row: TaskRow, *, claimed_at: float | None = None
     ) -> None:
         self.worker = worker
+        self.decision: asyncio.Future[Decision] | None = None  # the answer of `decide_start`
+        if row.started_at is None:
+            row = replace(row, attempt=row.attempt + 1)  # what it will be when it starts
         self.row = row
         assert row.token is not None  # noqa: S101  # a claimed row always carries a token
         self.token = row.token
@@ -160,6 +164,10 @@ class Attempt:
     @property
     def lease(self) -> tuple[int, UUID]:
         return self.row.id, self.token
+
+    @property
+    def undecided(self) -> bool:
+        return self.decision is not None and not self.started
 
     @property
     def stop_at(self) -> float:
@@ -198,6 +206,8 @@ class Attempt:
         the runner starts in the same step of the event loop.
         """
         try:
+            if self.decision is not None and not await self._permitted(self.decision):
+                return
             self.started = self.cause is None and self.fresh and not self.worker._stopping.is_set()
             if self.started:
                 await self._run_execution()
@@ -206,6 +216,16 @@ class Attempt:
                 await self._complete("release")
         finally:
             self._settled = True
+
+    async def _permitted(self, decision: asyncio.Future[Decision]) -> bool:
+        """Wait for `decide_start`. False: the task has left this worker."""
+        kind, renewed_at, error = await decision
+        if kind == "start":
+            self._renewed_at = renewed_at
+            return True
+        if kind != "gone":
+            await self._complete(kind, data=error)
+        return False
 
     async def _run_execution(self) -> None:  # one settlement protocol
         settings = self.worker.settings
@@ -385,7 +405,7 @@ class Attempt:
 
     async def _complete(
         self,
-        kind: Literal["succeed", "fail", "release"],
+        kind: Literal["succeed", "fail", "release", "postpone"],
         reason: Reason | None = None,
         data: str | None = None,
     ) -> None:
@@ -491,6 +511,7 @@ class Worker[StateT]:
         self.attempts: dict[tuple[int, UUID], Attempt] = {}
         self._completions = _Completions(self._write_completions)
         self._deliveries: Deliveries | None = None
+        self._decisions: Decisions | None = None
         self._wake = asyncio.Event()
         self._renew_now = asyncio.Event()
         self._stopping = asyncio.Event()
@@ -642,6 +663,7 @@ class Worker[StateT]:
         deliveries = None
         if self.workflows:
             code = WorkflowCode(self.client, self._workflow_stuck)
+            self._decisions = Decisions(self.client, self.workflows, code)
             self._deliveries = Deliveries(self.client, self.workflows, code)
             deliveries = asyncio.create_task(self._deliveries.run(), name="deliveries")
             loops.append(deliveries)
@@ -672,7 +694,10 @@ class Worker[StateT]:
         self._background_stop.set()
         for loop_task in loops:
             loop_task.cancel()
-        await asyncio.gather(*loops, return_exceptions=True)
+        asking = [] if self._decisions is None else list(self._decisions.tasks)
+        for decision in asking:
+            decision.cancel()
+        await asyncio.gather(*loops, *asking, return_exceptions=True)
 
     async def _drain(self) -> None:
         """Let running attempts finish within the grace period, then stop and settle the rest.
@@ -684,6 +709,8 @@ class Worker[StateT]:
         cancelled controller still kills its sandbox on the way out) before the worker exits.
         """
         settings = self.settings
+        if self._decisions is not None:
+            self._decisions.stop()
         pending = {a.task for a in self.attempts.values() if a.task is not None}
         if pending and not self._immediate.is_set():
             log.info(
@@ -781,9 +808,12 @@ class Worker[StateT]:
     async def _claim_and_dispatch(self, types: list[str], count: int) -> Claim:
         token, claimed_at = uuid4(), time.monotonic()
         store, lease_s = self.client.store, self.settings.lease_s
+        workflows = sorted(self.workflows)
         try:
             async with store.short() as tx:
-                claim = await store.claim(tx, types, self.worker_id, lease_s, count, token=token)
+                claim = await store.claim(
+                    tx, types, self.worker_id, lease_s, count, workflows=workflows, token=token
+                )
             attempts = [Attempt(self, row, claimed_at=claimed_at) for row in claim.tasks]
             if attempts and not attempts[0].fresh:
                 log.warning("claim took %.1fs; renewing its leases", time.monotonic() - claimed_at)
@@ -801,6 +831,11 @@ class Worker[StateT]:
             return Claim([])
         if attempts:
             self.client._wake([Hint("feed", State.RUNNING)])
+        for attempt, row in zip(attempts, claim.tasks, strict=True):
+            if row.started_at is None:  # it has a gate
+                assert self._decisions is not None  # noqa: S101  # the claim named its workflows
+                attempt.decision = asyncio.get_running_loop().create_future()
+                self._decisions.ask(Question(row, attempt.decision))
         for attempt in attempts:
             self._start_attempt(attempt)
         return claim
@@ -922,6 +957,8 @@ class Worker[StateT]:
             log.warning("lease renewal unconfirmed: %s", exc)
             return
         for attempt in attempts:
+            if attempt.lease not in renewed and attempt.undecided:
+                continue  # perhaps a committed `RunAt` or `Stop`: the decision knows
             if attempt.lease not in renewed:
                 attempt.ctx.log.warning("heartbeat rejected: lease lost")
                 attempt.stop(Reason.WORKER_LOST)
@@ -979,19 +1016,24 @@ class Worker[StateT]:
                 log.warning("reaper failed: %s", exc)
 
     async def _warn_about_missing_workflows(self) -> None:
-        """Events wait without a time limit: somebody must hear of a missing class."""
+        """Events and tasks wait without a time limit: somebody must hear of a missing class."""
         store = self.client.store
         async with store.short() as tx:
-            backlog = await store.workflow_backlog(tx)
-        for workflow, events, age_s, *_ in backlog:
-            if workflow not in self.workflows and (age_s or 0) > _WARN_INTERVAL_S:
-                log.warning(
-                    "%d event(s) of workflow %r wait for a worker that has its class, the oldest"
-                    " for %.0f s",
-                    events,
-                    workflow,
-                    age_s,
-                )
+            backlog = await store.workflow_backlog(tx, sorted(self.definitions))
+        for row in backlog:
+            for what, number, age_s in (
+                ("event(s)", row.events, row.oldest_event_age_s),
+                ("task(s)", row.queued_due, row.oldest_due_age_s),
+            ):
+                if row.workflow not in self.workflows and (age_s or 0) > _WARN_INTERVAL_S:
+                    log.warning(
+                        "%d %s of workflow %r wait for a worker that has its class, the oldest"
+                        " for %.0f s",
+                        number,
+                        what,
+                        row.workflow,
+                        age_s,
+                    )
 
     def _workflow_stuck(self) -> None:
         log.critical("workflow code ignored its cancellation; exiting")

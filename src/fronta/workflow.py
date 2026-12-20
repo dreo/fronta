@@ -8,7 +8,8 @@ one transaction.
 from __future__ import annotations
 
 import contextlib
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Protocol, Self
 
 from fronta import codec
@@ -16,18 +17,47 @@ from fronta.errors import InvalidInput, RunClosed, StateTooLarge
 from fronta.model import Hint, State, check_key, check_name
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping, Sequence
-    from datetime import datetime
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 
     from pydantic import BaseModel
 
     from fronta.client import Transaction
     from fronta.definitions import TaskDefinition
-    from fronta.model import JSON, RunEvent, RunRow
+    from fronta.model import JSON, RunEvent, RunRow, TaskRow
+
+
+@dataclass(frozen=True, slots=True)
+class RunAt:
+    """Answer of `decide_start`: not before this time. Then it is asked again."""
+
+    time: datetime
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.time, datetime) or self.time.tzinfo is None:
+            msg = f"RunAt needs a timezone-aware datetime, got {self.time!r}"
+            raise InvalidInput(msg)
+
+
+@dataclass(frozen=True, slots=True)
+class Stop:
+    """Answer of `decide_start`: cancel the task. Its `error` gets the reason as the message."""
+
+    reason: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.reason, str):
+            msg = f"the reason of Stop must be a text, got {self.reason!r}"
+            raise InvalidInput(msg)
 
 
 class Workflow(Protocol):
     """What a workflow class needs. It does not have to inherit from this one.
+
+    It can also have `async def decide_start(self, run: Run, task: TaskRow) -> RunAt | Stop | None`.
+    Then a worker asks it before each start of a task of the run, also before a retry: None permits
+    the start. It can change `run.state` and enqueue tasks like `on_events`, and the same rules are
+    true for it: the answer commits together with these changes, and the same question can come
+    again after an error or a crash. After an error, the task waits 10 s and does not start.
 
     The class name is the stored name of the workflow. `name = "report"` in the class replaces it;
     then the class can get another name while it has open runs.
@@ -42,10 +72,23 @@ class Workflow(Protocol):
         """
 
 
+async def _no_decision(run: Run, task: TaskRow) -> RunAt | Stop | None:
+    """For a class without the method, also if it had one when the task was added."""
+
+
+def decide_start(workflow: Workflow) -> Callable[[Run, TaskRow], Awaitable[object]]:
+    decide: Callable[[Run, TaskRow], Awaitable[object]]
+    decide = getattr(workflow, "decide_start", _no_decision)
+    return decide
+
+
 def workflow_name(workflow: Workflow) -> str:
     """The stored name of a workflow; raises `TypeError` for something that is none."""
     if isinstance(workflow, type) or not callable(getattr(workflow, "on_events", None)):
         msg = f"a workflow is an object with `async def on_events(run, events)`, got {workflow!r}"
+        raise TypeError(msg)
+    if not callable(getattr(workflow, "decide_start", _no_decision)):
+        msg = f"`decide_start` of {type(workflow).__name__} must be a method"
         raise TypeError(msg)
     name = getattr(type(workflow), "name", type(workflow).__name__)
     if not isinstance(name, str):
@@ -64,9 +107,10 @@ class Run:
     """JSON values of your own. Changes are stored when the block or `on_events` ends."""
     cancelled: bool
 
-    def __init__(self, tx: Transaction, row: RunRow) -> None:
+    def __init__(self, tx: Transaction, row: RunRow, workflow: Workflow) -> None:
         self.id, self.state, self.cancelled = row.key, row.state, row.cancelled_at is not None
         self._tx, self._row = tx, row
+        self._gate = row.workflow if hasattr(workflow, "decide_start") else None
         self._stored_state = codec.encode(row.state)
         self._ended = False
 
@@ -91,7 +135,7 @@ class Run:
         return await self._tx._enqueue(
             task,
             input,
-            self._row,
+            self,
             retries=retries,
             priority=priority,
             run_at=run_at,

@@ -16,7 +16,7 @@ import pytest
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from fronta import Client, Reason, Settings, State, Worker, hints, task
-from fronta.model import NewTask
+from fronta.model import Applied, NewTask
 from tests.conftest import FAST, MAINT_DSN, REPO, wait_until, worker_env
 from tests.workers import In, sleep_task
 
@@ -256,8 +256,8 @@ async def test_the_release_of_a_claim_takes_only_its_own_tasks(client, conn):
     lost = await claim(2, token)
     await client.store.request_cancel(conn, lost[1].id)
     assert await client.store.release_claim(conn, token) == [
-        (lost[0].id, "sleep", State.QUEUED, None),
-        (lost[1].id, "sleep", State.CANCELLED, None),
+        Applied(lost[0].id, "sleep", State.QUEUED, None, None),
+        Applied(lost[1].id, "sleep", State.CANCELLED, None, None),
     ]
     assert await client.store.release_claim(conn, token) == []
     assert (await client.get_task(known.id)).state is State.RUNNING

@@ -215,7 +215,8 @@ a claim, time must be left to start the task and to renew its lease.
 States: `queued -> running -> succeeded | failed | cancelled`. Terminal rows keep result and
 error until purged. The claim is the start: `attempt` counts the starts so far, and a task whose
 attempt ends without a final outcome goes back to `queued` while `attempt < max_attempts`
-(`1 + retries`), otherwise it is `failed`. A retry is the same row. `reason` says why the last ended
+(`1 + retries`), otherwise it is `failed`. For a task whose workflow has
+[`decide_start`](#decide_start), the start is the answer of that method, not the claim. A retry is the same row. `reason` says why the last ended
 attempt gave no result, or why the task is cancelled; it is null before the first attempt ends, after
 a success and after a `requeue`.
 
@@ -231,6 +232,12 @@ a success and after a `requeue`.
 | `non_retryable`, `invalid_input`, `invalid_result` | token | failed | error |
 | `shutdown`: still running after the grace period | token | queued if `attempt < max_attempts` else failed; cancelled if cancel pending | error, `run_at = now` |
 | `worker_lost`: lease expired, found by a reaper | running, lease expired | as `shutdown` | as `shutdown` |
+| claim of a task with `decide_start` | as claim, and the worker has the workflow | running | new token, lease set; `attempt` unchanged, `started_at` null |
+| `decide_start` permits it | token, no cancel pending | running | attempt+1, `started_at`, full lease |
+| `decide_start` returns `RunAt` | token | queued; cancelled if cancel pending | `run_at` as given, its rate limit gets the start back |
+| `decide_start` returns `Stop` | token | cancelled | reason `stopped`, the text in `error.message`, `finished_at` |
+| `decide_start` fails | token | queued; cancelled if cancel pending | error, `run_at = now + 10 s` |
+| lease expired before the answer of `decide_start` | running, lease expired | queued; cancelled if cancel pending | no attempt used, `run_at` kept |
 | release: claimed, but the handler never started | token | queued; cancelled if cancel pending | attempt-1, `started_at` cleared, `run_at` kept, its rate limit gets the start back |
 | cancel request | queued | cancelled | reason `cancelled`, `finished_at` |
 | cancel request | running | running | `cancel_requested_at`; cancel hint after commit |
@@ -309,6 +316,7 @@ once for each `requeue`.** The default is 0: the task never starts twice.
 | `invalid_input` | The stored input does not match the model of the worker | never |
 | `invalid_result` | The result does not match `output`, is too large or cannot be stored | never |
 | `cancelled` | A cancel request stopped the task | never |
+| `stopped` | `decide_start` of its workflow returned `Stop` | only by `run.retry` |
 
 Before retry `n`, the task waits `backoff_s * 2**(n-1)` seconds, at most one hour, with jitter (a
 random delay between the half and the whole of it). The worker that ends the attempt applies its
@@ -377,6 +385,7 @@ A queued task says why it waits, in `waiting` of `get_task`, and `stats()` says 
 | `key_limit` | `running_per_key` tasks with its key run (only for a task) |
 | `parallel_limit` | `running` tasks of the limit run |
 | `rate_limit` | the rate permits the next start later |
+| `workflow` | its workflow has `decide_start`, and it waits for a worker with this class (only for a task) |
 | null | it waits for a free worker that has the type |
 
 How it works:
@@ -460,6 +469,42 @@ together when the block or the method ends, or not at all.
   any more, and new tasks and retries raise `RunClosed`. Running handlers are asked to stop, like after
   `client.cancel`. `run.cancelled` says if it was done.
 
+### `decide_start`
+
+```python
+async def decide_start(self, run, task):
+    if maintenance.until:
+        return fronta.RunAt(maintenance.until)
+    if run.state["spent"] > BUDGET:
+        return fronta.Stop("the budget is used up")
+```
+
+If the class has this method, a worker calls it before each start of a task of its runs, also before
+each retry. `task` is the row, as from `get_task`; `task.attempt` counts the starts before this one.
+
+- None starts the task. `RunAt(time)` puts it back until then (a `datetime` with a time zone; a time in
+  the past asks again at once). `Stop(reason)` ends it: `cancelled` with the reason `stopped`, and
+  `on_events` gets an event with the text in `error`. Waiting and stopping use no attempt and no start
+  of a rate limit.
+- It can change `run.state`, enqueue and cancel like `on_events`. All answers for the claimed tasks of a
+  run are one transaction, one after the other, so they can count each other. It commits before the
+  first handler starts.
+- **It can be asked more than once for one start**, if the worker dies, shuts down or loses its lease
+  after the answer. So a counter in `run.state` counts questions. To count starts, use the events.
+- An error, a wrong return value or more than `workflow_timeout_s` undoes the call. Then the worker asks
+  for each of these tasks alone. The bad one waits 10 s, with the error in its row, and is asked again;
+  it never starts without an answer.
+- While it decides, the task is `running` with `started_at` null, it uses a slot of the worker and its
+  limits, and no event is written. Do not call other services in it: all work on this run waits.
+- Each run costs one transaction for each claim, and runs of the same workflow are asked at the same time
+  up to `workflow_concurrency`. For a longer break of many tasks use `pause`: a task with `RunAt` is
+  claimed and asked again each time.
+- `enqueue` writes into the task whether the class has the method. If a deployment adds the method, the
+  tasks from before start without a question; if it removes the method, all tasks do.
+- A worker without the class does not claim tasks that need its answer, and they cost its claims
+  nothing. `get_task` says `workflow` in `waiting`, and workers that have the task type write a warning
+  each minute.
+
 ### Delivery
 
 A task that has `succeeded`, or is `failed` or `cancelled` for good, is one `RunEvent`: `id`, `type`,
@@ -484,8 +529,9 @@ An error in `on_events`, or a state that cannot be stored, undoes the delivery. 
 again after 0.5 s, 1 s, 2 s and so on, at most 60 s. Other runs go on. The log has the error, and
 `await client.list_runs(workflow=, before=, limit=50)` returns it with the `key`, `state`,
 `cancelled_at`, `failures`, `not_before` and the times of each run, newest first. `stats()["workflows"]`
-has one entry for each workflow with undelivered events or errors: `workflow`, `events`,
-`oldest_event_age_s`, `failing_runs` and `last_error`. After you have deployed the repaired class, the
+has one entry for each workflow with undelivered events, errors, or due tasks that wait for `decide_start`:
+`workflow`, `events`, `oldest_event_age_s`, `failing_runs`, `last_error`, `queued_due` and
+`oldest_due_age_s`. After you have deployed the repaired class, the
 runs go on by themselves.
 
 ### Retention of runs
@@ -727,7 +773,7 @@ at startup. Durations are seconds and must be finite; caps are bytes.
 | `FRONTA_RETENTION_S` | 604800 | terminal tasks and unacknowledged events expire after 7 days |
 | `FRONTA_RUN_RETENTION_S` | 7776000 | a run without open tasks, that nobody has opened, expires after 90 days |
 | `FRONTA_RUN_STATE_CAP` | 64 KiB | UTF-8 bytes of the JSON state of a run |
-| `FRONTA_WORKFLOW_CONCURRENCY` | 4 | runs on which a worker works at once; a worker with workflows can use as many connections more for `transaction()` |
+| `FRONTA_WORKFLOW_CONCURRENCY` | 4 | runs whose events a worker handles at once, and as many that it asks for a start at once |
 | `FRONTA_WORKFLOW_TIMEOUT_S` | 30 | one call of a workflow method |
 | `FRONTA_PURGE_INTERVAL_S` / `FRONTA_PURGE_BATCH` | 600 / 1000 | cleanup interval and maximum rows per deletion batch |
 | `FRONTA_PAYLOAD_CAP` / `FRONTA_RESULT_CAP` | 1 MiB | UTF-8 bytes of the JSON encoding |
@@ -741,11 +787,12 @@ at startup. Durations are seconds and must be finite; caps are bytes.
 Fronta's connections carry an `application_name`, so `pg_stat_activity` tells them apart:
 `fronta-client` (claims, completions and the operations of a client, up to `pool_size`),
 `fronta-transaction` (open `client.transaction()` blocks, up to `pool_size`, none before the first
-one), `fronta-hints` (one, after the first wake-up), `fronta-renewal` (one, if a worker uses the
+one), `fronta-workflow` (open calls of `on_events` and `decide_start` in a worker, up to
+`2 * workflow_concurrency`, none without workflows), `fronta-hints` (one, after the first wake-up), `fronta-renewal` (one, if a worker uses the
 client), `fronta-listener` (one for each worker), `fronta-feed` (one for each open feed) and
 `fronta-init`. A worker whose handlers open
 no transactions therefore uses up to `pool_size + 3` connections, and one with workflows up to
-`workflow_concurrency` more.
+`2 * workflow_concurrency` more (`workflow_concurrency` if no class has `decide_start`).
 
 ## Database
 
@@ -774,6 +821,10 @@ events table has an index on `created_at` so expiry checks never scan an unexpir
 
 `tasks_state_idx` does not contain succeeded tasks, because nearly all old tasks have succeeded. Your own
 query for another state uses it only if its text contains `state <> 'succeeded'`.
+
+`gate` is the name of the workflow whose `decide_start` must permit the start, or `''`. It is in the queue
+indexes, so a claim does not read tasks that its worker cannot ask for. `claimed_at` is the time of a
+claim that waits for `decide_start`; it is null for all other tasks.
 
 ### PostgreSQL configuration
 

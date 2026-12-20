@@ -28,15 +28,13 @@ _OPEN = sql.SQL("""
 INSERT INTO fronta.runs (workflow, key) VALUES (%(workflow)s, %(key)s)
 ON CONFLICT (workflow, key) DO UPDATE SET updated_at = now() RETURNING {columns}
 """).format(columns=_COLUMNS)
+_LOCK = sql.SQL("SELECT {columns} FROM fronta.runs WHERE id = %(id)s FOR UPDATE").format(
+    columns=_COLUMNS
+)
 _NEXT = sql.SQL("SELECT {columns} FROM fronta.next_run(%(workflow)s, %(after)s)").format(
     columns=_COLUMNS
 )
 _LIST = sql.SQL("SELECT {columns} FROM fronta.runs {where} ORDER BY id DESC LIMIT %(limit)s")
-_FAIL = """
-UPDATE fronta.runs SET failures = failures + 1, error = %s::jsonb, updated_at = now(),
-    not_before = now() + make_interval(secs => least(60, 0.5 * power(2, least(failures, 10))))
-WHERE id = %s AND failures = %s RETURNING extract(epoch FROM not_before - now())::float8
-"""
 
 
 def _event(record: tuple[Any, ...]) -> RunEvent:
@@ -61,6 +59,10 @@ class PostgresRuns:
     async def open_run(self, conn: Conn, workflow: str, key: str) -> RunRow:
         (run,) = await self._runs(conn, _OPEN, {"workflow": workflow, "key": key})
         return run
+
+    async def lock_run(self, conn: Conn, run_id: int) -> RunRow | None:
+        runs = await self._runs(conn, _LOCK, {"id": run_id})
+        return runs[0] if runs else None
 
     async def next_run(self, conn: Conn, workflow: str, after: int) -> RunRow | None:
         runs = await self._runs(conn, _NEXT, {"workflow": workflow, "after": after})
@@ -93,9 +95,12 @@ class PostgresRuns:
             (run.workflow, run.id, state_json, seqs),
         )
 
-    async def fail_run(self, conn: Conn, run: RunRow, error_json: str) -> float:
-        row = await (await conn.execute(_FAIL, (error_json, run.id, run.failures))).fetchone()
-        return 0.0 if row is None else float(row[0])
+    async def fail_run(self, conn: Conn, run: RunRow, seqs: list[int], error_json: str) -> float:
+        params = (run.id, run.failures, seqs, error_json)
+        cur = await conn.execute("SELECT fronta.fail_run(%s, %s, %s::bigint[], %s::jsonb)", params)
+        row = await cur.fetchone()
+        assert row is not None  # noqa: S101  # it always answers
+        return float(row[0])
 
     async def cancel_run(self, conn: Conn, run: RunRow) -> list[int]:
         async with conn.cursor(row_factory=tuple_row) as cur:
@@ -150,8 +155,8 @@ class PostgresRuns:
         query = _LIST.format(columns=_COLUMNS, where=where if conditions else sql.SQL(""))
         return await self._runs(conn, query, params)
 
-    async def workflow_backlog(self, conn: Conn) -> list[WorkflowBacklog]:
-        cur = await conn.execute("SELECT * FROM fronta.workflow_backlog()")
+    async def workflow_backlog(self, conn: Conn, types: list[str]) -> list[WorkflowBacklog]:
+        cur = await conn.execute("SELECT * FROM fronta.workflow_backlog(%s::text[])", (types,))
         return [WorkflowBacklog(*row) for row in await cur.fetchall()]
 
     async def purge_runs(

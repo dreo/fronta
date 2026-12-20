@@ -86,6 +86,8 @@ class Reason(StrEnum):
     WORKER_LOST = "worker_lost"
     """The lease ended without an outcome. Nobody can know if the handler ran: perhaps it did."""
     CANCELLED = "cancelled"
+    STOPPED = "stopped"
+    """`decide_start` of its workflow returned `Stop`. The task is cancelled."""
 
 
 class Waiting(StrEnum):
@@ -98,6 +100,8 @@ class Waiting(StrEnum):
     KEY_LIMIT = "key_limit"
     PARALLEL_LIMIT = "parallel_limit"
     RATE_LIMIT = "rate_limit"
+    WORKFLOW = "workflow"
+    """It is due and may start, on a worker that also has the class of its workflow."""
 
 
 class Executor(StrEnum):
@@ -110,14 +114,17 @@ class Completion:
     """A fenced attempt outcome, held only until its durable batch commit.
 
     `fail` has a reason, which decides whether a retry is possible. `release` gives back a task
-    whose handler never started, so it uses no attempt. `data` is JSON: the result or the error.
+    whose handler never started, so it uses no attempt. `stop` and `postpone` are answers of
+    `decide_start`: the task is cancelled, or waits until `run_at` (None: for 10 s, after an error).
+    `data` is JSON: the result or the error.
     """
 
     id: int
     token: UUID
-    kind: Literal["succeed", "fail", "release"]
+    kind: Literal["succeed", "fail", "release", "stop", "postpone"]
     reason: Reason | None = None
     data: str | None = None
+    run_at: datetime | None = None
 
 
 class Applied(NamedTuple):
@@ -342,6 +349,8 @@ class NewTask:
     metadata_json: str | None = None
     run_id: int | None = None
     workflow: str | None = None
+    gate: str | None = None
+    """The workflow whose `decide_start` must permit each start: always that of its own run."""
 
     def __post_init__(self) -> None:
         check_name(self.type)
@@ -395,6 +404,9 @@ class WorkflowBacklog(NamedTuple):
     oldest_event_age_s: float | None
     failing_runs: int
     last_error: dict[str, Any] | None
+    queued_due: int
+    """Due tasks that start only after `decide_start` (parked ones are not counted)."""
+    oldest_due_age_s: float | None
 
 
 @dataclass(frozen=True, slots=True)

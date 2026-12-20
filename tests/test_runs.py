@@ -360,6 +360,29 @@ async def test_errors_in_on_events_repeat_the_same_events(client, caplog, run_wo
     assert "on_events of Broken failed for run 'raise'" in caplog.text
 
 
+async def test_an_old_failure_does_not_mark_a_healthy_run(client, conn):
+    """Another worker can deliver the events between the rollback of a delivery and its record."""
+    store, error = client.store, '{"message": "a bug"}'
+    async with client.run(Recorder(), "a") as run:
+        task_id = await run.enqueue(job_task, Job())
+    await client.cancel(task_id)
+
+    async def deliver(tx) -> tuple[Any, list[int]]:
+        row = await store.next_run(tx.conn, "Recorder", 0)
+        seqs, _events = await store.run_events(tx.conn, row, 10, 1000)
+        return row, seqs
+
+    async with client.transaction() as tx:
+        failed, seqs = await deliver(tx)
+        assert await store.fail_run(conn, failed, seqs, error) == 0  # somebody works on it
+    async with client.transaction() as tx:
+        row, delivered = await deliver(tx)
+        await store.save_run(tx.conn, row, None, delivered)
+    assert await store.fail_run(conn, failed, seqs, error) == 0
+    (row,) = await client.list_runs()
+    assert (row.failures, row.error) == (0, None)
+
+
 async def test_open_runs_do_not_hold_up_completions(client, run_worker):
     """Who holds a run stops only its own events, not the tasks and not the other runs."""
     workflow = Recorder()

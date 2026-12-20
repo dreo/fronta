@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS fronta.tasks (
     max_attempts        integer NOT NULL CHECK (max_attempts >= 1),          -- 1 + retries; requeue: attempt + 1
     run_id              bigint,                                              -- the run that owns it, and
     workflow            text,                                                --   the workflow of this run
+    gate                text NOT NULL DEFAULT '',                            -- the workflow whose decide_start permits a start; '': none
     parked              boolean NOT NULL DEFAULT false,                      -- waits for a slot of its limit_key
     token               uuid,                                                -- execution token, only while running
     lease_until         timestamptz,
@@ -98,7 +99,8 @@ CREATE TABLE IF NOT EXISTS fronta.tasks (
     cancel_requested_at timestamptz,
     created_at          timestamptz NOT NULL DEFAULT now(),
     run_at              timestamptz NOT NULL DEFAULT now(),
-    started_at          timestamptz,
+    claimed_at          timestamptz,                                         -- only with a gate, because then
+    started_at          timestamptz,                                         --   this one waits for decide_start
     finished_at         timestamptz
 ) WITH (fillfactor = 90);
 
@@ -109,12 +111,13 @@ CREATE TABLE IF NOT EXISTS fronta.tasks (
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_active_key_uidx ON fronta.tasks (type, key)
     WHERE key IS NOT NULL AND state IN ('queued', 'running');
 -- The claim order of each type. Types that cannot start (paused, limit reached) cost a claim nothing,
--- and the waiting tasks of a key without a free slot are parked: they leave this index.
-CREATE INDEX IF NOT EXISTS tasks_type_queue_idx ON fronta.tasks (type, priority DESC, run_at, id)
+-- and the waiting tasks of a key without a free slot are parked: they leave this index. Each gate is a
+-- queue of its own, so tasks whose workflow no worker has cost the others nothing.
+CREATE INDEX IF NOT EXISTS tasks_type_queue_idx ON fronta.tasks (type, gate, priority DESC, run_at, id)
     WHERE state = 'queued' AND NOT parked;
-CREATE INDEX IF NOT EXISTS tasks_limit_key_idx ON fronta.tasks (type, limit_key, priority DESC, run_at, id)
+CREATE INDEX IF NOT EXISTS tasks_limit_key_idx ON fronta.tasks (type, limit_key, gate, priority DESC, run_at, id)
     WHERE state = 'queued' AND NOT parked AND limit_key IS NOT NULL;
-CREATE INDEX IF NOT EXISTS tasks_parked_idx ON fronta.tasks (type, limit_key, priority DESC, run_at, id)
+CREATE INDEX IF NOT EXISTS tasks_parked_idx ON fronta.tasks (type, limit_key, gate, priority DESC, run_at, id)
     WHERE state = 'queued' AND parked;
 CREATE INDEX IF NOT EXISTS tasks_running_key_idx ON fronta.tasks (type, limit_key) WHERE state = 'running';
 CREATE INDEX IF NOT EXISTS tasks_run_idx ON fronta.tasks (run_id)

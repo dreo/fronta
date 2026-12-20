@@ -44,7 +44,7 @@ from fronta.model import (
     Waiting,
 )
 from fronta.worker import Worker
-from fronta.workflow import Run, Workflow
+from fronta.workflow import Run, RunAt, Stop, Workflow
 
 __version__: str = version("fronta")
 
@@ -69,6 +69,7 @@ __all__ = [
     "Reason",
     "ResultSerializationError",
     "Run",
+    "RunAt",
     "RunClosed",
     "RunEvent",
     "RunRow",
@@ -77,6 +78,7 @@ __all__ = [
     "Settings",
     "State",
     "StateTooLarge",
+    "Stop",
     "TaskDefinition",
     "TaskEvent",
     "TaskNotFound",

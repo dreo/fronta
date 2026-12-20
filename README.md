@@ -256,6 +256,15 @@ The state, the new tasks and the retries commit together with the events, so eac
 also after a crash. There is no replay of your code: the state is a small JSON document, and the class
 is ordinary Python. [All rules](REFERENCE.md#workflow-runs).
 
+The class can also decide about each start, for example for a maintenance window or a budget of the run
+(`from fronta import RunAt, Stop`):
+
+```python
+    async def decide_start(self, run, task):
+        if run.state["words"] > 10_000:
+            return Stop("enough words")  # or RunAt(time); None starts the task
+```
+
 ## Event feed and workflows
 
 Tasks can enqueue children with `ctx.client.enqueue(...)`; those enqueues commit independently of

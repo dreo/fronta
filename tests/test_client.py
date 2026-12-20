@@ -211,10 +211,14 @@ async def test_a_transaction_commits_tasks_and_own_writes_together(client, conn)
 
 
 @pytest.mark.parametrize(
-    "statement",
-    ["SELECT 1 / 0", "SELECT pg_terminate_backend(pg_backend_pid())", "ROLLBACK"],
+    ("statement", "error"),
+    [
+        ("SELECT 1 / 0", psycopg.errors.InFailedSqlTransaction),
+        ("SELECT pg_terminate_backend(pg_backend_pid())", psycopg.OperationalError),
+        ("ROLLBACK", psycopg.errors.InFailedSqlTransaction),
+    ],
 )
-async def test_a_transaction_that_cannot_commit_raises_at_its_end(client, dsn, statement):
+async def test_a_transaction_that_cannot_commit_raises_at_its_end(client, dsn, statement, error):
     """Also when the application has caught the error: the driver itself would say nothing."""
     async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as listener:
         await listener.execute("LISTEN fronta_wake")
@@ -225,7 +229,7 @@ async def test_a_transaction_that_cannot_commit_raises_at_its_end(client, dsn, s
                 with contextlib.suppress(psycopg.Error):
                     await tx.conn.execute(statement)
 
-        with pytest.raises(psycopg.errors.InFailedSqlTransaction, match="did not commit"):
+        with pytest.raises(error, match="did not commit"):
             await lose()
         assert await client.list_tasks() == []
         assert [n async for n in listener.notifies(timeout=0.3)] == []

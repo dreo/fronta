@@ -1,4 +1,4 @@
-"""Delivery of run events to the workflow classes of a worker."""
+"""The calls of workflow classes in a worker: `on_events` and `decide_start`."""
 
 from __future__ import annotations
 
@@ -6,17 +6,19 @@ import asyncio
 import contextlib
 import logging
 import random
-from typing import TYPE_CHECKING
+import time
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from fronta import codec
-from fronta.workflow import Run
+from fronta.model import Completion, Hint, Reason, State
+from fronta.workflow import Run, RunAt, Stop, decide_start
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine
-    from typing import Any
+    from collections.abc import Awaitable, Callable
+    from uuid import UUID
 
     from fronta.client import Client
-    from fronta.model import RunRow
+    from fronta.model import RunRow, TaskRow
     from fronta.workflow import Workflow
 
 log = logging.getLogger("fronta.worker")
@@ -34,7 +36,7 @@ class WorkflowCode:
         self.settings = client.settings
         self._on_stuck = on_stuck
 
-    async def call[T](self, code: Coroutine[Any, Any, T]) -> T:
+    async def call[T](self, code: Awaitable[T]) -> T:
         """Wait for the code; its cancellation is ours.
 
         Code that ignores the cancellation would keep the run and the connection for ever: only the
@@ -106,10 +108,11 @@ class Deliveries:
         """Bring one batch of events to one run; False: no run has any."""
         client, store = self.client, self.client.store
         row: RunRow | None = None
+        seqs: list[int] = []
         in_code = False
         try:
             async with (
-                client.transaction() as tx,
+                client._transaction(workflow=True) as tx,
                 asyncio.timeout(self.settings.workflow_timeout_s) as limit,
             ):
                 row = await store.next_run(tx.conn, name, self._after[name])
@@ -119,7 +122,7 @@ class Deliveries:
                 self.wake()  # there may be more runs
                 seqs, events = await store.run_events(tx.conn, row, _MAX_EVENTS, _MAX_EVENT_BYTES)
                 in_code = True
-                async with Run(tx, row)._block(seqs) as run:
+                async with Run(tx, row, self.workflows[name])._block(seqs) as run:
                     if events and not run.cancelled:
                         await self.code.call(self.workflows[name].on_events(run, events))
                     in_code = False
@@ -131,15 +134,15 @@ class Deliveries:
             if limit.expired():
                 timeout = self.settings.workflow_timeout_s
                 exc = TimeoutError(f"on_events took longer than {timeout:g} s (workflow_timeout_s)")
-            await self._failed(row, exc)
+            await self._failed(row, seqs, exc)
         return True
 
-    async def _failed(self, row: RunRow, exc: Exception) -> None:
+    async def _failed(self, row: RunRow, seqs: list[int], exc: Exception) -> None:
         error = codec.encode(codec.error_metadata(exc, self.settings.error_cap))
         store = self.client.store
         try:
             async with store.short() as tx:
-                delay = await store.fail_run(tx, row, error)
+                delay = await store.fail_run(tx, row, seqs, error)
         except store.ERRORS as failure:
             log.warning("on_events of %s failed: %s; not recorded: %s", row.workflow, exc, failure)
             await asyncio.sleep(_OUTAGE_PAUSE_S)
@@ -152,3 +155,165 @@ class Deliveries:
             exc_info=exc,
         )
         asyncio.get_running_loop().call_later(delay, self.wake)
+
+
+class Decision(NamedTuple):
+    """What becomes of a claimed task: the worker starts it, gives it back, or asks again later.
+
+    `gone`: `RunAt` or `Stop` is committed, and the task does not belong to this worker any more.
+    """
+
+    kind: Literal["start", "release", "postpone", "gone"]
+    renewed_at: float = 0.0
+    """The time (monotonic) before the start was recorded: the lease is never older."""
+    error: str | None = None
+
+
+class Question(NamedTuple):
+    task: TaskRow
+    decision: asyncio.Future[Decision]
+
+    def decide(self, decision: Decision) -> None:
+        if not self.decision.done():  # nobody waits any more after a hard stop of the worker
+            self.decision.set_result(decision)
+
+
+class Decisions:
+    """Asks `decide_start` about claimed tasks, for up to `workflow_concurrency` runs at once.
+
+    One transaction holds the lock of the run, asks about each of its tasks and writes all answers
+    together with the changes of the run. The leases of the tasks are renewed meanwhile.
+    """
+
+    def __init__(self, client: Client, workflows: dict[str, Workflow], code: WorkflowCode) -> None:
+        self.client, self.workflows, self.code = client, workflows, code
+        self.settings = client.settings
+        self.tasks: set[asyncio.Task[None]] = set()
+        self._waiting: dict[int, list[Question]] = {}
+        self._places = asyncio.Semaphore(self.settings.workflow_concurrency)
+        self._stopping = False
+
+    def stop(self) -> None:
+        """Ask no more: what waits for a place goes back at once."""
+        self._stopping = True
+        for _ in range(self.settings.concurrency):
+            self._places.release()
+
+    def ask(self, question: Question) -> None:
+        """It joins the next transaction of its run: more of them would only wait for each other."""
+        run_id = question.task.run_id
+        assert run_id is not None  # noqa: S101  # a gate needs a run
+        if run_id in self._waiting:
+            self._waiting[run_id].append(question)
+            return
+        self._waiting[run_id] = [question]
+        asking = asyncio.create_task(self._ask_for_run(run_id), name="fronta-decide")
+        self.tasks.add(asking)
+        asking.add_done_callback(self.tasks.discard)
+
+    async def _ask_for_run(self, run_id: int) -> None:
+        taken: list[Question] = []
+        try:
+            while self._waiting[run_id]:
+                async with self._places:  # after each turn, the other runs come first
+                    taken, self._waiting[run_id] = self._waiting[run_id], []
+                    groups = [taken]
+                    for group in groups:
+                        if not self._stopping and not await self._ask(group):
+                            # One of them may be the reason: each gets its own transaction, and
+                            # none waits for the others after it.
+                            groups += [[question] for question in group]
+                for question in taken:
+                    question.decide(Decision("release"))
+        finally:
+            for question in taken + self._waiting.pop(run_id):
+                question.decide(Decision("release"))
+
+    async def _ask(self, questions: list[Question]) -> bool:
+        """All answers commit, or nothing. False: the class failed for one of several tasks."""
+        store, tasks = self.client.store, [question.task for question in questions]
+        name, run_id = tasks[0].workflow, tasks[0].run_id
+        assert name is not None and run_id is not None  # noqa: S101, PT018  # a gate needs a run
+        limit = asyncio.timeout(self.settings.workflow_timeout_s)
+        row: RunRow | None = None
+        in_code = False
+        try:
+            async with self.client._transaction(workflow=True) as tx, limit:
+                row = await store.lock_run(tx.conn, run_id)
+                answers: dict[int, Completion] = {}
+                if row is None or row.cancelled_at is not None:
+                    answers = {t.id: self._stop(t, "the run is cancelled") for t in tasks}
+                else:
+                    in_code = True
+                    async with Run(tx, row, self.workflows[name])._block() as run:
+                        for task in tasks:
+                            answer = await self._answer(run, task)
+                            if answer is not None:
+                                answers[task.id] = answer
+                    in_code = False
+                renewed_at = time.monotonic()
+                leases = [_lease(task) for task in tasks if task.id not in answers]
+                started: set[int] = set()
+                if leases:
+                    started = await store.mark_started(tx.conn, leases, self.settings.lease_s)
+                    tx._hints.add(Hint("feed", State.RUNNING))
+                if answers:
+                    applied = await store.complete(tx.conn, list(answers.values()))
+                    tx._hints |= self.client._news(applied)
+        except Exception as exc:  # the transaction is rolled back
+            return await self._failed(questions, exc, in_code=in_code, late=limit.expired())
+        for question in questions:
+            if question.task.id in started:
+                question.decide(Decision("start", renewed_at))
+            elif question.task.id in answers:
+                question.decide(Decision("gone"))
+            else:
+                question.decide(Decision("release"))
+        return True
+
+    async def _failed(
+        self, questions: list[Question], exc: Exception, *, in_code: bool, late: bool
+    ) -> bool:
+        name, timeout = questions[0].task.workflow, self.settings.workflow_timeout_s
+        if not in_code and isinstance(exc, self.client.store.TEMPORARY_ERRORS):
+            # Perhaps it did commit. To give the tasks back is right in both cases.
+            log.warning("asking for the start of tasks of %s failed (%s)", name, exc)
+            await asyncio.sleep(_OUTAGE_PAUSE_S)
+            return True
+        if not in_code and late:
+            log.warning("a run of %s is in use for over %g s; its tasks wait", name, timeout)
+            for question in questions:
+                question.decide(Decision("postpone"))
+            return True
+        if late:
+            msg = f"decide_start took longer than {timeout:g} s (workflow_timeout_s)"
+            exc = TimeoutError(msg)
+        if len(questions) > 1:
+            log.warning("decide_start of %s failed (%s); asking for each task alone", name, exc)
+            return False
+        log.error("decide_start of %s failed for task %s", name, questions[0].task.id, exc_info=exc)
+        error = codec.encode(codec.error_metadata(exc, self.settings.error_cap))
+        questions[0].decide(Decision("postpone", error=error))
+        return True
+
+    async def _answer(self, run: Run, task: TaskRow) -> Completion | None:
+        if run.cancelled:  # by an answer before; its commit cancels all tasks
+            return None
+        answer = await self.code.call(decide_start(self.workflows[run._row.workflow])(run, task))
+        if answer is None:
+            return None
+        if isinstance(answer, Stop):
+            return self._stop(task, answer.reason)
+        if isinstance(answer, RunAt):
+            return Completion(*_lease(task), "postpone", run_at=answer.time)
+        msg = f"decide_start must return None, RunAt or Stop, got {answer!r}"
+        raise TypeError(msg)
+
+    def _stop(self, task: TaskRow, reason: str) -> Completion:
+        message = codec.truncate({"message": codec.sanitize(reason)}, self.settings.error_cap)
+        return Completion(*_lease(task), "stop", Reason.STOPPED, codec.encode(message))
+
+
+def _lease(task: TaskRow) -> tuple[int, UUID]:
+    assert task.token is not None  # noqa: S101  # a claimed row always carries a token
+    return task.id, task.token
