@@ -45,6 +45,8 @@ the queue, stop all old clients, drop the schema `fronta` (or take a new databas
   worker. It could fill half of the memory of the host with files in `/`, `/dev` and `/dev/shm`. It
   could read the `PATH` of the worker, and each user of the host could read the values of
   `Sandbox.env` in the process list.
+- If an attempt was cut off while its sandbox started, the worker could wait for ever for the start,
+  and a `bwrap` process could stay. The program of the task did not run.
 - An error in the settings does not print their values any more: they include the DSN with its password.
 - A worker that lost a lease and claimed the same task again no longer loses track of the new
   attempt when the old one ends. Before, the new attempt was not renewed or counted: its lease

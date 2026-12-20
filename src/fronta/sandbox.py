@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Self
 from uuid import uuid4
 
 from fronta.cgroup import Cgroup
-from fronta.cleanup import in_own_thread
+from fronta.cleanup import in_own_thread, started
 from fronta.errors import SandboxError
 from fronta.model import DEFAULT_RO_BINDS
 from fronta.proxy import PORT, Proxy, listen_inside
@@ -512,15 +512,17 @@ class SandboxProcess:
                 theirs.append(_memory_file(seccomp))
                 options += ["--seccomp", str(theirs[-1])]
             theirs.append(_memory_file(b"".join(os.fsencode(text) + b"\0" for text in options)))
-            proc = await asyncio.create_subprocess_exec(
-                shutil.which(bwrap_path) or bwrap_path,
-                *("--args", str(theirs[-1]), "--", *argv),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                pass_fds=theirs,
-                env={"PATH": _PATH, **owner},  # the program can read it
-                start_new_session=True,
+            proc, cancelled = await started(
+                asyncio.create_subprocess_exec(
+                    shutil.which(bwrap_path) or bwrap_path,
+                    *("--args", str(theirs[-1]), "--", *argv),
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    pass_fds=theirs,
+                    env={"PATH": _PATH, **owner},  # the program can read it
+                    start_new_session=True,
+                )
             )
         except BaseException as exc:
             os.close(status_fd)
@@ -535,6 +537,9 @@ class SandboxProcess:
         outer_pidfd = _open_marked(proc.pid, _marker(owner[SANDBOX_ENV]))
         self = cls(proc, sandbox, owner[SANDBOX_ENV], start_fd, outer_pidfd, kill_timeout_s)
         try:
+            if cancelled:
+                os.close(status_fd)
+                raise asyncio.CancelledError
             await self._prepare(status_fd, owner, cgroups)
         except BaseException as exc:
             # Cancelled or failed while the sandbox was starting: nothing may outlive this call.

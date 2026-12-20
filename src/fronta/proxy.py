@@ -20,7 +20,7 @@ import sys
 from ipaddress import IPv4Address, IPv6Address, IPv6Network, ip_address
 from typing import TYPE_CHECKING
 
-from fronta.cleanup import in_own_thread
+from fronta.cleanup import in_own_thread, started
 from fronta.errors import SandboxError
 from fronta.model import join_target, split_target
 
@@ -68,15 +68,19 @@ async def listen_inside(network_namespace: int, env: dict[str, str]) -> socket.s
     """A socket that listens on the loopback interface of the namespace with this descriptor."""
     ours, theirs = socket.socketpair()
     with ours, theirs:
-        helper = await asyncio.create_subprocess_exec(
-            sys.executable,
-            *("-I", "-S", "-c", _HELPER),
-            stdin=network_namespace,
-            stdout=theirs.fileno(),
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
+        helper, cancelled = await started(
+            asyncio.create_subprocess_exec(
+                sys.executable,
+                *("-I", "-S", "-c", _HELPER),
+                stdin=network_namespace,
+                stdout=theirs.fileno(),
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
         )
         try:
+            if cancelled:
+                raise asyncio.CancelledError
             async with asyncio.timeout(_HELPER_TIMEOUT_S):
                 _, stderr = await helper.communicate()
         finally:

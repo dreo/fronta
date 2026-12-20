@@ -6,10 +6,12 @@ import asyncio
 import contextlib
 import json
 import os
+import signal
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
 
 import psycopg
 import pytest
@@ -360,6 +362,30 @@ async def test_orphaned_sandbox_is_killed_by_the_next_workers_scavenger(
         await asyncio.wait_for(running, 10)
     finally:
         await orphan.kill(5)
+
+
+@pytest.mark.parametrize("turns", range(2, 7))
+async def test_a_cancel_while_a_process_starts_takes_effect_soon(turns):
+    """With several at once, `asyncio.create_subprocess_exec` waited for ever and left processes."""
+    worker = sandbox.worker_id()
+
+    def start():
+        env = sandbox.command_env(Sandbox(), worker=worker, sandbox_id=uuid4().hex)
+        return sandbox.SandboxProcess.spawn(
+            bwrap_path="bwrap", sandbox=Sandbox(), argv=(SH, "-c", "sleep 600"), env=env
+        )
+
+    starting = [asyncio.create_task(start()) for _ in range(10)]
+    try:
+        for _ in range(turns):  # of the event loop
+            await asyncio.sleep(0)
+        for task in starting:
+            task.cancel()
+        await asyncio.wait(starting, timeout=5)
+        assert [task.cancelled() for task in starting] == [True] * 10
+        await wait_until(lambda: _none_marked(sandbox.WORKER_ENV, worker), timeout=5)
+    finally:
+        sandbox.signal_marked(sandbox.WORKER_ENV, worker, signal.SIGKILL)
 
 
 async def test_a_stop_during_the_sandbox_spawn_leaves_nothing_behind(
