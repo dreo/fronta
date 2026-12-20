@@ -635,6 +635,24 @@ async def test_two_completions_at_the_same_moment_return_two_tasks(client, conn,
     assert await client._return_parked() == 0
 
 
+async def test_a_completion_during_the_check_returns_its_task(client, conn, dsn):
+    """The check finds nothing to return, so it must not hold the task that the completion needs."""
+    await client.set_limit("service", running_per_key=2)
+    await client.store.publish_types(conn, [limited_task.spec])
+    for _ in range(2):
+        await client.enqueue(limited_task, In(), limit_key="k")
+    running = await batch_claims(client, conn, types=["limited"])
+    waiting = [await client.enqueue(limited_task, In(), limit_key="k") for _ in range(2)]
+    assert await batch_claims(client, conn, types=["limited"]) == []  # parks them
+    assert await settle(client, conn, running[0], "succeed") is State.SUCCEEDED
+    async with await psycopg.AsyncConnection.connect(dsn) as checking:
+        [key] = await client.store.check_limits(checking)
+        assert await client.store.unpark(checking, [key]) == {}
+        assert await settle(client, conn, running[1], "succeed") is State.SUCCEEDED
+        await checking.commit()
+    assert [r.id for r in await batch_claims(client, conn, types=["limited"])] == waiting
+
+
 async def test_a_claim_with_many_full_keys_takes_nothing_before_a_better_task(client, conn):
     """At 100 keys it stops. It must not go on with the tasks behind them."""
     definitions = [task(name, input=In, limit=name)(_nothing) for name in ("x", "y")]

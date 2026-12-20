@@ -54,10 +54,16 @@ RETURNS TABLE (limit_name text, returned bigint) LANGUAGE sql VOLATILE AS $front
             WHERE ty.limit_name = k.name)
     ), heads AS MATERIALIZED (
         SELECT q.id FROM free f JOIN fronta.task_types ty ON ty.limit_name = f.name CROSS JOIN LATERAL (
+            SELECT q.id FROM fronta.tasks q
+            WHERE NOT p_check AND q.type = ty.name AND q.limit_key = f.key AND q.state = 'queued' AND q.parked
+            ORDER BY q.priority DESC, q.run_at, q.id LIMIT f.slots FOR UPDATE SKIP LOCKED) q
+        UNION ALL
+        -- The check locks only what it returns: a completion would skip a task that it only looks at.
+        SELECT q.id FROM free f JOIN fronta.task_types ty ON ty.limit_name = f.name CROSS JOIN LATERAL (
             SELECT * FROM (
                 SELECT q.priority, q.run_at, q.id, q.parked FROM fronta.tasks q
-                WHERE q.type = ty.name AND q.limit_key = f.key AND q.state = 'queued' AND q.parked
-                ORDER BY q.priority DESC, q.run_at, q.id LIMIT f.slots FOR UPDATE SKIP LOCKED) parked
+                WHERE p_check AND q.type = ty.name AND q.limit_key = f.key AND q.state = 'queued' AND q.parked
+                ORDER BY q.priority DESC, q.run_at, q.id LIMIT f.slots) parked
             UNION ALL
             SELECT * FROM (  -- in the queue already
                 SELECT q.priority, q.run_at, q.id, q.parked FROM fronta.tasks q
@@ -67,7 +73,7 @@ RETURNS TABLE (limit_name text, returned bigint) LANGUAGE sql VOLATILE AS $front
             ORDER BY priority DESC, run_at, id LIMIT f.slots) q
         WHERE q.parked
     ), returned AS (
-        UPDATE fronta.tasks SET parked = false WHERE id = ANY(ARRAY(SELECT h.id FROM heads h)) RETURNING type
+        UPDATE fronta.tasks SET parked = false WHERE id = ANY(ARRAY(SELECT h.id FROM heads h)) AND parked RETURNING type
     )
     SELECT ty.limit_name, count(*) FROM returned r JOIN fronta.task_types ty ON ty.name = r.type GROUP BY ty.limit_name
 $fronta$;
