@@ -42,10 +42,11 @@ _NEXT = sql.SQL("SELECT {columns} FROM fronta.next_run(%(workflow)s, %(after)s)"
 )
 _LIST = sql.SQL("SELECT {columns} FROM fronta.runs {where} ORDER BY id DESC LIMIT %(limit)s")
 _BIGINT = range(-(2**63), 2**63)
-_CANCELLING = """
-SELECT task_id FROM fronta.pending_cancels
-WHERE xid = pg_current_xact_id_if_assigned() AND task_id = ANY(%s)
-"""
+_PENDING = "SELECT task_id FROM fronta.pending_cancels WHERE xid = pg_current_xact_id_if_assigned()"
+_CANCELLING = f"""
+SELECT t.id FROM fronta.tasks t
+WHERE t.id = ANY(%s) AND (t.cancel_requested_at IS NOT NULL OR t.id IN ({_PENDING}))
+"""  # noqa: S608  # constant text
 _APPLY_CANCELS = "SELECT * FROM fronta.apply_cancels(%s::bigint[], %s::bigint[], %s::uuid[], %s)"
 _GET = sql.SQL("""
 SELECT {columns}, (
@@ -143,6 +144,11 @@ class PostgresRuns:
     async def close_run(self, conn: Conn, run: RunRow) -> None:
         async with conn.cursor(row_factory=tuple_row) as cur:
             await cur.execute("SELECT fronta.close_run(%s, %s)", (run.workflow, run.id))
+
+    async def pending_cancels(self, conn: Conn) -> set[int]:
+        async with conn.cursor(row_factory=tuple_row) as cur:
+            await cur.execute(_PENDING)
+            return {task_id for (task_id,) in await cur.fetchall()}
 
     async def cancelling(self, conn: Conn, ids: list[int]) -> set[int]:
         async with conn.cursor(row_factory=tuple_row) as cur:

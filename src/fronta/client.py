@@ -79,6 +79,10 @@ _MAX_CALL_BYTES = 256 * MIB
 """JSON of all inputs of one `enqueue_many` in UTF-8; the client holds it in memory."""
 
 
+_RUN_BLOCKS: dict[int, tuple[asyncio.Task[Any] | None, int]] = {}
+"""The asyncio task and the depth of the open run blocks of each connection, see `_reserved()`."""
+
+
 class Transaction:
     """Tasks that commit together with everything else on `conn`.
 
@@ -93,7 +97,6 @@ class Transaction:
         self._hints: set[Hint] = set()
         self._open_runs = 0
         self._ended = False
-        self._cancels = False  # perhaps a cancel is recorded: apply it before the commit
         self._closed_runs: set[int] = set()  # for one hint to all running tasks of each
         self._connection = id(conn if user is None else user)  # shared by handles, see _reserved()
 
@@ -154,48 +157,45 @@ class Transaction:
     async def _close_run(self, run: RunRow) -> None:
         """Close a locked run; its open tasks are cancelled at the commit."""
         await self._client.store.close_run(self.conn, run)
-        self._cancels = True
         self._closed_runs.add(run.id)
 
     async def _apply(self, asked: Sequence[tuple[int, UUID]] = ()) -> set[int]:
-        """Apply the recorded cancels, as the last write before the commit.
+        """Apply the recorded cancels, as the last write before each try to commit.
 
-        `asked`: the leases of `decide_start` questions. Returns those that are not valid any more.
+        The store has the only record of them: other handles of this connection can add some, a
+        savepoint can undo some, and a commit that fails leaves them for the next try. `asked`: the
+        leases of `decide_start` questions. Returns those that are not valid any more.
         """
-        if not self._cancels and not asked:
-            return set()
         applied, stale = await self._client.store.apply_cancels(self.conn, None, list(asked))
-        self._cancels = False
         self._wake_at_the_end(self._client._cancelled(applied, self._closed_runs))
         return stale
 
-    async def _not_cancelled(self, ids: list[int], tasks: Sequence[NewTask]) -> None:
-        """A task that this transaction cancels keeps its key until the commit."""
-        if self._cancels and (cancelled := await self._client.store.cancelling(self.conn, ids)):
-            n = next(n for n, task_id in enumerate(ids) if task_id in cancelled)
-            raise key_cancelled(ids[n], tasks[n])
+    async def _cancelling(self, tasks: Sequence[NewTask]) -> set[int]:
+        """What this transaction cancels, if a key could belong to it: that one is not free yet."""
+        if all(task.key is None for task in tasks):
+            return set()
+        return await self._client.store.pending_cancels(self.conn)
 
     @contextlib.asynccontextmanager
     async def _reserved(self) -> AsyncIterator[None]:
         """The block of a run is a savepoint, so the connection belongs to its task until its end.
 
         Another task would write into it, or end its own block first: on SQLite that commits the
-        wrong one. So all handles of this connection refuse the others.
+        wrong one. So all handles of this connection refuse the others, also of other clients.
         """
         self._check_active()
-        blocks = self._client._run_blocks
-        owner, depth = blocks.get(self._connection, (asyncio.current_task(), 0))
-        blocks[self._connection] = (owner, depth + 1)
+        owner, depth = _RUN_BLOCKS.get(self._connection, (asyncio.current_task(), 0))
+        _RUN_BLOCKS[self._connection] = (owner, depth + 1)
         try:
             yield
         finally:
             if depth:
-                blocks[self._connection] = (owner, depth)
+                _RUN_BLOCKS[self._connection] = (owner, depth)
             else:
-                del blocks[self._connection]
+                del _RUN_BLOCKS[self._connection]
 
     def _check_user(self) -> None:
-        owner, _ = self._client._run_blocks.get(self._connection, (None, 0))
+        owner, _ = _RUN_BLOCKS.get(self._connection, (None, 0))
         if owner not in (None, asyncio.current_task()):
             msg = (
                 "another task has a run block open in this transaction: use a transaction in one"
@@ -229,8 +229,10 @@ class Transaction:
         if run is not None:
             new = _of_run(new, run)
         async with self._client._advised():
+            cancelling = await self._cancelling([new])
             task_id = await self._client.store.enqueue(self.conn, new)
-        await self._not_cancelled([task_id], [new])
+        if task_id in cancelling:
+            raise key_cancelled(task_id, new)
         self._wake_at_the_end(_queued(task.name))
         return task_id
 
@@ -269,15 +271,15 @@ class Transaction:
         new = await _new_tasks(self._client.settings, task, inputs, **options)
         self._check_active()
         if run is not None:
-            run._check_open()
+            await run._check_open()
             new = [_of_run(one, run) for one in new]
         store = self._client.store
-        async with (
-            self._client._advised(),
-            store.atomic(self.conn) if self._cancels else contextlib.nullcontext(),
-        ):
-            ids = await store.enqueue_many(self.conn, new)
-            await self._not_cancelled(ids, new)
+        async with self._client._advised():
+            cancelling = await self._cancelling(new)
+            async with store.atomic(self.conn) if cancelling else contextlib.nullcontext():
+                ids = await store.enqueue_many(self.conn, new)
+                if found := [n for n, task_id in enumerate(ids) if task_id in cancelling]:
+                    raise key_cancelled(ids[found[0]], new[found[0]])
         self._wake_at_the_end(_queued(task.name))
         return ids
 
@@ -376,7 +378,6 @@ class Client:
         self._listeners: set[Callable[[Hint], None]] = set()  # the workers of this process
         self._loop: asyncio.AbstractEventLoop | None = None  # while it is open
         self._bound: OpenTransactions | None = None  # a new one for each time that it is open
-        self._run_blocks: dict[int, tuple[asyncio.Task[Any] | None, int]] = {}  # see _reserved()
 
     @cached_property
     def settings(self) -> Settings:

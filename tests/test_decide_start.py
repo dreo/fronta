@@ -346,6 +346,36 @@ async def test_decide_start_can_cancel_tasks(client, run_worker):
     assert gate.asked == [(1, 0), (3, 0)]
 
 
+async def test_a_task_that_an_answer_before_has_cancelled_is_not_asked_later(client, run_worker):
+    """Its question waits for the next transaction of the run, after the cancel has committed."""
+    entered, claimed = asyncio.Event(), asyncio.Event()
+    ids: list[int] = []
+
+    async def cancel_the_other(run) -> None:
+        entered.set()
+        await asyncio.wait_for(claimed.wait(), 5)
+        assert await run.cancel_task(ids[1])
+
+    gate = Gate({1: [cancel_the_other]})
+    await client.set_limit("service", running=5)
+    await client.pause(task="limited")
+    async with client.run(gate, "a") as run:
+        ids += [await run.enqueue(job_task, Job(n=1)), await run.enqueue(limited_task, Job(n=2))]
+    async with run_worker(Worker(client, [job_task, limited_task], workflows=[gate])):
+        await asyncio.wait_for(entered.wait(), 5)
+        await client.resume(task="limited")
+
+        async def is_claimed() -> bool:
+            return (await client.get_task(ids[1])).state == "running"
+
+        await wait_until(is_claimed)
+        claimed.set()
+        await ended(client, ids)
+    assert gate.asked == [(1, 0)]
+    row = await client.get_task(ids[1])
+    assert (row.state, row.attempt) == ("cancelled", 0)
+
+
 @pytest.mark.postgres  # on SQLite the code cannot write beside its own transaction
 async def test_a_question_whose_task_has_left_is_no_error(client, conn, run_worker, caplog):
     """The lease of one task ends while the code decides: nothing of the call is stored, the

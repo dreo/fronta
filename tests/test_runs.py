@@ -260,6 +260,16 @@ async def test_a_run_block_has_its_transaction_for_itself(client, bound):
     assert [(await client.get_task(t.id)).input["n"] for t in await client.list_tasks()] == [3]
 
 
+async def test_a_run_block_refuses_the_tasks_of_other_clients_too(client, settings):
+    async with Client(settings=settings) as other, client.transaction() as tx:
+        with contextlib.suppress(ZeroDivisionError):
+            async with tx.run(Recorder(), "a"):
+                with pytest.raises(RuntimeError, match="another task"):
+                    await asyncio.create_task(other.bind(tx.conn).enqueue(job_task, Job(n=1)))
+                _ = 1 / 0
+    assert await client.list_tasks() == []
+
+
 @pytest.mark.postgres
 @pytest.mark.parametrize("autocommit", [False, True])
 async def test_a_run_in_a_transaction_of_the_application(client, dsn, autocommit):
@@ -932,6 +942,66 @@ async def test_a_workflow_can_cancel_one_task(client, run_worker):
         with pytest.raises(RunClosed):
             await run.cancel_task(new)
     assert (await client.get_task(foreign)).state == "queued"
+
+
+async def test_each_handle_of_the_transaction_keeps_a_cancelled_key(client):
+    """Also another handle on its connection: the transaction has the only record of the cancel."""
+    workflow, far = Recorder(), datetime.now(UTC) + timedelta(days=3)
+    async with client.transaction() as tx:
+        async with tx.run(workflow, "a") as run:
+            old = await run.enqueue(total_task, Job(n=1), run_at=far, key="timer")
+            assert await run.cancel_task(old)
+        bound = client.bind(tx.conn)
+        with pytest.raises(KeyInUse):
+            await bound.enqueue(total_task, Job(n=2), run_at=far, key="timer")
+        async with bound.run(workflow, "a") as again:
+            with pytest.raises(KeyInUse):
+                await again.enqueue_many(
+                    total_task, [Job(n=3), Job(n=4)], run_at=far, key=[None, "timer"]
+                )
+    assert [(t.id, t.state) for t in await client.list_tasks()] == [(old, "cancelled")]
+
+
+@pytest.mark.postgres  # psycopg refuses the commit inside a savepoint
+async def test_a_batch_whose_commit_failed_cancels_at_the_next_ack(client, conn):
+    workflow, far = Recorder(), datetime.now(UTC) + timedelta(days=3)
+    async with client.run(workflow, "a") as run:
+        old = await run.enqueue(total_task, Job(n=1), run_at=far)
+    async with client.subscribe("s", states=["queued"]) as feed:
+        await client.enqueue(total_task, Job(n=2), run_at=far)
+        batch = await asyncio.wait_for(anext(feed), 3)
+        async with batch.run(workflow, "a") as run:
+            run.state["done"] = True
+            assert await run.cancel_task(old)
+        with pytest.raises(psycopg.ProgrammingError):
+            async with batch.conn.transaction():
+                await batch.ack()
+        await batch.ack()
+    assert (await client.list_runs(id="a"))[0].state == {"done": True}
+    assert (await client.get_task(old)).state == "cancelled"
+    cur = await conn.execute("SELECT count(*) FROM fronta.pending_cancels")
+    assert await cur.fetchone() == (0,)
+
+
+async def test_the_rollback_of_a_savepoint_undoes_the_cancel_of_the_run(client):
+    """The run takes new tasks again, and the next cancel closes it."""
+    workflow, far = Recorder(), datetime.now(UTC) + timedelta(days=3)
+    async with client.run(workflow, "a") as run:
+        old = await run.enqueue(total_task, Job(n=1), run_at=far)
+        await run.conn.execute("SAVEPOINT mine")
+        await run.cancel()
+        await run.conn.execute("ROLLBACK TO mine")
+        new = await run.enqueue(total_task, Job(n=2), run_at=far)
+        assert not run.cancelled
+    assert (await client.list_runs(id="a"))[0].cancelled_at is None
+    assert [(await client.get_task(i)).state for i in (old, new)] == ["queued", "queued"]
+    async with client.run(workflow, "a") as run:
+        await run.conn.execute("SAVEPOINT mine")
+        await run.cancel()
+        await run.conn.execute("ROLLBACK TO mine")
+        await run.cancel()
+    assert (await client.list_runs(id="a"))[0].cancelled_at is not None
+    assert [(await client.get_task(i)).state for i in (old, new)] == ["cancelled", "cancelled"]
 
 
 async def test_on_events_can_cancel_a_running_task(client, run_worker):

@@ -107,6 +107,8 @@ class Run:
     state: dict[str, Any]
     """JSON values of your own. Changes are stored when the block or `on_events` ends."""
     cancelled: bool
+    """`cancel()` was called, now or before. After the rollback of your own savepoint around it, the
+    next call on the run finds out that the run is open again."""
 
     def __init__(self, tx: Transaction, row: RunRow, workflow: Workflow) -> None:
         self.id, self.state, self.cancelled = row.key, row.state, row.cancelled_at is not None
@@ -141,7 +143,7 @@ class Run:
         When it has finished for good, `on_events` gets its event. If an active task of this run has
         the `key`, its id comes back; if the task of somebody else has it, `KeyInUse` is raised.
         """
-        self._check_open()
+        await self._check_open()
         return await self._tx._enqueue(
             task,
             input,
@@ -189,7 +191,7 @@ class Run:
         False: it already runs again, or did so since this event. Also possible much later with the
         id of the task, until the retention time of finished tasks deletes it (`TaskNotFound`).
         """
-        self._check_open()
+        await self._check_open()
         delay_s = delay.total_seconds() if isinstance(delay, timedelta) else float(delay)
         if not 0 <= delay_s <= _MAX_DELAY_S:
             msg = f"delay must be between 0 and 10 years, got {delay!r}"
@@ -212,12 +214,10 @@ class Run:
         running one gets a request and can still succeed. Both ends are events of the run.
         False: the task has already ended. `TaskNotFound`: it is not of this run, or was deleted.
         """
-        self._check_open()
+        await self._check_open()
         self._check_owned()
         task_id = task if isinstance(task, int) else task.id
-        is_open = await self._tx._client.store.record_cancel(self._tx.conn, self._row, task_id)
-        self._tx._cancels |= is_open
-        return is_open
+        return await self._tx._client.store.record_cancel(self._tx.conn, self._row, task_id)
 
     async def cancel(self) -> None:
         """Close the run for good: no more events, no new tasks. Its open tasks are cancelled.
@@ -227,7 +227,7 @@ class Run:
         """
         self._check_active()
         self._check_owned()
-        if not self.cancelled:
+        if not await self._is_closed():
             await self._tx._close_run(self._row)
             self.cancelled = True
 
@@ -249,11 +249,18 @@ class Run:
             raise RuntimeError(msg)
         self._tx._check_user()
 
-    def _check_open(self) -> None:
+    async def _check_open(self) -> None:
         self._check_active()
-        if self.cancelled:
+        if await self._is_closed():
             msg = f"run {self.id!r} is cancelled"
             raise RunClosed(msg)
+
+    async def _is_closed(self) -> bool:
+        """`cancelled`, confirmed: the rollback of a savepoint undoes a `cancel()` of now."""
+        if self.cancelled and self._row.cancelled_at is None:
+            detail = await self._tx._client.store.get_run(self._tx.conn, self._row.id)
+            self.cancelled = detail is None or detail.run.cancelled_at is not None
+        return self.cancelled
 
     @contextlib.asynccontextmanager
     async def _block(self, seqs: Sequence[int] = ()) -> AsyncIterator[Self]:

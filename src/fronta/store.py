@@ -397,8 +397,14 @@ class Store[TxT](Protocol):
     async def close_run(self, tx: TxT, run: RunRow) -> None:
         """Close the run for good, drop its events, and record the cancel of its open tasks."""
 
+    async def pending_cancels(self, tx: TxT) -> set[int]:
+        """The tasks whose cancel this transaction has recorded; `apply_cancels` empties it."""
+
     async def cancelling(self, tx: TxT, ids: list[int]) -> set[int]:
-        """Those of these tasks whose cancel this transaction has recorded."""
+        """Those of these tasks whose cancel this transaction has recorded, or that have a request.
+
+        For `decide_start`, in the transaction that has the lock of their run.
+        """
 
     async def list_runs(
         self, tx: TxT, workflow: str | None, key: str | None, before: int | None, limit: int

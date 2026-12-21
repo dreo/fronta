@@ -80,6 +80,11 @@ INSERT INTO fronta_pending_cancels (task_id)
 SELECT id FROM fronta_tasks WHERE run_id = :run AND state IN ('queued', 'running')
 ON CONFLICT DO NOTHING
 """
+_PENDING = "SELECT task_id FROM fronta_pending_cancels"
+_CANCELLING = f"""
+SELECT id FROM fronta_tasks WHERE id IN (SELECT value FROM json_each(?))
+    AND (cancel_requested_at IS NOT NULL OR id IN ({_PENDING}))
+"""  # noqa: S608  # constant text
 _CANCEL = """
 UPDATE fronta_tasks SET cancel_requested_at = coalesce(cancel_requested_at, :now),
     state = iif(state = 'queued', 'cancelled', state),
@@ -153,6 +158,17 @@ def _apply_cancels(
     return applied, stale
 
 
+def _has_pending(db: sqlite3.Connection) -> bool:
+    return db.execute(f"{_PENDING} LIMIT 1").fetchone() is not None
+
+
+async def _read(tx: Open | Bound, sql: str, params: Params) -> list[Any]:
+    """Without the write lock, which workflow code takes with its first write."""
+    if isinstance(tx, Bound):
+        return await tx.rows(sql, params)
+    return await tx.read(lambda db: db.execute(sql, params).fetchall())
+
+
 async def _write_time(tx: Open | Bound) -> float:
     """Now, after the wait for the lock."""
     if isinstance(tx, CodeTransaction):
@@ -203,6 +219,7 @@ class CodeTransaction(Open):
         self.lock: asyncio.Lock | None = None  # of the run, in this client
         self.seen: _Seen | None = None
         self.seqs: list[int] = []  # the events that the code gets
+        self.watched: list[int] = []  # tasks without a cancel request, see `cancelling`
         self.is_void = False
         self.is_vain = False  # void, and nobody else has delivered the events
 
@@ -225,7 +242,14 @@ class CodeTransaction(Open):
             return True
         id, *known = self.seen
         run = db.execute("SELECT state, cancelled_at FROM fronta_runs WHERE id = ?", (id,))
-        is_same = run.fetchone() == tuple(known)
+        is_same = (
+            run.fetchone() == tuple(known)
+            and not db.execute(
+                "SELECT 1 FROM fronta_tasks WHERE id IN (SELECT value FROM json_each(?))"
+                " AND cancel_requested_at IS NOT NULL",
+                (json.dumps(self.watched),),
+            ).fetchone()
+        )
         (events,) = db.execute(_COUNT_EVENTS, {"seqs": json.dumps(self.seqs)}).fetchone()
         if is_same and events == len(self.seqs):
             return True
@@ -461,17 +485,20 @@ class SqliteRuns:
         )
         await tx.rows(_RECORD_ALL, values)
 
+    async def pending_cancels(self, tx: Open | Bound) -> set[int]:
+        return {task_id for (task_id,) in await _read(tx, _PENDING, ())}
+
     async def cancelling(self, tx: Open | Bound, ids: list[int]) -> set[int]:
-        rows = await tx.rows(
-            "SELECT task_id FROM fronta_pending_cancels"
-            " WHERE task_id IN (SELECT value FROM json_each(?))",
-            (json.dumps(ids),),
-        )
-        return {task_id for (task_id,) in rows}
+        found = {task_id for (task_id,) in await _read(tx, _CANCELLING, (json.dumps(ids),))}
+        if isinstance(tx, CodeTransaction):  # other processes: its begin looks again
+            tx.watched += [task_id for task_id in ids if task_id not in found]
+        return found
 
     async def apply_cancels(
         self, tx: Handle, ids: list[int] | None, asked: list[tuple[int, UUID]]
     ) -> tuple[list[Applied], set[int]]:
+        if ids is None and not asked and not await tx.read(_has_pending):
+            return [], set()  # no write: on workflow code, it would wait for the lock
         return await tx.write(partial(_apply_cancels, ids, asked))
 
     async def retry(

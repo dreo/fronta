@@ -367,8 +367,8 @@ class Decisions:
     async def _answer(self, run: Run, question: Question, ahead: timedelta) -> Completion | None:
         """None: the task starts. `ahead`: how far the clock here is ahead of the database."""
         tx, task_id = run._tx, question.task.id
-        if tx._cancels and task_id in await tx._client.store.cancelling(tx.conn, [task_id]):
-            return None  # not asked: an answer before has cancelled it, and the cancel comes first
+        if task_id in await tx._client.store.cancelling(tx.conn, [task_id]):
+            return None  # not asked: an answer before or another transaction has cancelled it
         decide = decide_start(self.workflows[run._row.workflow])
         answer = await self.code.call(decide(run, question.task))
         if answer is None:
