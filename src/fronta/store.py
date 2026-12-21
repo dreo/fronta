@@ -260,7 +260,8 @@ class Store[TxT](Protocol):
         if the key has a free slot. A running one gets a request; an ended one stays. The tasks of
         `asked`, the leases of `decide_start` questions, are locked too, so that the answers
         written after it find a cancel; the second value has the questions whose lease is not
-        valid any more. The rows wait for short statements of Fronta only, in the order of the ids.
+        valid any more. It locks only open tasks, in the order of the ids, and so waits for short
+        statements of Fronta only: an ended task stays, also if a transaction retries it now.
         """
 
     async def requeue(self, tx: TxT, task_id: int) -> str:

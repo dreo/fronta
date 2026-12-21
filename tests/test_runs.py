@@ -18,6 +18,7 @@ from fronta import (
     InvalidInput,
     KeyInUse,
     NonRetryableError,
+    NotCancellable,
     NotRequeueable,
     Reason,
     RunClosed,
@@ -29,7 +30,7 @@ from fronta import (
     task,
 )
 from fronta.config import Settings
-from tests.conftest import FAST, wait_until
+from tests.conftest import CLAIM_TOKEN, FAST, settle, wait_until
 from tests.workers import In, Ledger, sleep_task
 
 
@@ -872,6 +873,37 @@ async def test_cancel_closes_the_run_while_its_tasks_complete(client, conn, run_
             await run.retry(slow)
 
 
+@pytest.mark.postgres
+async def test_a_task_that_ends_while_its_run_closes_leaves_no_event(client, conn):
+    """It ends while the cancel deletes the events of the run, which many events make slow."""
+    workflow = Recorder()
+    await client.store.publish_types(conn, [job_task.spec])
+    async with client.run(workflow, "a") as run:
+        last = await run.enqueue(job_task, Job(n=1), priority=1)
+        others = await run.enqueue_many(job_task, [Job(n=2)] * 10_000)
+    [row] = (await client.store.claim(conn, ["job"], "w", 60, 1, token=CLAIM_TOKEN)).tasks
+    await client.store.apply_cancels(conn, others, [])  # their events
+    deleting = "SELECT 1 FROM pg_locks WHERE pid = %s AND relation = 'fronta.run_events'::regclass"
+    async with client.store.short() as observer, client.run(workflow, "a") as run:
+        pid, ended = run.conn.info.backend_pid, asyncio.Event()
+
+        async def end() -> None:
+            async with conn.transaction():
+                assert await settle(client, conn, row, "succeed") is State.SUCCEEDED
+                ended.set()
+                async with asyncio.timeout(3):
+                    while not await (await observer.execute(deleting, (pid,))).fetchone():
+                        pass
+
+        ending = asyncio.create_task(end())
+        await asyncio.wait_for(ended.wait(), 3)
+        await run.cancel()
+        await ending
+    assert (await client.list_runs(id="a"))[0].cancelled_at is not None
+    assert await count(conn, "SELECT count(*) FROM fronta.run_events") == 0
+    assert row.id == last
+
+
 async def test_on_events_can_cancel_its_run(client, run_worker):
     class FirstWins(Recorder):
         async def on_events(self, run, events) -> None:
@@ -1002,6 +1034,22 @@ async def test_the_rollback_of_a_savepoint_undoes_the_cancel_of_the_run(client):
         await run.cancel()
     assert (await client.list_runs(id="a"))[0].cancelled_at is not None
     assert [(await client.get_task(i)).state for i in (old, new)] == ["cancelled", "cancelled"]
+
+
+@pytest.mark.postgres
+async def test_a_cancel_waits_for_no_transaction_that_retries_the_task(client, dsn):
+    """For the cancel the task has ended: the retry is not committed."""
+    workflow = Recorder()
+    async with client.run(workflow, "a") as run:
+        old = await run.enqueue(total_task, Job(n=1), run_at=datetime.now(UTC) + timedelta(days=3))
+    await client.cancel(old)
+    async with await psycopg.AsyncConnection.connect(dsn) as mine:
+        async with client.bind(mine).run(workflow, "a") as run:
+            assert await run.retry(old)
+        with pytest.raises(NotCancellable):
+            await asyncio.wait_for(client.cancel(old), 2)
+        await mine.commit()
+    assert (await client.get_task(old)).state == "queued"
 
 
 async def test_on_events_can_cancel_a_running_task(client, run_worker):
