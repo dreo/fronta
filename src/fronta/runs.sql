@@ -238,7 +238,8 @@ $fronta$;
 
 -- The news, the errors, and the due tasks that wait for decide_start, of each workflow that has any. With
 -- `p_types`, only the tasks of these types that nothing else holds up: no pause, no limit, and none of
--- their workflow runs now.
+-- their workflow runs now; and then also the tasks that are parked behind them in their keys, because
+-- `Worker._other_tasks` subtracts these numbers from all due tasks.
 CREATE OR REPLACE FUNCTION fronta.workflow_backlog(p_types text[]) RETURNS TABLE (workflow text, events bigint,
     oldest_event_age_s double precision, failing_runs bigint, last_error jsonb, queued_due bigint,
     oldest_due_age_s double precision)
@@ -248,7 +249,7 @@ LANGUAGE sql STABLE SET enable_seqscan = off AS $fronta$
     ), failing AS (
         SELECT r.workflow, count(*) AS runs FROM fronta.runs r WHERE r.failures > 0 GROUP BY r.workflow
     ), due AS (
-        SELECT g.gate AS workflow, sum(d.n)::bigint AS n, min(d.first) AS first
+        SELECT g.gate AS workflow, sum(d.n + p.n)::bigint AS n, min(d.first) AS first
         FROM fronta.task_types ty CROSS JOIN LATERAL (
             WITH RECURSIVE gates(gate) AS (  -- one index step for each
                 SELECT ''
@@ -260,6 +261,9 @@ LANGUAGE sql STABLE SET enable_seqscan = off AS $fronta$
         CROSS JOIN LATERAL (
             SELECT count(*) AS n, min(q.run_at) AS first FROM fronta.tasks q WHERE q.type = ty.name
                 AND q.gate = g.gate AND q.state = 'queued' AND NOT q.parked AND q.run_at <= now()) d
+        CROSS JOIN LATERAL (
+            SELECT count(*) AS n FROM fronta.tasks q WHERE p_types IS NOT NULL AND q.type = ty.name
+                AND q.gate = g.gate AND q.state = 'queued' AND q.parked AND q.run_at <= now()) p
         WHERE d.n > 0 AND (p_types IS NULL OR (ty.name = ANY(p_types) AND fronta.blocked(ty) IS NULL
             AND NOT EXISTS (SELECT 1 FROM fronta.tasks r
                 WHERE r.type = ty.name AND r.state = 'running' AND r.gate = g.gate)))
