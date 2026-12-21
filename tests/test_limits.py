@@ -849,6 +849,35 @@ async def test_a_new_limit_returns_no_task_that_a_transaction_cancels(client, co
     assert [row.id for row in await batch_claims(client, conn, types=["limited"])] == [ids[3]]
 
 
+@pytest.mark.postgres
+async def test_cancels_of_neighbours_in_a_key_at_once_return_the_next(client, conn, dsn):
+    """The cancel of the head skips the parked task that the other cancel holds, and takes the next
+    one: the other cancel still sees the head in the queue, so it returns nothing."""
+    running = await _seed_key(client, conn, n=4)
+    assert await settle(client, conn, running, "succeed") is State.SUCCEEDED
+    cur = await conn.execute("SELECT id FROM fronta.tasks WHERE state = 'queued' ORDER BY id")
+    head, behind, last = [task_id for (task_id,) in await cur.fetchall()]
+    async with (
+        await psycopg.AsyncConnection.connect(dsn) as first,
+        await psycopg.AsyncConnection.connect(dsn) as second,
+    ):
+        await client.store.apply_cancels(second, [behind], [])
+        await client.store.apply_cancels(first, [head], [])
+        await second.commit()
+        await first.commit()
+    assert [row.id for row in await batch_claims(client, conn, types=["limited"])] == [last]
+
+
+async def test_a_bulk_cancel_in_one_key_leaves_the_next_task_startable(client, conn):
+    await client.set_limit("service", running_per_key=1)
+    await client.store.publish_types(conn, [limited_task.spec])
+    ids = [await client.enqueue(limited_task, In(), limit_key="k") for _ in range(12)]
+    [running] = await batch_claims(client, conn, types=["limited"], token=CLAIM_TOKEN)
+    assert await settle(client, conn, running, "succeed") is State.SUCCEEDED
+    await asyncio.gather(*(client.cancel(task_id) for task_id in ids[1:9]))
+    assert [row.id for row in await batch_claims(client, conn, types=["limited"])] == ids[9:10]
+
+
 class _Nothing:
     async def on_events(self, run, events):
         pass

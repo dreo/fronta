@@ -33,8 +33,9 @@ $fronta$;
 -- sees what the other one frees or returns. The check returns only what is missing in the queue for the
 -- free slots of the key, so it finds nothing if all completions did their part.
 -- It waits for no row and skips the parked tasks that another statement of Fronta holds, which returns or
--- cancels them; a completion takes the next ones instead. So the order within a key is best effort. If that
--- statement rolls back, the check of the reaper finds the free slot.
+-- cancels them, and takes the next ones instead. So the order within a key is best effort, and two checks that
+-- count the same free slot can return one task too many, which the next claim parks again. If that statement
+-- rolls back, the check of the reaper finds the free slot.
 -- VOLATILE, so it sees the tasks that a claim has parked while the caller waited for its rows.
 -- clock_timestamp(), because such a task can be newer than the transaction of the caller.
 CREATE OR REPLACE FUNCTION fronta.unpark(p_types text[], p_keys text[], p_check boolean)
@@ -68,31 +69,29 @@ RETURNS TABLE (limit_name text, returned bigint) LANGUAGE sql VOLATILE AS $front
                         AND q.gate > g.gate ORDER BY q.gate LIMIT 1)
                 FROM gates g WHERE g.gate IS NOT NULL)
             SELECT gate FROM gates WHERE gate IS NOT NULL) g
-    ), heads AS MATERIALIZED (
-        SELECT q.id FROM groups f CROSS JOIN LATERAL (
-            SELECT q.id FROM fronta.tasks q
-            WHERE NOT p_check AND q.type = f.type AND q.limit_key = f.key AND q.gate = f.gate
-                AND q.state = 'queued' AND q.parked
-            ORDER BY q.priority DESC, q.run_at, q.id LIMIT f.slots FOR UPDATE SKIP LOCKED) q
+    ), wanted AS MATERIALIZED (  -- how many parked tasks of each group come back
+        SELECT f.type, f.key, f.gate, f.slots AS n FROM groups f WHERE NOT p_check
         UNION ALL
-        SELECT q.id FROM groups f CROSS JOIN LATERAL (
+        SELECT f.type, f.key, f.gate, (SELECT count(*) FILTER (WHERE q.parked) FROM (
             SELECT * FROM (
                 SELECT q.priority, q.run_at, q.id, q.parked FROM fronta.tasks q
-                WHERE p_check AND q.type = f.type AND q.limit_key = f.key AND q.gate = f.gate
+                WHERE q.type = f.type AND q.limit_key = f.key AND q.gate = f.gate
                     AND q.state = 'queued' AND q.parked
                 ORDER BY q.priority DESC, q.run_at, q.id LIMIT f.slots) parked
             UNION ALL
             SELECT * FROM (  -- in the queue already
                 SELECT q.priority, q.run_at, q.id, q.parked FROM fronta.tasks q
-                WHERE p_check AND q.type = f.type AND q.limit_key >= f.key AND q.limit_key <= f.key
+                WHERE q.type = f.type AND q.limit_key >= f.key AND q.limit_key <= f.key
                     AND q.gate = f.gate AND q.state = 'queued' AND NOT q.parked
                     AND q.run_at <= (SELECT clock_timestamp())
                 ORDER BY q.limit_key, q.gate, q.priority DESC, q.run_at, q.id LIMIT f.slots) queued
-            ORDER BY priority DESC, run_at, id LIMIT f.slots) q
-        WHERE q.parked
-    ), locked AS MATERIALIZED (  -- the check locks only what it returns: a completion may need the others
-        SELECT q.id FROM fronta.tasks q WHERE q.id = ANY(ARRAY(SELECT h.id FROM heads h)) AND q.parked
-        FOR UPDATE SKIP LOCKED
+            ORDER BY priority DESC, run_at, id LIMIT f.slots) q)
+        FROM groups f WHERE p_check
+    ), locked AS MATERIALIZED (  -- only what comes back: a completion may need the others
+        SELECT q.id FROM wanted w CROSS JOIN LATERAL (
+            SELECT q.id FROM fronta.tasks q
+            WHERE q.type = w.type AND q.limit_key = w.key AND q.gate = w.gate AND q.state = 'queued' AND q.parked
+            ORDER BY q.priority DESC, q.run_at, q.id LIMIT w.n FOR UPDATE SKIP LOCKED) q
     ), returned AS (
         UPDATE fronta.tasks SET parked = false WHERE id = ANY(ARRAY(SELECT l.id FROM locked l))
         RETURNING type
