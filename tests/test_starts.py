@@ -1,4 +1,5 @@
-"""However an attempt stops, a task starts at most `1 + retries` times, plus once for each requeue.
+"""However an attempt stops, a task starts at most `1 + retries` times, plus once for each requeue
+and each shutdown that stopped it.
 
 Real `fronta worker` processes are killed, stopped, stalled and cut off the database while they run
 handlers of every kind. The handler writes each start to a file, so the database is not its own
@@ -153,8 +154,13 @@ async def check(conn, jobs, starts: Path, requeued: set[int]) -> None:
         history = f"{kind=} {retries=} {started[task_id]=} {events[task_id]=}"
         limit = 1 + retries + (task_id in requeued)
         assert attempt <= limit, history
-        assert len(set(started[task_id])) == len(started[task_id]) <= attempt, history
         assert max(started[task_id], default=0) <= attempt, history
+        back = Counter(  # a start uses its attempt, unless a shutdown gives it back
+            before[1]
+            for before, after in itertools.pairwise(events[task_id])
+            if before[0] == State.RUNNING and after[1:] == (before[1] - 1, Reason.SHUTDOWN)
+        )
+        assert all(n <= 1 + back[k] for k, n in Counter(started[task_id]).items()), history
         assert events[task_id][-1] == (state, attempt, reason), history
         if state == State.SUCCEEDED:
             assert reason is None, history
@@ -162,7 +168,7 @@ async def check(conn, jobs, starts: Path, requeued: set[int]) -> None:
             assert kind == "return" or (kind == "fail_twice" and attempt > 2), history
         else:
             assert state == State.FAILED, history
-            assert reason in (OWN_REASON[kind], Reason.SHUTDOWN, Reason.WORKER_LOST), history
+            assert reason in (OWN_REASON[kind], Reason.WORKER_LOST), history
             if reason not in (Reason.NON_RETRYABLE, Reason.INVALID_RESULT):
                 assert attempt == limit or task_id in requeued, history  # every retry was used
         for before, after in itertools.pairwise(events[task_id]):

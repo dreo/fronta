@@ -677,19 +677,50 @@ async def test_a_cancelled_task_is_an_event_too(client, run_worker):
 # ------------------------------------------------------------------ run.retry
 
 
-async def test_a_task_that_a_shutdown_stops_is_an_event_of_the_same_worker(client, run_worker):
-    """It ends at the end of the grace period. Its workflow code gets a short time after that."""
+async def test_a_task_that_ends_in_the_grace_period_is_an_event_of_the_same_worker(
+    client, run_worker
+):
+    """Its workflow code gets a short time after the grace period."""
     workflow = Recorder()
     async with run_worker(Worker(client, [sleep_task], workflows=[workflow])) as worker:
         async with client.run(workflow, "one") as run:
-            await run.enqueue(sleep_task, In(sleep_s=60))
+            await run.enqueue(sleep_task, In(sleep_s=0.5))
 
         async def started() -> bool:
             return bool(worker.attempts)
 
         await wait_until(started)
     ((_run, (event,)),) = workflow.calls
-    assert (event.state, event.reason) == (State.FAILED, Reason.SHUTDOWN)
+    assert event.state is State.SUCCEEDED
+
+
+@task("deployed", input=Job)
+async def deployed_task(ctx: Context[Any], job: Job) -> int:
+    """A deploy stops its first start."""
+    STARTED[job.n] += 1
+    if STARTED[job.n] == 1:
+        await asyncio.sleep(60)
+    return ctx.attempt
+
+
+async def test_a_shutdown_gives_the_attempt_back_and_tells_the_workflow_nothing(client, run_worker):
+    """A deploy is not a failure of the task: it starts again also without retries."""
+    workflow = Recorder()
+    async with run_worker(Worker(client, [deployed_task], workflows=[workflow])):
+        async with client.run(workflow, "one") as run:
+            task_id = await run.enqueue(deployed_task, Job(n=1))
+
+        async def started() -> bool:
+            return STARTED[1] == 1
+
+        await wait_until(started)
+    stopped = await client.get_task(task_id)
+    assert (stopped.state, stopped.reason, stopped.attempt) == (State.QUEUED, Reason.SHUTDOWN, 0)
+    assert workflow.calls == []
+    async with run_worker(Worker(client, [deployed_task], workflows=[workflow])):
+        await until_seen(workflow, "one", 1)
+    assert workflow.events("one") == [(1, "succeeded", None, 1)]
+    assert STARTED[1] == 2
 
 
 async def test_retry_starts_a_task_once_for_each_call(client, run_worker):

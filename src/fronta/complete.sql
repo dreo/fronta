@@ -8,7 +8,7 @@ WITH outcomes AS ({outcomes}), locked AS (
         WHEN c.kind = 'succeed' THEN 'succeeded'
         WHEN c.reason IN ('non_retryable', 'invalid_input', 'invalid_result') THEN 'failed'
         WHEN t.cancel_requested_at IS NOT NULL OR c.kind = 'stop' THEN 'cancelled'
-        WHEN c.kind IN ('release', 'postpone') OR t.attempt < t.max_attempts THEN 'queued'
+        WHEN c.kind IN ('release', 'postpone') OR c.reason = 'shutdown' OR t.attempt < t.max_attempts THEN 'queued'
         ELSE 'failed' END AS state
     FROM fronta.tasks t JOIN outcomes c ON t.id = c.id
     WHERE t.token = c.token
@@ -21,8 +21,10 @@ UPDATE fronta.tasks t SET
         WHEN c.kind IN ('release', 'postpone') THEN t.reason ELSE c.reason END,
     result = CASE WHEN c.kind = 'succeed' THEN c.data::jsonb ELSE t.result END,
     error = CASE WHEN c.kind <> 'succeed' AND c.data IS NOT NULL THEN c.data::jsonb ELSE t.error END,
-    -- A released task never started: it gets its attempt and its place in the queue back.
-    attempt = CASE WHEN c.kind = 'release' AND NOT c.undecided THEN t.attempt - 1 ELSE t.attempt END,
+    -- A released task never started: it gets its attempt and its place in the queue back. A shutdown is no
+    -- fault of the task: it gets its attempt back too.
+    attempt = CASE WHEN (c.kind = 'release' OR c.reason = 'shutdown') AND NOT c.undecided THEN t.attempt - 1
+        ELSE t.attempt END,
     started_at = CASE WHEN c.kind = 'release' THEN NULL ELSE t.started_at END,
     run_at = CASE WHEN c.state <> 'queued' OR c.kind = 'release' THEN t.run_at
         WHEN c.run_at > clock_timestamp() THEN c.run_at

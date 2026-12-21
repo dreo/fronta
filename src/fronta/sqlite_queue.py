@@ -435,13 +435,14 @@ def complete(
             continue
         task_type, key, reason, attempt, max_attempts, run_at, cancel, workflow, started_at = row
         released, unstarted = done.kind == "release", done.kind in _UNSTARTED
+        shutdown = done.reason is Reason.SHUTDOWN
         if done.kind == "succeed":
             state = State.SUCCEEDED
         elif done.reason in _FINAL:
             state = State.FAILED
         elif cancel is not None or done.kind == "stop":
             state = State.CANCELLED
-        elif unstarted or attempt < max_attempts:
+        elif unstarted or shutdown or attempt < max_attempts:
             state = State.QUEUED
         else:
             state = State.FAILED
@@ -460,8 +461,9 @@ def complete(
                 "result": done.data if done.kind == "succeed" else None,
                 "error": None if done.kind == "succeed" else done.data,
                 # A released task never started: its attempt and its place in the queue come back.
-                # If it still waited for `decide_start`, it has not used an attempt.
-                "attempt": attempt - 1 if released and started_at is not None else attempt,
+                # A shutdown is no fault of the task: its attempt comes back too. If it still
+                # waited for `decide_start`, it has not used an attempt.
+                "attempt": attempt - ((released or shutdown) and started_at is not None),
                 "started_at": None if released else started_at,
                 "run_at": run_at,
                 "now": now,

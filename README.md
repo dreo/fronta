@@ -152,9 +152,10 @@ await client.enqueue(fetch, Page(url="https://example.com"), retries=4, limit_ke
 ```
 
 **Retries** belong to the call. A task starts at most `1 + retries` times, with a growing pause between the
-starts. The default is 0: the task never starts twice, also if its worker dies. With retries it can run more
-than once, so a repetition must do no harm. A task raises `fronta.NonRetryableError` if a repetition makes
-no sense. After a failure, `task.reason` says why: `error`, `timeout`, `worker_lost` ("perhaps it ran") and
+starts. The default is 0: after an error, or if its worker dies, the task does not start again. A shutdown, for
+example at a deploy, uses no start: the task starts again at once on the next worker. So a repetition must do no
+harm. A task raises `fronta.NonRetryableError` if a repetition makes no sense. After a failure, `task.reason` says
+why: `error`, `timeout`, `worker_lost` ("perhaps it ran") and
 [others](REFERENCE.md#retries-and-reasons). `await client.requeue(task_id)` starts the task once more.
 
 **Limits** have a name and belong to the database. Here 50 tasks start per second (after a quiet time, up to 5 of

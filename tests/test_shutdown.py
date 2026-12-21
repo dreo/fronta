@@ -44,9 +44,9 @@ async def test_graceful_signal_finishes_quick_attempts_and_stops_the_rest(
     finished = await client.get_task(quick)
     assert finished.state is State.SUCCEEDED
     stopped = await client.get_task(slow)
-    assert (stopped.state, stopped.reason, stopped.attempt) == (State.QUEUED, Reason.SHUTDOWN, 1)
-    failed = await client.get_task(once)  # its handler ran: without retries it never starts again
-    assert (failed.state, failed.reason, failed.attempt) == (State.FAILED, Reason.SHUTDOWN, 1)
+    assert (stopped.state, stopped.reason, stopped.attempt) == (State.QUEUED, Reason.SHUTDOWN, 0)
+    again = await client.get_task(once)  # its handler ran, but a shutdown uses no attempt
+    assert (again.state, again.reason, again.attempt) == (State.QUEUED, Reason.SHUTDOWN, 0)
     cur = await conn.execute("SELECT run_at <= now() FROM fronta.tasks WHERE id = %s", (slow,))
     assert (await cur.fetchone())[0]
     # Nothing was claimed after the signal: the task stays queued.
@@ -93,7 +93,7 @@ async def test_handler_ignoring_cancellation_is_fatal_after_every_outcome_is_sto
     fenced = await client.get_task(stubborn)
     assert (fenced.state, fenced.reason) == (State.FAILED, Reason.TIMEOUT)
     stopped = await client.get_task(bystander)
-    assert (stopped.state, stopped.reason, stopped.attempt) == (State.QUEUED, Reason.SHUTDOWN, 1)
+    assert (stopped.state, stopped.reason, stopped.attempt) == (State.QUEUED, Reason.SHUTDOWN, 0)
     stderr = proc.stderr.read().decode()
     assert "ignored cancellation" in stderr
 

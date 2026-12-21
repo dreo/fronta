@@ -23,8 +23,8 @@ Fronta keeps these in every case. A break is a bug:
 - After `pause()` returns, no claim of a paused type commits until `resume()`. A handler whose claim
   committed before can still begin.
 - The state of a [run](#workflow-runs), its new tasks, retries and cancels commit together, or nothing.
-- Fronta does not lose a task. A handler runs again only by a [retry rule](#retries-and-reasons) or after a
-  lost lease.
+- Fronta does not lose a task. A handler runs again only by a [retry rule](#retries-and-reasons), after a
+  shutdown, or after a lost lease.
 - On PostgreSQL, results, starts and lease renewals of workers never wait for your code: your open
   transaction holds no row of a queued or running task, except one that `run.retry` queues again, and no
   statement of Fronta waits for that one.
@@ -274,22 +274,26 @@ anything for this task any more.
 
 #### Retries and reasons
 
-**A task starts at most `1 + retries` times, plus once for each [`requeue`](#operator-actions).** With the
-default of 0 it never starts twice. `reason` in the row says how the last attempt ended:
+**A task starts at most `1 + retries` times, plus once for each [`requeue`](#operator-actions) and each
+shutdown that stopped it.** With the default of 0 only a shutdown starts it again. `reason` in the row says how the
+last attempt ended:
 
 | `reason` | The attempt ended because | Next state |
 |---|---|---|
 | null | the handler returned, or the program ended with exit code 0 | `succeeded` |
 | `error` | the handler raised, the program had another exit code, or its sandbox could not start | `queued` after the backoff if a start is left, else `failed` |
 | `timeout` | it took longer than `FRONTA_ATTEMPT_TIMEOUT_S`, or `max_seconds` of its sandbox | as `error` |
-| `shutdown` | the worker stopped, and the grace period was too short | `queued` at once if a start is left, else `failed` |
-| `worker_lost` | its lease ended | as `shutdown` |
+| `shutdown` | the worker stopped, and the grace period was too short | `queued` at once, and the attempt does not count |
+| `worker_lost` | its lease ended | `queued` at once if a start is left, else `failed` |
 | `non_retryable` | the handler raised `fronta.NonRetryableError` | `failed` |
 | `invalid_input` | the stored input does not match the model of this worker | `failed` |
 | `invalid_result` | the result does not match `output`, is too large or cannot be stored | `failed` |
 | `cancelled` | somebody cancelled the task | `cancelled` |
 | `stopped` | [`decide_start`](#decide_start) returned `Stop` | `cancelled` |
 
+- **A shutdown is no failure of the task.** After a deploy, the task starts again on the next worker, also
+  without retries, and its [workflow](#workflow-runs) gets no event. So a task that each deploy stops, because it
+  runs longer than the time between deploys, starts again at each deploy without end.
 - **`worker_lost` means "perhaps it ran".** The worker was killed, blocked its event loop, or did not reach the
   database for longer than its lease. The handler may have not begun, stopped in the middle, or finished.
   Look at its effects outside before you call `requeue`.
@@ -433,8 +437,8 @@ time, so such a task ends as `worker_lost` up to 50 s after its worker with the 
 
 1. After the first SIGTERM or SIGINT, the worker claims nothing more and waits for its tasks, for at most
    `FRONTA_GRACE_S`. A second signal ends this wait.
-2. It stops what still runs (`shutdown`) and stores the outcomes. If the database does not answer, it repeats
-   this until 5 s after the grace period.
+2. It stops what still runs (`shutdown`: the task goes back to the queue and uses no attempt) and stores the
+   outcomes. If the database does not answer, it repeats this until 5 s after the grace period.
 3. It ends at most about 15 s after the grace period, plus the time that the stopped tasks need
    ([at most](#cancel-and-timeout) `FRONTA_GRACE_S` and 6 times `FRONTA_KILL_TIMEOUT_S`). A name server that does not
    answer can add its own timeout. Let systemd or your container platform wait longer than this.
@@ -518,7 +522,7 @@ together at the end, or nothing after an error.
 ### Delivery
 
 Each task of the run that ends for good, also one that `on_events` added, is one `RunEvent`: `id`, `type`, `state`, `reason`, `attempt`,
-`finished_at`, `input`, `result`, `error`. Attempts that `retries=` repeats are no events.
+`finished_at`, `input`, `result`, `error`. Attempts that `retries=` repeats, or that a shutdown stops, are no events.
 
 - **`on_events` can be called again for the same events, for example after an error or a crash. Only its changes
   in the database count once.** So do not call other services in it; enqueue a task that does.
@@ -528,7 +532,7 @@ Each task of the run that ends for good, also one that `on_events` added, is one
   [status 70](#stop-a-worker).
 - `error` has `type` (the name of the exception class; `ProcessFailed` or `SandboxError` for a program), `message`
   and, from a handler, `traceback`, if the `reason` is `error`, `non_retryable`, `invalid_input` or
-  `invalid_result`. After `timeout`, `worker_lost`, `shutdown` and `stopped` it has only `message`. After
+  `invalid_result`. After `timeout`, `worker_lost` and `stopped` it has only `message`. After
   `cancelled` it is None or the error of an attempt before, so look at `event.reason` first.
 
 ### A person with a time limit

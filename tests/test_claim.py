@@ -71,7 +71,7 @@ async def test_a_claim_increments_the_attempt(client, conn):
     assert first.attempt == 1
     assert first.lease_until is not None
     assert first.worker == "w"
-    assert await settle(client, conn, first, Reason.SHUTDOWN) is State.QUEUED
+    assert await settle(client, conn, first, Reason.WORKER_LOST) is State.QUEUED
     second = await claim(client, conn, "sleep")
     assert second.attempt == 2
 

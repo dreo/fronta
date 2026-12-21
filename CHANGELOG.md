@@ -39,7 +39,9 @@ take a new database or drop the schema `fronta` with all its tasks, run `fronta 
 ### Changed
 
 - **A task starts once, if the call does not say something else.** `retries=` of the call replaces `max_attempts` of
-  the task (it was 3). A shutdown and a lost worker now also use a start. `requeue` permits exactly one more.
+  the task (it was 3). A lost worker now also uses a start. A shutdown still uses none: the task goes back to the
+  queue at once, also without retries, so a task that each deploy stops starts again at each deploy without end.
+  `requeue` permits exactly one more.
 - A worker starts scheduled tasks, retries and the tasks of a rate exactly on time, in place of one look per second.
 - `client.bind(conn)` does not slow down your commits any more: the wake-up comes from a connection of the client,
   which must be open.

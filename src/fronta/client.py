@@ -493,8 +493,9 @@ class Client:
     ) -> int:
         """Add a task and commit. Returns its id, or the id of the active task with this `key`.
 
-        The task starts at most `1 + retries` times, whatever stops it: an error, a timeout, the
-        shutdown or the loss of its worker. Some errors permit no retry, see `Reason`.
+        The task starts at most `1 + retries` times, whatever stops it: an error, a timeout or the
+        loss of its worker. Some errors permit no retry, see `Reason`. A shutdown uses no start:
+        the task is queued again at once.
         """
         return await self._enqueue(
             _new_task(
