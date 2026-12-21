@@ -6,7 +6,7 @@ All notable changes to Fronta are documented here. The format follows
 contracts. Backward compatibility with older Fronta releases or schemas is not supported;
 follow each release's database initialization instructions.
 
-## [Unreleased]
+## [0.7.0] - 2026-12-21
 
 **This version needs a new, empty database. There is no upgrade path**, and the old API is gone: an application must
 change its calls ([tables below](#removed-or-renamed)). Let the old workers empty the queue, stop all old programs,
