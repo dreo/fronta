@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 import psycopg
 import pytest
 
-from fronta import Client, State, Worker, delivery, task
+from fronta import CancelNeedsFronta, Client, State, Worker, delivery, task
 from fronta import worker as worker_module
 from fronta.model import NewTask
 from tests.conftest import running_all, wait_until
@@ -268,8 +268,11 @@ async def test_a_run_in_a_bound_transaction_gives_its_hints(client, dsn):
         await conn.commit()
         await wait_until(lambda: _succeeded(client, ids[1:]), timeout=5)
         async with tx.run(Quiet(), "one") as run:
-            await run.cancel()
+            with pytest.raises(CancelNeedsFronta):
+                await run.cancel()
         await conn.commit()
+        (of_run,) = await client.list_runs(id="one")
+        await client.cancel_run(of_run.id)  # one hint for all running tasks of the run
         await asyncio.wait_for(stopped.wait(), 5)
 
 
