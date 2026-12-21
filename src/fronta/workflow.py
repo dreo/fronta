@@ -247,6 +247,7 @@ class Run:
         if self._ended:
             msg = f"run {self.id!r} is not open any more: its block or `on_events` has ended"
             raise RuntimeError(msg)
+        self._tx._check_user()
 
     def _check_open(self) -> None:
         self._check_active()

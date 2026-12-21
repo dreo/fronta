@@ -644,6 +644,7 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
             await self._start_checks()
             async with self._lifespan_cm() as state:
                 self.state = state
+                await self._publish()  # a worker that never got ready changes nothing
                 await self._serve()
         finally:
             await finish_cleanup(self._close())
@@ -689,6 +690,26 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
         if self.workflows:
             async with store.long(workflow=True):  # the same for the first delivery
                 pass
+        probed: set[tuple[Any, ...]] = set()
+        for definition in self.definitions.values():
+            if isinstance(definition, ProcessTaskDefinition):
+                identity = definition.sandbox.identity()
+                if not probed:
+                    self.cgroups = cgroup.find_parent()
+                if identity not in probed:
+                    await sandbox.probe(
+                        self.settings.bwrap_path,
+                        definition.sandbox,
+                        self.worker_id,
+                        kill_timeout_s=self.settings.kill_timeout_s,
+                        cgroups=self.cgroups,
+                    )
+                    probed.add(identity)
+        if probed:
+            await self._scavenge()
+
+    async def _publish(self) -> None:
+        store = self.client.store
         specs = [definition.spec for definition in self.definitions.values()]
         async with store.short() as tx:
             published = await store.publish_types(tx, specs)
@@ -711,23 +732,6 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
                 )
         if any(p.moved for p in published):
             await self.client._return_parked()
-        probed: set[tuple[Any, ...]] = set()
-        for definition in self.definitions.values():
-            if isinstance(definition, ProcessTaskDefinition):
-                identity = definition.sandbox.identity()
-                if not probed:
-                    self.cgroups = cgroup.find_parent()
-                if identity not in probed:
-                    await sandbox.probe(
-                        self.settings.bwrap_path,
-                        definition.sandbox,
-                        self.worker_id,
-                        kill_timeout_s=self.settings.kill_timeout_s,
-                        cgroups=self.cgroups,
-                    )
-                    probed.add(identity)
-        if probed:
-            await self._scavenge()
 
     async def _scavenge(self) -> None:
         try:

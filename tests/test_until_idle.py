@@ -118,6 +118,16 @@ async def test_a_missing_workflow_class_is_an_error_after_all_other_work(client)
     assert {(await client.get_task(id)).state for id in gated} == {State.QUEUED}
 
 
+async def test_a_missing_workflow_class_under_a_full_key_is_an_error(client):
+    """The tasks behind the first one of the key are parked: they wait for the class as well."""
+    await client.set_limit("service", running_per_key=1)
+    await client.enqueue_many(limited_task, [In()] * 2, limit_key="account")
+    async with client.run(Gate(), "good") as run:
+        await run.enqueue_many(limited_task, [In()] * 5, limit_key="account")
+    with pytest.raises(ConfigurationError, match=r"5 task\(s\) .* workflow class 'Gate'"):
+        await _until_idle(client, limited_task)
+
+
 @pytest.mark.parametrize("method", ["decide_start", "on_events"])
 async def test_only_workflow_code_that_fails_now_is_an_error_after_all_other_work(
     client, conn, method

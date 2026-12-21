@@ -69,8 +69,7 @@ CREATE TABLE IF NOT EXISTS fronta.task_types (
     limit_name    text,                                                      -- its row in `limits` can be missing
     paused        boolean NOT NULL,                                          -- derived from `pauses`
     fingerprint   text NOT NULL,
-    updated_at    timestamptz NOT NULL DEFAULT now(),
-    limit_changed_at timestamptz NOT NULL DEFAULT now()                      -- see after_stop()
+    updated_at    timestamptz NOT NULL DEFAULT now()
 );
 
 CREATE INDEX IF NOT EXISTS task_types_limit_idx ON fronta.task_types (limit_name) WHERE limit_name IS NOT NULL;

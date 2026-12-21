@@ -230,6 +230,36 @@ async def test_a_block_in_a_larger_transaction_is_undone_alone(client, conn):
     assert sorted(t.input["n"] for t in tasks) == [1, 3]
 
 
+@pytest.mark.parametrize("bound", [False, True])
+async def test_a_run_block_has_its_transaction_for_itself(client, bound):
+    """Another task would write into its savepoint: on SQLite, the failed block was committed."""
+    workflow, opened, tried = Recorder(), asyncio.Event(), asyncio.Event()
+
+    async def failing(tx):
+        with contextlib.suppress(ZeroDivisionError):
+            async with tx.run(workflow, "a") as run:
+                await run.enqueue(job_task, Job(n=1))
+                opened.set()
+                await tried.wait()
+                _ = 1 / 0
+
+    async def other(tx):
+        await opened.wait()
+        with pytest.raises(RuntimeError, match="another task has a run block open"):
+            async with tx.run(workflow, "b"):
+                pass
+        with pytest.raises(RuntimeError, match="another task"):
+            await tx.enqueue(job_task, Job(n=2))
+        tried.set()
+
+    async with client.transaction() as tx:
+        handle = (lambda: client.bind(tx.conn)) if bound else (lambda: tx)
+        await asyncio.gather(failing(handle()), other(handle()))
+        await asyncio.create_task(handle().enqueue(job_task, Job(n=3)))  # after the block
+    assert await client.list_runs() == []
+    assert [(await client.get_task(t.id)).input["n"] for t in await client.list_tasks()] == [3]
+
+
 @pytest.mark.postgres
 @pytest.mark.parametrize("autocommit", [False, True])
 async def test_a_run_in_a_transaction_of_the_application(client, dsn, autocommit):

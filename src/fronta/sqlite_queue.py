@@ -391,12 +391,10 @@ def claim(  # noqa: PLR0913  # the inputs of `Store.claim`
         if limit.started and limit.rate is not None and limit.burst is not None:
             full_at = now - limit.burst * limit.interval_s
             empty_at = max(limit.empty_at, full_at) + limit.started * limit.interval_s
-            _set_empty_at(db, limit.name, empty_at)
+            db.execute(
+                "UPDATE fronta_limits SET empty_at = ? WHERE name = ?", (empty_at, limit.name)
+            )
     return Claimed(rows, again)
-
-
-def _set_empty_at(db: sqlite3.Connection, limit: str, empty_at: float) -> None:
-    db.execute("UPDATE fronta_limits SET empty_at = ? WHERE name = ?", (empty_at, limit))
 
 
 def mark_started(
@@ -419,7 +417,6 @@ class _Ended(NamedTuple):
     limit_key: str | None
     state: State
     workflow: str | None
-    unstarted: float | None  # the time of the claim, if the handler never started
 
 
 def complete(
@@ -431,13 +428,12 @@ def complete(
     for done in completions:
         row = db.execute(
             "SELECT type, limit_key, reason, attempt, max_attempts, run_at, cancel_requested_at,"
-            " workflow, started_at, claimed_at FROM fronta_tasks WHERE id = ? AND token = ?",
+            " workflow, started_at FROM fronta_tasks WHERE id = ? AND token = ?",
             (done.id, str(done.token)),
         ).fetchone()
         if row is None:
             continue
-        task_type, key, reason, attempt, max_attempts, run_at, cancel, workflow, *since = row
-        started_at, claimed_at = since
+        task_type, key, reason, attempt, max_attempts, run_at, cancel, workflow, started_at = row
         released, unstarted = done.kind == "release", done.kind in _UNSTARTED
         if done.kind == "succeed":
             state = State.SUCCEEDED
@@ -472,10 +468,9 @@ def complete(
             },
         )
         told = None if state is State.QUEUED else workflow
-        claimed = (claimed_at or started_at) if unstarted else None
-        ended.append(_Ended(done.id, task_type, key, state, told, claimed))
+        ended.append(_Ended(done.id, task_type, key, state, told))
     limit_of = limits_of(db, {task.type for task in ended})
-    woken = _after_stop(db, [(limit_of[t.type], t) for t in ended if t.type in limit_of], now)
+    woken = _after_stop(db, [(limit_of[t.type], t) for t in ended if t.type in limit_of])
     free = {t.id: limit for t in ended if (limit := limit_of.get(t.type)) in woken}
     return [Applied(t.id, t.type, t.state, free.get(t.id), t.workflow) for t in ended]
 
@@ -493,10 +488,8 @@ def _next_try(done: Completion, attempt: int, now: float, backoff_s: float) -> f
     return now + wait * random.uniform(0.5, 1)  # noqa: S311
 
 
-def _after_stop(
-    db: sqlite3.Connection, ended: list[tuple[str, _Ended]], now: float
-) -> set[str | None]:
-    """Give back the tokens of unstarted tasks and return the next tasks of the keys to the queue.
+def _after_stop(db: sqlite3.Connection, ended: list[tuple[str, _Ended]]) -> set[str | None]:
+    """Return the next tasks of the keys to the queue. A claim keeps its token of the rate.
 
     Returns the limits under which a waiting task can start now.
     """
@@ -505,40 +498,10 @@ def _after_stop(
     )
     for name, count in Counter(limit for limit, _ in ended).items():
         limit = get_limit(db, name)
-        if limit is None:
-            continue
-        unstarted = [
-            t.unstarted
-            for of, t in ended
-            if of == name and t.unstarted is not None and t.unstarted > _changed_at(db, t.type)
-        ]
-        if unstarted and limit.rate is not None:
-            _give_back(db, limit, unstarted, now)
-        if 1 <= limit.free_slots(db) <= count:  # all slots were taken until now
+        # All slots were taken until now.
+        if limit is not None and 1 <= limit.free_slots(db) <= count:
             woken.add(name)
     return woken
-
-
-def _changed_at(db: sqlite3.Connection, task_type: str) -> float:
-    (changed_at,) = db.execute(
-        "SELECT limit_changed_at FROM fronta_task_types WHERE name = ?", (task_type,)
-    ).fetchone()
-    return float(changed_at)
-
-
-def _give_back(db: sqlite3.Connection, limit: Limit, claimed: list[float], now: float) -> None:
-    """A token is worth one interval of the rate, without the time since its claim.
-
-    In this time the bucket would perhaps have been full without the claim, and then it would have
-    lost the time. After `set_limit`, the token had another worth, and after the type got another
-    limit (see `_changed_at`), it came from another one: it gives nothing back.
-    """
-    newest_first = sorted((at for at in claimed if at > limit.updated_at), reverse=True)
-    worth = max(
-        (n * limit.interval_s - (now - at) for n, at in enumerate(newest_first, 1)), default=0
-    )
-    if worth > 0:
-        _set_empty_at(db, limit.name, limit.empty_at - worth)
 
 
 def unpark(db: sqlite3.Connection, keys: Iterable[tuple[str, str]]) -> Counter[str]:

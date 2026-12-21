@@ -33,7 +33,6 @@ class Waiting:
     priority: int
     place: int
     row: Any = None
-    started: int = 0
 
 
 @dataclass
@@ -44,7 +43,6 @@ class Model:
     specs: dict = field(default_factory=dict)
     limits: dict = field(default_factory=dict)  # name -> its numbers
     tokens: dict = field(default_factory=dict)  # one start per day: none comes back during the test
-    changed: dict = field(default_factory=dict)  # limit or type -> the place of its last change
     paused: set = field(default_factory=set)
     queued: list = field(default_factory=list)
     running: list = field(default_factory=list)
@@ -75,7 +73,6 @@ class Model:
                 started.append(one)
                 self.queued.remove(one)
                 self.running.append(one)
-                one.started = next(self.place)
                 name = self.limit(one.type)
                 if name and "rate" in self.limits[name]:
                     self.tokens[name] = min(self.tokens[name], self.limits[name]["burst"]) - 1
@@ -113,16 +110,8 @@ class Model:
                 continue
             assert state is State.QUEUED
             self.queued.append(one)
-            name = self.limit(one.type)
             if outcome is Reason.SHUTDOWN:
                 one.place = next(self.place)
-            elif "rate" in self.limits.get(name, ()) and one.started > max(
-                self.changed[name], self.changed.get(one.type, 0)
-            ):
-                self.tokens[name] += 1
-                await self.conn.execute(  # a token comes back without the time since its claim
-                    "UPDATE fronta.limits SET empty_at = empty_at - interval '1 second'"
-                )
 
     async def set_limit(self, name=None):
         name = name or self.rnd.choice("xy")
@@ -136,14 +125,11 @@ class Model:
             numbers["rate"] = 1
         await self.client.set_limit(name, **numbers, per=timedelta(days=1))
         self.limits[name] = numbers
-        self.changed[name] = next(self.place)
         self.tokens.setdefault(name, math.inf)
 
     async def move(self):
         name = self.rnd.choice("abc")
         limit = self.rnd.choice(["x", "x", "y", "y", None])
-        if limit != self.limit(name):
-            self.changed[name] = next(self.place)
         self.specs[name] = replace(self.specs[name], limit_name=limit)
         await self.client.store.publish_types(self.conn, [self.specs[name]])
         await self.client._return_parked()  # as the worker does after it

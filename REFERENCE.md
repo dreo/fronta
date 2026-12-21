@@ -103,9 +103,10 @@ worker = fronta.Worker(client, [resize], lifespan=resources)
   backoff to the [settings](#configuration) of the worker.
 - `fronta.process_task(name, argv, input=, sandbox=, limit=, tags=)` runs a
   [program](#sandboxed-processes).
-- A worker has only the types in its list. At its start it stores each definition in the database (name, JSON
-  schemas, tags, limit), where the server and the limits use it. If two workers have different
-  definitions with the same name, the last start counts, also for its limit, and the log has a warning.
+- A worker has only the types in its list. At its start, after its checks and its `lifespan` have succeeded, it
+  stores each definition in the database (name, JSON schemas, tags, limit), where the server and the limits use
+  it. If two workers have different definitions with the same name, the last start counts, also for its limit,
+  and the log has a warning. A worker that fails before stores nothing.
 - `lifespan` is optional. It opens what all tasks of a worker share, and closes it after the last one.
 - To change the input of a task in a way that old workers do not understand, give it a new name
   (`resize_v2`), start workers for it, then change the callers. `key` and `limit_key` do not connect the two.
@@ -135,6 +136,10 @@ blocking calls into `asyncio.to_thread`.
   U+FFFD, so the end of a task can always be stored.
 - JSON schema formats are checked (`date-time`, `uri`, `uuid` ...), except `iri` and `iri-reference`: for these
   two, install `rfc3987-syntax`.
+- PostgreSQL keeps the value of a number, not its form: `1e20` comes back as the integer
+  `100000000000000000000` (a field `int | float` gets an `int`), and its JSON is longer. So a
+  [`run.state`](#workflow-runs) near its limit can grow above it when the run opens again, without a change: keep
+  such numbers as text there. SQLite keeps the text.
 
 | Value | Limit (UTF-8 bytes of the JSON) | Too large |
 |---|---|---|
@@ -339,9 +344,10 @@ await client.set_limit(
 - Call it from a deployment script, or use `fronta limit set website --rate 50 --per 1 --burst 5 --running 10
   --running-per-key 3`. At each start of the application it would overwrite what an operator has changed.
 - A change is exact from the return of the call. It stops no running tasks.
-- **Limits count claims.** `rate` also counts retries, and a handler begins some milliseconds after its claim.
-  So a service can see a few calls more than the rate permits: at 300 per second up to 8, at 50 at most one. If
-  it counts strictly, use a lower rate. `running` counts leases: a worker that stalled for longer than its
+- **Limits count claims.** Each claim uses one start of the `rate`, also a retry, and also a claim whose task then
+  waits or stops in [`decide_start`](#decide_start) or goes back before its start (a pause, a shutdown). A handler
+  begins some milliseconds after its claim. So a service can see a few calls more than the rate permits: at 300 per
+  second up to 8, at 50 at most one. If it counts strictly, use a lower rate. `running` counts leases: a worker that stalled for longer than its
   lease can still run a task that is not counted.
 - One worker at a time claims tasks of a limit, up to 256 in one claim. To start many short tasks under one
   limit, use few workers with a high `FRONTA_CONCURRENCY`.
@@ -415,9 +421,9 @@ Its cost grows with the number of waiting tasks and events.
 
 `await worker.run()` opens the client, works until SIGTERM, SIGINT or `worker.request_shutdown()`, and returns the
 exit status. `fronta worker module:attr` does the same for a `Worker` in your module. It must run in the main
-thread. `FRONTA_CONCURRENCY` tasks run at once; one claim takes at most 256 tasks and 512 KiB of inputs. With
-`until_idle=True` it ends by itself, for [tests](#test-your-application). The object can run again, also on another event
-loop.
+thread. `FRONTA_CONCURRENCY` tasks run at once; one claim takes at most 256 tasks and 512 KiB of input JSON (a
+larger input comes alone). With `until_idle=True` it ends by itself, for [tests](#test-your-application). The
+object can run again, also on another event loop.
 
 Each worker also looks for the tasks of dead workers, about every `FRONTA_REAPER_INTERVAL_S` and up to 100 each
 time, so such a task ends as `worker_lost` up to 50 s after its worker with the default settings. And it deletes [what is too old](#retention-and-transaction-hygiene).
@@ -476,6 +482,9 @@ together at the end, or nothing after an error.
   transaction ends. Open several runs always in the same order: else two transactions can wait for each other
   until PostgreSQL ends one with an error. Also open the runs before you enqueue with a `key` or lock rows in the
   same transaction: a workflow method of the run can wait for these, and then one of the two gets the error.
+  Use a transaction in one asyncio task at a time. While the block is open, a Fronta call on it from another task
+  (also through another `bind` of the same connection) raises `RuntimeError`; a call that began before the block
+  is not seen, and the block can undo its writes.
 - `run.state` is a `dict` of JSON values with at most 64 KiB (`FRONTA_RUN_STATE_CAP`, else `StateTooLarge`). Keep
   ids and counters in it; the results are in the tasks.
 - `run.enqueue(...)` and `run.enqueue_many(...)` have the options of [`client.enqueue`](#enqueue). If the `key`
@@ -626,7 +635,8 @@ class Budget:
 
 - None starts the task. `RunAt(time)` puts it back until this time (a `datetime` with a time zone), and then the
   question comes again. `Stop(text)` ends it as `cancelled` with the reason `stopped`, and `on_events` gets an event
-  with the text in `error`. Waiting and stopping use no attempt and nothing of a `rate`, unless the limit of the type changed meanwhile.
+  with the text in `error`. Waiting and stopping use no attempt, but the claim before the question used one start of
+  a `rate`: a task that waits often uses up the rate of the others.
 - `task` is the row, as from `get_task`. The method can change `run.state`, enqueue and cancel, with the rules of
   `on_events`. A task that an answer before has cancelled is not asked; the cancel wins over all answers.
 - **It can be asked more than once for one start**, for example if the worker dies after the answer, or if somebody
@@ -944,7 +954,7 @@ the prefix. Wrong values are an error at the start. Times are in seconds, sizes 
 | `FRONTA_CONCURRENCY` | 10 | tasks that a worker runs at once |
 | `FRONTA_POOL_SIZE` | 4 | connections of a client for its calls, and as many again for open `transaction()` blocks |
 | `FRONTA_CONNECT_TIMEOUT_S` | 10 | for a connection |
-| `FRONTA_STATEMENT_TIMEOUT_S` | 30 | for a statement of Fronta; an answer can take the sum of both. Your own statements have only the limit of the database |
+| `FRONTA_STATEMENT_TIMEOUT_S` | 30 | for a statement of Fronta; an answer can take the sum of both. On PostgreSQL it also limits each of your statements on a connection of Fronta (`tx.conn`, `run.conn`, `batch.conn`): `QueryCanceled`. On your own connection with `bind(conn)`, only your limit counts |
 | `FRONTA_ATTEMPT_TIMEOUT_S` | 3600 | for an attempt; `Sandbox(max_seconds=)` replaces it |
 | `FRONTA_BACKOFF_S` | 1 | before the first [retry](#retries-and-reasons), 0 to 3600 |
 | `FRONTA_GRACE_S` | 30 | time to end for a stopped attempt |

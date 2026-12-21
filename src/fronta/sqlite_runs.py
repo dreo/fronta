@@ -625,6 +625,12 @@ def _due(
                 " WHERE type = ? AND gate = ? AND state = 'queued' AND NOT parked AND run_at <= ?",
                 (name, gate, now),
             ).fetchone()
+            if count and types is not None:  # as in fronta.workflow_backlog()
+                count += db.execute(
+                    "SELECT count(*) FROM fronta_tasks INDEXED BY fronta_tasks_parked_idx"
+                    " WHERE type = ? AND gate = ? AND state = 'queued' AND parked AND run_at <= ?",
+                    (name, gate, now),
+                ).fetchone()[0]
             if count:
                 before = found.get(gate, (0, first))
                 found[gate] = (before[0] + count, min(before[1], first))
