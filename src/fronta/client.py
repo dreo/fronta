@@ -85,13 +85,14 @@ class Transaction:
     commits. `await tx.conn.execute(sql, params)` runs your own SQL in the same transaction.
     """
 
-    def __init__(self, client: Client, conn: Any, *, owned: bool) -> None:  # noqa: ANN401
+    def __init__(self, client: Client, conn: Any, *, owned: bool, user: Any = None) -> None:  # noqa: ANN401
         self.conn = conn
         self._client = client
         self._owned = owned  # Fronta commits, so it knows when the hints can go out
         self._hints: set[Hint] = set()
         self._open_runs = 0
         self._ended = False
+        self._connection = id(conn if user is None else user)  # shared by handles, see _reserved()
 
     async def enqueue[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
         self,
@@ -126,6 +127,7 @@ class Transaction:
         """
         client = self._client
         async with (
+            self._reserved(),
             client._advised(),
             client.store.atomic(self.conn),
             self._run(workflow, id) as run,
@@ -154,10 +156,39 @@ class Transaction:
         self._wake_at_the_end({Hint("cancel", str(id)) for id in running})
         self._wake_at_the_end({Hint("feed", State.CANCELLED)})
 
+    @contextlib.asynccontextmanager
+    async def _reserved(self) -> AsyncIterator[None]:
+        """The block of a run is a savepoint, so the connection belongs to its task until its end.
+
+        Another task would write into it, or end its own block first: on SQLite that commits the
+        wrong one. So all handles of this connection refuse the others.
+        """
+        self._check_active()
+        blocks = self._client._run_blocks
+        owner, depth = blocks.get(self._connection, (asyncio.current_task(), 0))
+        blocks[self._connection] = (owner, depth + 1)
+        try:
+            yield
+        finally:
+            if depth:
+                blocks[self._connection] = (owner, depth)
+            else:
+                del blocks[self._connection]
+
+    def _check_user(self) -> None:
+        owner, _ = self._client._run_blocks.get(self._connection, (None, 0))
+        if owner not in (None, asyncio.current_task()):
+            msg = (
+                "another task has a run block open in this transaction: use a transaction in one"
+                " task at a time, or give each task a transaction of its own"
+            )
+            raise RuntimeError(msg)
+
     def _check_active(self) -> None:
         if self._ended:
             msg = "the transaction has ended"
             raise RuntimeError(msg)
+        self._check_user()
         if not self._owned:
             self._open_transactions = self._client._check_open()
 
@@ -319,6 +350,7 @@ class Client:
         self._listeners: set[Callable[[Hint], None]] = set()  # the workers of this process
         self._loop: asyncio.AbstractEventLoop | None = None  # while it is open
         self._bound: OpenTransactions | None = None  # a new one for each time that it is open
+        self._run_blocks: dict[int, tuple[asyncio.Task[Any] | None, int]] = {}  # see _reserved()
 
     @cached_property
     def settings(self) -> Settings:
@@ -544,7 +576,7 @@ class Client:
         of the transaction.
         """
         self._check_open()
-        return Transaction(self, self.store.join(conn), owned=False)
+        return Transaction(self, self.store.join(conn), owned=False, user=conn)
 
     def _wake(self, hints: Iterable[Hint]) -> None:
         """After a commit: workers of this process wake directly, the others through the store."""

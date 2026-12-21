@@ -444,6 +444,8 @@ together at the end, or nothing after an error.
   transaction ends. Open several runs always in the same order: else two transactions can wait for each other
   until PostgreSQL ends one with an error. Also open the runs before you enqueue with a `key` or lock rows in the
   same transaction: a workflow method of the run can wait for these, and then one of the two gets the error.
+  While the block is open, the transaction belongs to its asyncio task: a Fronta call on it from another task
+  (also through another `bind` of the same connection) raises `RuntimeError`.
 - `run.state` is a `dict` of JSON values with at most 64 KiB (`FRONTA_RUN_STATE_CAP`, else `StateTooLarge`). Keep
   ids and counters in it; the results are in the tasks.
 - `run.enqueue(...)` and `run.enqueue_many(...)` have the options of [`client.enqueue`](#enqueue). If the `key`
