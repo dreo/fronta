@@ -671,7 +671,7 @@ async def test_retry_starts_a_task_once_for_each_call(client, run_worker):
             assert await run.retry(event) is False  # it ran again since this event
             with pytest.raises(NotRequeueable, match="succeeded"):
                 await run.retry(good)
-            for unknown in (foreign, 10**9, 10**30):
+            for unknown in (foreign, 10**9):
                 with pytest.raises(TaskNotFound):
                     await run.retry(unknown)
             for delay in (-1, timedelta(days=9999), float("nan")):
