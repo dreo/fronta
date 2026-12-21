@@ -709,7 +709,7 @@ async def test_parked_tasks_of_a_missing_class_do_not_hold_up_their_key(client, 
 
 async def test_a_held_back_task_uses_its_start_of_the_rate_and_no_attempt(client, run_worker):
     await client.set_limit("service", rate=3, per=timedelta(hours=1), burst=3)
-    gate = Gate({0: [later(0.1)], 1: [Stop("no")]})
+    gate = Gate({0: [_soon], 1: [Stop("no")]})
     async with client.run(gate, "a") as run:
         ids = [await run.enqueue(limited_task, Job(n=n), priority=-n) for n in range(4)]
     async with run_worker(Worker(client, [limited_task], workflows=[gate])):
