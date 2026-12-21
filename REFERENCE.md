@@ -104,6 +104,10 @@ blocking calls into `asyncio.to_thread`.
   U+FFFD, so the end of a task can always be stored.
 - JSON schema formats are checked (`date-time`, `uri`, `uuid` ...), except `iri` and `iri-reference`: for these
   two, install `rfc3987-syntax`.
+- PostgreSQL keeps the value of a number, not its form: `1e20` comes back as the integer
+  `100000000000000000000` (a field `int | float` gets an `int`), and its JSON is longer. So a
+  [`run.state`](#workflow-runs) near its limit can grow above it when the run opens again, without a change: keep
+  such numbers as text there. SQLite keeps the text.
 
 | Value | Limit (UTF-8 bytes of the JSON) | Too large |
 |---|---|---|
@@ -907,7 +911,7 @@ the prefix. Wrong values are an error at the start. Times are in seconds, sizes 
 | `FRONTA_CONCURRENCY` | 10 | tasks that a worker runs at once |
 | `FRONTA_POOL_SIZE` | 4 | connections of a client for its calls, and as many again for open `transaction()` blocks |
 | `FRONTA_CONNECT_TIMEOUT_S` | 10 | for a connection |
-| `FRONTA_STATEMENT_TIMEOUT_S` | 30 | for a statement of Fronta; an answer can take the sum of both. Your own statements have only the limit of the database |
+| `FRONTA_STATEMENT_TIMEOUT_S` | 30 | for a statement of Fronta; an answer can take the sum of both. On PostgreSQL it also limits each of your statements on a connection of Fronta (`tx.conn`, `run.conn`, `batch.conn`): `QueryCanceled`. On your own connection with `bind(conn)`, only your limit counts |
 | `FRONTA_ATTEMPT_TIMEOUT_S` | 3600 | for an attempt; `Sandbox(max_seconds=)` replaces it |
 | `FRONTA_BACKOFF_S` | 1 | before the first [retry](#retries-and-reasons), 0 to 3600 |
 | `FRONTA_GRACE_S` | 30 | time to end for a stopped attempt |
