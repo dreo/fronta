@@ -26,7 +26,8 @@ Fronta keeps these in every case. A break is a bug:
 - Fronta does not lose a task. A handler runs again only by a [retry rule](#retries-and-reasons) or after a
   lost lease.
 - On PostgreSQL, results, starts and lease renewals of workers never wait for your code: your open
-  transaction holds no row of a queued or running task.
+  transaction holds no row of a queued or running task, except one that `run.retry` queues again, and no
+  statement of Fronta waits for that one.
 
 These are the limits:
 
@@ -483,8 +484,8 @@ together at the end, or nothing after an error.
   until PostgreSQL ends one with an error. Also open the runs before you enqueue with a `key` or lock rows in the
   same transaction: a workflow method of the run can wait for these, and then one of the two gets the error.
   Use a transaction in one asyncio task at a time. While the block is open, a Fronta call on it from another task
-  (also through another `bind` of the same connection) raises `RuntimeError`; a call that began before the block
-  is not seen, and the block can undo its writes.
+  (also through another `bind` of the same connection, by any client) raises `RuntimeError`; a call that began
+  before the block is not seen, and the block can undo its writes.
 - `run.state` is a `dict` of JSON values with at most 64 KiB (`FRONTA_RUN_STATE_CAP`, else `StateTooLarge`). Keep
   ids and counters in it; the results are in the tasks.
 - `run.enqueue(...)` and `run.enqueue_many(...)` have the options of [`client.enqueue`](#enqueue). If the `key`
@@ -503,7 +504,8 @@ together at the end, or nothing after an error.
   [Example](#a-person-with-a-time-limit).
 - `await run.cancel()` closes the run for good at once: `on_events` is not called any more, its waiting events
   are dropped, and new tasks and retries raise `RunClosed`. Its open tasks are cancelled at the commit, like
-  `cancel_task`. `run.cancelled` says if this was done.
+  `cancel_task`. `run.cancelled` says if this was done. A rollback, also of your own savepoint, undoes the
+  cancel; then the next call on the run finds it open, and `run.cancelled` becomes False.
 - With `client.bind(conn)`, `cancel_task` and `cancel` raise `CancelNeedsFronta`: the cancel must come right
   before a commit of Fronta, else the workers would wait for your code. Instead, enqueue a task in your
   transaction whose end tells the workflow (atomic, and the workflow decides what to undo); or use
@@ -638,7 +640,8 @@ class Budget:
   with the text in `error`. Waiting and stopping use no attempt, but the claim before the question used one start of
   a `rate`: a task that waits often uses up the rate of the others.
 - `task` is the row, as from `get_task`. The method can change `run.state`, enqueue and cancel, with the rules of
-  `on_events`. A task that an answer before has cancelled is not asked; the cancel wins over all answers.
+  `on_events`. A task that an answer before or another transaction has cancelled is not asked; the cancel wins over
+  all answers.
 - **It can be asked more than once for one start**, for example if the worker dies after the answer, or if somebody
   has paused the type meanwhile. So do not count calls in `run.state`; reserve for each task id, as above.
 - After an error, a wrong answer or `FRONTA_WORKFLOW_TIMEOUT_S`, the task waits 10 s with the error in its row,
