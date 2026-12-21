@@ -13,6 +13,38 @@ The rules behind the [README](README.md). Before 1.0, each release can change th
   old tasks, cancellation of the tasks that a task has added, streaming of results, a global order, separate
   tenants. It cannot make effects outside of the database happen exactly once.
 
+## Promises
+
+Fronta keeps these in every case. A break is a bug:
+
+- An enqueue in your transaction is stored if and only if your transaction commits.
+- A worker that has lost its lease cannot store a result: each attempt has a token.
+- `running`, `running_per_key` and `rate` of a [limit](#limits) are never exceeded.
+- After `pause()` returns, no claim of a paused type commits until `resume()`. A handler whose claim
+  committed before can still begin.
+- The state of a [run](#workflow-runs), its new tasks, retries and cancels commit together, or nothing.
+- Fronta does not lose a task. A handler runs again only by a [retry rule](#retries-and-reasons) or after a
+  lost lease.
+- On PostgreSQL, results, starts and lease renewals of workers never wait for your code: your open
+  transaction holds no row of a queued or running task.
+
+These are the limits:
+
+- A [cancel](#cancel-and-timeout) in a transaction takes effect at its commit. Until then the task can
+  start or end, and its `key` stays taken. A running task gets a request; it can still succeed if it ends
+  first.
+- A keyed task cannot be replaced in the same transaction: an enqueue with the key of a task that the
+  transaction cancels raises `KeyInUse`. Use a new key, or no key and the id in `run.state`, or enqueue the
+  new task when the event of the old one comes.
+- The start order is best effort: by priority, then `run_at`, then id.
+- A keyed enqueue that is not committed makes another transaction with the same key wait. If that one is a
+  workflow method and yours then opens the same run, PostgreSQL ends one of them with a deadlock error.
+  Open the run before you enqueue with a key.
+- A run that your transaction holds (`client.run`, `tx.run`) delays `decide_start` of its tasks until your
+  commit (at most `FRONTA_WORKFLOW_TIMEOUT_S`, then the question comes again); `on_events` comes back later.
+- [SQLite](#sqlite) has one writer: your open transaction stops all other writers.
+- Your SQL may read the tables of Fronta, but must not change or lock their rows.
+
 ## Client
 
 `fronta.Client(dsn=None, *, settings=None)` is one database. Nothing is global, so one process can have
