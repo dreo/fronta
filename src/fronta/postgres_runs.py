@@ -41,6 +41,7 @@ _NEXT = sql.SQL("SELECT {columns} FROM fronta.next_run(%(workflow)s, %(after)s)"
     columns=_COLUMNS
 )
 _LIST = sql.SQL("SELECT {columns} FROM fronta.runs {where} ORDER BY id DESC LIMIT %(limit)s")
+_BIGINT = range(-(2**63), 2**63)
 _CANCELLING = """
 SELECT task_id FROM fronta.pending_cancels
 WHERE xid = pg_current_xact_id_if_assigned() AND task_id = ANY(%s)
@@ -129,6 +130,8 @@ class PostgresRuns:
         return float(row[0])
 
     async def record_cancel(self, conn: Conn, run: RunRow, task_id: int) -> bool:
+        if task_id not in _BIGINT:
+            raise not_of_run(run, task_id)
         async with conn.cursor(row_factory=tuple_row) as cur:
             await cur.execute("SELECT fronta.record_cancel(%s, %s)", (run.id, task_id))
             row = await cur.fetchone()
@@ -150,6 +153,7 @@ class PostgresRuns:
         self, conn: Conn, ids: list[int] | None, asked: list[tuple[int, UUID]]
     ) -> tuple[list[Applied], set[int]]:
         hold_ms = max(1, math.ceil(self.settings.statement_timeout_s * 1000))
+        ids = None if ids is None else [i for i in ids if i in _BIGINT]  # no other id exists
         params = (ids, [i for i, _ in asked], [t for _, t in asked], hold_ms)
         async with conn.cursor(row_factory=tuple_row) as cur:
             await cur.execute(_APPLY_CANCELS, params)

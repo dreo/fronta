@@ -439,7 +439,7 @@ class SqliteRuns:
         return pause if await tx.write(lambda db: db.execute(_FAIL, values).rowcount) else 0
 
     async def record_cancel(self, tx: Open | Bound, run: RunRow, task_id: int) -> bool:
-        values = {"id": task_id, "run": run.id}
+        values = {"id": row_id(task_id), "run": run.id}
         found = await tx.rows(
             "SELECT finished_at IS NULL FROM fronta_tasks WHERE id = :id AND run_id = :run", values
         )
