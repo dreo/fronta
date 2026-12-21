@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -21,7 +20,6 @@ from tests.conftest import (
     CLAIM_TOKEN,
     FAST,
     max_overlap,
-    running,
     running_all,
     settle,
     wait_until,
@@ -650,40 +648,10 @@ async def test_a_completion_during_the_check_returns_its_task(client, conn, dsn)
     assert await settle(client, conn, running[0], "succeed") is State.SUCCEEDED
     async with await psycopg.AsyncConnection.connect(dsn) as checking:
         [key] = await client.store.check_limits(checking)
-        assert await client.store.unpark(checking, [key]) == ({}, [])
+        assert await client.store.unpark(checking, [key]) == {}
         assert await settle(client, conn, running[1], "succeed") is State.SUCCEEDED
         await checking.commit()
     assert [r.id for r in await batch_claims(client, conn, types=["limited"])] == waiting
-
-
-@pytest.mark.postgres
-async def test_a_worker_returns_a_held_task_soon_after_the_transaction(dsn, conn):
-    """Without the check of the reaper, which comes a minute later here."""
-    settings = Settings(dsn=dsn, **{**FAST, "reaper_interval_s": 60})
-    async with Client(settings=settings) as client:
-        await client.set_limit("service", running_per_key=1)
-        await client.store.publish_types(conn, [limited_task.spec])
-        first, second, third = await client.enqueue_many(
-            limited_task, [In(sleep_s=0.5), In(), In()], limit_key="k"
-        )
-
-        async def started(task_id):
-            return (await client.get_task(task_id)).started_at is not None
-
-        async def first_ended():
-            return (await client.get_task(first)).finished_at is not None
-
-        async with running(Worker(client, [limited_task])):
-            await wait_until(lambda: started(first))
-            async with conn.transaction():
-                await conn.execute("SELECT FROM fronta.tasks WHERE id = %s FOR UPDATE", (second,))
-                await wait_until(first_ended)
-                await asyncio.sleep(0.2)
-            ended_at = time.monotonic()
-            await wait_until(lambda: started(third), timeout=5)
-        assert time.monotonic() - ended_at < 3
-        rows = [await client.get_task(i) for i in (first, second, third)]
-        assert rows[0].finished_at < rows[1].started_at < rows[2].started_at
 
 
 async def test_a_claim_with_many_full_keys_takes_nothing_before_a_better_task(client, conn):

@@ -32,12 +32,13 @@ $fronta$;
 -- that it ended and looks at nothing else: another completion can end at the same moment, and neither
 -- sees what the other one frees or returns. The check returns only what is missing in the queue for the
 -- free slots of the key, so it finds nothing if all completions did their part.
--- It waits for no row. If another transaction holds a task, also the tasks after it in its group stay, or a
--- rollback would let them start first: a row with this key in `held`, and the caller checks it after its commit.
+-- It waits for no row and skips the parked tasks that another statement of Fronta holds, which returns or
+-- cancels them; a completion takes the next ones instead. So the order within a key is best effort. If that
+-- statement rolls back, the check of the reaper finds the free slot.
 -- VOLATILE, so it sees the tasks that a claim has parked while the caller waited for its rows.
 -- clock_timestamp(), because such a task can be newer than the transaction of the caller.
 CREATE OR REPLACE FUNCTION fronta.unpark(p_types text[], p_keys text[], p_check boolean)
-RETURNS TABLE (limit_name text, returned bigint, held text) LANGUAGE sql VOLATILE AS $fronta$
+RETURNS TABLE (limit_name text, returned bigint) LANGUAGE sql VOLATILE AS $fronta$
     WITH keys AS MATERIALIZED (
         SELECT l.name, l.running_per_key, x.key, count(*) AS ended
         FROM unnest(p_types, p_keys) x(type, key) JOIN fronta.task_types ty ON ty.name = x.type
@@ -68,51 +69,40 @@ RETURNS TABLE (limit_name text, returned bigint, held text) LANGUAGE sql VOLATIL
                 FROM gates g WHERE g.gate IS NOT NULL)
             SELECT gate FROM gates WHERE gate IS NOT NULL) g
     ), heads AS MATERIALIZED (
-        SELECT h.*,
-            row_number() OVER (PARTITION BY h.type, h.key, h.gate ORDER BY h.priority DESC, h.run_at, h.id) AS n
-        FROM (
-            SELECT f.type, f.key, f.gate, q.priority, q.run_at, q.id FROM groups f CROSS JOIN LATERAL (
-                SELECT q.priority, q.run_at, q.id FROM fronta.tasks q
-                WHERE NOT p_check AND q.type = f.type AND q.limit_key = f.key AND q.gate = f.gate
+        SELECT q.id FROM groups f CROSS JOIN LATERAL (
+            SELECT q.id FROM fronta.tasks q
+            WHERE NOT p_check AND q.type = f.type AND q.limit_key = f.key AND q.gate = f.gate
+                AND q.state = 'queued' AND q.parked
+            ORDER BY q.priority DESC, q.run_at, q.id LIMIT f.slots FOR UPDATE SKIP LOCKED) q
+        UNION ALL
+        SELECT q.id FROM groups f CROSS JOIN LATERAL (
+            SELECT * FROM (
+                SELECT q.priority, q.run_at, q.id, q.parked FROM fronta.tasks q
+                WHERE p_check AND q.type = f.type AND q.limit_key = f.key AND q.gate = f.gate
                     AND q.state = 'queued' AND q.parked
-                ORDER BY q.priority DESC, q.run_at, q.id LIMIT f.slots) q
+                ORDER BY q.priority DESC, q.run_at, q.id LIMIT f.slots) parked
             UNION ALL
-            SELECT f.type, f.key, f.gate, q.priority, q.run_at, q.id FROM groups f CROSS JOIN LATERAL (
-                SELECT * FROM (
-                    SELECT q.priority, q.run_at, q.id, q.parked FROM fronta.tasks q
-                    WHERE p_check AND q.type = f.type AND q.limit_key = f.key AND q.gate = f.gate
-                        AND q.state = 'queued' AND q.parked
-                    ORDER BY q.priority DESC, q.run_at, q.id LIMIT f.slots) parked
-                UNION ALL
-                SELECT * FROM (  -- in the queue already
-                    SELECT q.priority, q.run_at, q.id, q.parked FROM fronta.tasks q
-                    WHERE p_check AND q.type = f.type AND q.limit_key >= f.key AND q.limit_key <= f.key
-                        AND q.gate = f.gate AND q.state = 'queued' AND NOT q.parked
-                        AND q.run_at <= (SELECT clock_timestamp())
-                    ORDER BY q.limit_key, q.gate, q.priority DESC, q.run_at, q.id LIMIT f.slots) queued
-                ORDER BY priority DESC, run_at, id LIMIT f.slots) q
-            WHERE q.parked
-        ) h
-    ), locked AS MATERIALIZED (
+            SELECT * FROM (  -- in the queue already
+                SELECT q.priority, q.run_at, q.id, q.parked FROM fronta.tasks q
+                WHERE p_check AND q.type = f.type AND q.limit_key >= f.key AND q.limit_key <= f.key
+                    AND q.gate = f.gate AND q.state = 'queued' AND NOT q.parked
+                    AND q.run_at <= (SELECT clock_timestamp())
+                ORDER BY q.limit_key, q.gate, q.priority DESC, q.run_at, q.id LIMIT f.slots) queued
+            ORDER BY priority DESC, run_at, id LIMIT f.slots) q
+        WHERE q.parked
+    ), locked AS MATERIALIZED (  -- the check locks only what it returns: a completion may need the others
         SELECT q.id FROM fronta.tasks q WHERE q.id = ANY(ARRAY(SELECT h.id FROM heads h)) AND q.parked
-        FOR UPDATE SKIP LOCKED  -- an open transaction can cancel several in any order
-    ), kept AS MATERIALIZED (
-        SELECT h.type, h.key, h.id,
-            bool_and(l.id IS NOT NULL) OVER (PARTITION BY h.type, h.key, h.gate ORDER BY h.n) AS ours
-        FROM heads h LEFT JOIN locked l ON l.id = h.id
+        FOR UPDATE SKIP LOCKED
     ), returned AS (
-        UPDATE fronta.tasks SET parked = false WHERE id = ANY(ARRAY(SELECT k.id FROM kept k WHERE k.ours))
+        UPDATE fronta.tasks SET parked = false WHERE id = ANY(ARRAY(SELECT l.id FROM locked l))
         RETURNING type
     )
-    SELECT ty.limit_name, count(*), NULL FROM returned r JOIN fronta.task_types ty ON ty.name = r.type
+    SELECT ty.limit_name, count(*) FROM returned r JOIN fronta.task_types ty ON ty.name = r.type
     GROUP BY ty.limit_name
-    UNION ALL
-    SELECT DISTINCT ty.limit_name, 0::bigint, k.key FROM kept k JOIN fronta.task_types ty ON ty.name = k.type
-    WHERE NOT k.ours
 $fronta$;
 
 -- Attempts of limited types have ended: returns the next tasks of their keys, and names the limits under
--- which a waiting task can start now, and the keys whose next task another transaction held. `p_unstarted`
+-- which a waiting task can start now. `p_unstarted`
 -- has the time of the claim for each attempt that never started, else NULL: those give their tokens back.
 --
 -- A token is worth one interval of the rate. In the time since the claim, the bucket would perhaps have
@@ -120,7 +110,7 @@ $fronta$;
 -- minus this time. Full intervals would permit more starts than the rate. After `set_limit`, the token
 -- had another worth, and after the type got another limit, it came from another one: it gives nothing back.
 CREATE OR REPLACE FUNCTION fronta.after_stop(p_types text[], p_keys text[], p_unstarted timestamptz[],
-    OUT woken text[], OUT held text[])
+    OUT woken text[])
 LANGUAGE plpgsql VOLATILE AS $fronta$
 DECLARE
     v_returned text[];
@@ -141,9 +131,7 @@ BEGIN
             GROUP BY l.name
         ) x WHERE l.name = x.name AND x.back > 0;
     END IF;
-    SELECT coalesce(array_agg(u.limit_name) FILTER (WHERE u.held IS NULL), '{}'),
-        coalesce(array_agg(u.held) FILTER (WHERE u.held IS NOT NULL), '{}')
-    INTO v_returned, held FROM fronta.unpark(p_types, p_keys, false) u;
+    SELECT coalesce(array_agg(u.limit_name), '{}') INTO v_returned FROM fronta.unpark(p_types, p_keys, false) u;
     woken := ARRAY(
         SELECT unnest(v_returned)
         UNION

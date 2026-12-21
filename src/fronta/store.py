@@ -308,12 +308,10 @@ class Store[TxT](Protocol):
         Also corrects the buckets after the clock of the database was set back.
         """
 
-    async def unpark(
-        self, tx: TxT, keys: list[tuple[str, str]]
-    ) -> tuple[dict[str, int], list[tuple[str, str]]]:
+    async def unpark(self, tx: TxT, keys: list[tuple[str, str]]) -> dict[str, int]:
         """Return the next tasks of these (type, limit_key) to the queue: limit -> number.
 
-        Also the keys whose next task another transaction held: try them again after the commit.
+        It takes the first ones that no other statement holds, up to the free slots of each key.
         """
 
     async def stats(self, tx: TxT) -> dict[str, Any]:

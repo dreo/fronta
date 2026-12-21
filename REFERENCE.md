@@ -191,8 +191,8 @@ A wrong argument raises `InvalidInput`, which is also a `ValueError`. Names of t
 if its tasks have a `key`. This is true for `enqueue`, `enqueue_many` and the end of a `transaction()`.
 
 `await client.enqueue_many(task, inputs, ...)` adds one task for each input in one commit, all or none, and
-returns the ids in the same order. Tasks of one priority also start in this order, except after a cancellation
-that is rolled back while the limit of the type changes or the type is paused.
+returns the ids in the same order. Tasks of one priority also start in this order, as far as the
+[start order](#why-a-task-waits) goes.
 
 - `key` and `limit_key` are one value for all, or a sequence with one value or None for each input. If a key
   is taken, also by an input before it in the same call, its id comes back. In a race, this task can have
@@ -381,8 +381,9 @@ again.
 | `no_starts` | only for a type: nothing above holds it, but a task is due for more than a minute and none has started in the last minute. Nearly always no worker has the type, or all are busy with long tasks |
 | null | it waits for a free place in a worker that has the type. For a type: one may start now, or none is due |
 
-Due tasks start by priority, then by `run_at`, then by id. The order is approximate between tasks of different
-limits and between workers. A type that starts some tasks, but too few, has null: look at its
+Due tasks start by priority, then by `run_at`, then by id. This order is best effort: it is approximate between
+tasks of different limits and between workers, and rarely also within one `limit_key`, after an error at the end of a
+task of the key. A type that starts some tasks, but too few, has null: look at its
 `oldest_due_age_s`.
 
 ### Operator actions

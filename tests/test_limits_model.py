@@ -162,8 +162,7 @@ class Model:
         if self.queued:
             one = self.rnd.choice(self.queued)
             self.queued.remove(one)
-            assert await self.client.cancel(one.id) is State.CANCELLED
-            await self.client._return_parked()  # a cancel leaves this to the reaper
+            assert await self.client.cancel(one.id) is State.CANCELLED  # returns the next one
 
 
 @pytest.mark.parametrize("seed", range(4))

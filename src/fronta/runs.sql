@@ -191,7 +191,7 @@ BEGIN
     SELECT array_agg(a.id), array_agg(a.type), array_agg(a.state), array_agg(a.workflow), array_agg(a.run_id),
         array_agg(a.limit_key)
     INTO v_changed, v_types, v_states, v_workflows, v_runs, v_keys FROM applied a;
-    SELECT coalesce(array_agg(u.limit_name) FILTER (WHERE u.held IS NULL), '{}') INTO v_woken
+    SELECT coalesce(array_agg(u.limit_name), '{}') INTO v_woken
     FROM fronta.unpark(ARRAY(SELECT x.type FROM unnest(v_types, v_states) x(type, state) WHERE x.state = 'cancelled'),
         ARRAY(SELECT x.key FROM unnest(v_keys, v_states) x(key, state) WHERE x.state = 'cancelled'), true) u;
     RETURN QUERY SELECT x.id, x.type, x.state, CASE WHEN ty.limit_name = ANY(v_woken) THEN ty.limit_name END,

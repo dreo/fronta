@@ -719,15 +719,13 @@ class SqliteStore(SqliteFeeds, SqliteRuns):
             await tx.execute("UPDATE fronta_limits SET empty_at = :now WHERE empty_at > :now", now)
         return await tx.read(_free_keys) if await _finds(tx, _PARKED) else []
 
-    async def unpark(
-        self, tx: Handle, keys: list[tuple[str, str]]
-    ) -> tuple[dict[str, int], list[tuple[str, str]]]:
+    async def unpark(self, tx: Handle, keys: list[tuple[str, str]]) -> dict[str, int]:
         returned: dict[str, int] = {}
         for start in range(0, len(keys), _UNPARK_KEYS):
             part = partial(_unpark, keys[start : start + _UNPARK_KEYS])
             for name, count in (await tx.write(part)).items():
                 returned[name] = returned.get(name, 0) + count
-        return returned, []  # one writer: nobody else holds a row
+        return returned
 
     async def stats(self, tx: Handle) -> dict[str, Any]:
         return await tx.read(_stats)

@@ -617,12 +617,10 @@ def _chunks(tasks: list[NewTask], places: list[int]) -> Iterator[list[int]]:
         yield sorted(chunk)
 
 
-def _applied(
-    records: list[tuple[int, str, str, str | None, str | None, str | None]],
-) -> list[Applied]:
+def _applied(records: list[tuple[int, str, str, str | None, str | None]]) -> list[Applied]:
     return [
-        Applied(id, type, State(state), limit, workflow, held)
-        for id, type, state, limit, workflow, held in records
+        Applied(id, type, State(state), limit, workflow)
+        for id, type, state, limit, workflow in records
     ]
 
 
@@ -1292,14 +1290,10 @@ class PostgresStore(PostgresRuns):
         await conn.execute(_REPAIR_CLOCK)
         return await (await conn.execute(_FREE_KEYS)).fetchall()
 
-    async def unpark(
-        self, conn: Conn, keys: list[tuple[str, str]]
-    ) -> tuple[dict[str, int], list[tuple[str, str]]]:
-        types, limit_keys = [type for type, _ in keys], [key for _, key in keys]
+    async def unpark(self, conn: Conn, keys: list[tuple[str, str]]) -> dict[str, int]:
+        types, limit_keys = [t for t, _ in keys], [k for _, k in keys]
         cur = await conn.execute("SELECT * FROM fronta.unpark(%s, %s, true)", (types, limit_keys))
-        rows = await cur.fetchall()
-        held = {key for _, _, key in rows if key is not None}
-        return {name: n for name, n, key in rows if key is None}, [k for k in keys if k[1] in held]
+        return dict(await cur.fetchall())
 
     async def stats(self, conn: Conn) -> dict[str, Any]:
         row = await (await conn.execute(_STATS)).fetchone()
