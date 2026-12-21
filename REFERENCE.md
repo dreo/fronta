@@ -71,9 +71,10 @@ worker = fronta.Worker(client, [resize], lifespan=resources)
   backoff to the [settings](#configuration) of the worker.
 - `fronta.process_task(name, argv, input=, sandbox=, limit=, tags=)` runs a
   [program](#sandboxed-processes).
-- A worker has only the types in its list. At its start it stores each definition in the database (name, JSON
-  schemas, tags, limit), where the server and the limits use it. If two workers have different
-  definitions with the same name, the last start counts, also for its limit, and the log has a warning.
+- A worker has only the types in its list. At its start, after its checks and its `lifespan` have succeeded, it
+  stores each definition in the database (name, JSON schemas, tags, limit), where the server and the limits use
+  it. If two workers have different definitions with the same name, the last start counts, also for its limit,
+  and the log has a warning. A worker that fails before stores nothing.
 - `lifespan` is optional. It opens what all tasks of a worker share, and closes it after the last one.
 - To change the input of a task in a way that old workers do not understand, give it a new name
   (`resize_v2`), start workers for it, then change the callers. `key` and `limit_key` do not connect the two.

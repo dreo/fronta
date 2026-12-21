@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
 from datetime import UTC, datetime
@@ -12,7 +13,7 @@ import pytest
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, Field, field_serializer
 
-from fronta import Client, ProgressTooLarge, Reason, Settings, State, Worker, task
+from fronta import Client, ProgressTooLarge, Reason, Settings, State, Waiting, Worker, task
 from fronta import worker as worker_module
 from fronta.model import NewTask
 from tests.conftest import FAST, wait_until
@@ -345,6 +346,25 @@ async def test_context_exposes_lifespan_state_log_and_correlation(client, run_wo
     assert f"task={task_id}" in line.message
     assert "attempt=1" in line.message
     assert line.task_id == task_id  # type: ignore[attr-defined]  # LoggerAdapter extra
+
+
+async def test_a_worker_that_fails_in_its_lifespan_publishes_nothing(client, run_worker):
+    """A deployment that never got ready must not change the live types: here, a pause by tag."""
+
+    @contextlib.asynccontextmanager
+    async def broken(_worker):
+        raise ConnectionError
+        yield
+
+    tagged = task("sleep", input=In, output=Out, tags=["external"])(sleep_task.handler)
+    async with run_worker(Worker(client, [tagged])):
+        await client.pause(tag="external")
+        task_id = await client.enqueue(tagged, In())
+        with pytest.raises(ConnectionError):
+            await Worker(client, [sleep_task], lifespan=broken).run()
+        await asyncio.sleep(0.3)
+        row = await client.get_task(task_id)
+    assert (row.state, row.waiting) == (State.QUEUED, Waiting.PAUSED)
 
 
 async def test_handler_raising_cancelled_error_itself_is_a_retryable_failure(client, run_worker):
