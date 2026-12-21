@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from uuid import UUID
 
-    from fronta.client import Client
+    from fronta.client import Client, Transaction
     from fronta.model import RunRow, TaskRow
     from fronta.workflow import Workflow
 
@@ -173,6 +173,14 @@ class Deliveries:
         asyncio.get_running_loop().call_later(delay, self.wake)
 
 
+class _Stale(Exception):  # not an error of the workflow code
+    """Questions whose lease is not valid any more: their answers must not commit."""
+
+    def __init__(self, ids: set[int]) -> None:
+        super().__init__(f"tasks {sorted(ids)} have left this worker")
+        self.ids = ids
+
+
 class Decision(NamedTuple):
     """What becomes of a claimed task: the worker starts it, gives it back, or asks again later.
 
@@ -278,9 +286,7 @@ class Decisions:
                             if answer is not None:
                                 answers[answer.id] = answer
                     in_code = False
-                if answers:
-                    applied = await store.complete(tx.conn, list(answers.values()))
-                    tx._hints |= self.client._news(applied)
+                await self._write(tx, questions, answers)
             # A step of its own: a pause waits for starts, and it must not wait for workflow code.
             renewed_at = time.monotonic()
             leases = [q.lease for q in questions if q.task.id not in answers]
@@ -292,6 +298,8 @@ class Decisions:
         except RunChanged:
             log.debug("a run of %s has changed during decide_start: called again", name)
             return await self._ask(questions)
+        except _Stale as exc:
+            return await self._ask_others(questions, exc.ids)
         except Exception as exc:  # rolled back, or the answers are stored and nothing has started
             return await self._failed(questions, exc, in_code=in_code, late=limit.expired())
         for question in questions:
@@ -303,6 +311,31 @@ class Decisions:
             else:
                 question.decide(Decision("release"))
         return True
+
+    async def _write(
+        self, tx: Transaction, questions: list[Question], answers: dict[int, Completion]
+    ) -> None:
+        """Cancels first, then the answers, in the limit of the code.
+
+        On SQLite this can be the first write, which waits for the lock.
+        """
+        if stale := await tx._apply([question.lease for question in questions]):
+            raise _Stale(stale)
+        if answers:
+            applied = await self.client.store.complete(tx.conn, list(answers.values()))
+            tx._hints |= self.client._news(applied)
+
+    async def _ask_others(self, questions: list[Question], gone: set[int]) -> bool:
+        """These tasks have left this worker, so nothing was stored. The others are asked again.
+
+        The code did nothing wrong: this is no error.
+        """
+        log.info("tasks %s have left this worker during decide_start", sorted(gone))
+        for question in questions:
+            if question.task.id in gone:
+                question.decide(Decision("gone"))
+        rest = [question for question in questions if question.task.id not in gone]
+        return await self._ask(rest) if rest else True
 
     async def _failed(
         self, questions: list[Question], exc: Exception, *, in_code: bool, late: bool
@@ -333,8 +366,9 @@ class Decisions:
 
     async def _answer(self, run: Run, question: Question, ahead: timedelta) -> Completion | None:
         """None: the task starts. `ahead`: how far the clock here is ahead of the database."""
-        if run.cancelled:  # by an answer before; its commit cancels all tasks
-            return None
+        tx, task_id = run._tx, question.task.id
+        if tx._cancels and task_id in await tx._client.store.cancelling(tx.conn, [task_id]):
+            return None  # not asked: an answer before has cancelled it, and the cancel comes first
         decide = decide_start(self.workflows[run._row.workflow])
         answer = await self.code.call(decide(run, question.task))
         if answer is None:

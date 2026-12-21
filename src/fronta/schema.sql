@@ -10,7 +10,7 @@ BEGIN
     SELECT string_agg(format('%I.%I', n.nspname, c.relname), ', ' ORDER BY c.oid) INTO existing
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = 'fronta' AND c.relname IN ('meta', 'limits', 'pauses', 'task_types', 'tasks', 'runs', 'run_events',
-          'subscriptions', 'events')
+          'pending_cancels', 'subscriptions', 'events')
       AND c.relkind = 'r';
     IF existing IS NULL THEN RETURN; END IF;
     LOOP
@@ -177,6 +177,15 @@ CREATE TABLE IF NOT EXISTS fronta.run_events (
 ) WITH (autovacuum_vacuum_scale_factor = 0.01, autovacuum_vacuum_threshold = 1000,
     autovacuum_vacuum_cost_delay = 0);
 CREATE INDEX IF NOT EXISTS run_events_task_idx ON fronta.run_events (task_id);  -- the purge of tasks
+
+-- The cancels that an open transaction has recorded (`run.cancel_task`, `run.cancel`). Its commit applies and
+-- deletes them, see apply_cancels(), so no other transaction sees one. No foreign key: its lock on the task would
+-- make the workers wait for the application.
+CREATE TABLE IF NOT EXISTS fronta.pending_cancels (
+    xid     xid8 NOT NULL DEFAULT pg_current_xact_id(),
+    task_id bigint NOT NULL,
+    PRIMARY KEY (xid, task_id)
+);
 
 CREATE TABLE IF NOT EXISTS fronta.subscriptions (
     name text PRIMARY KEY CHECK (octet_length(name) BETWEEN 1 AND 255),

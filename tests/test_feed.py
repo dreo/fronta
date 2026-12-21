@@ -24,7 +24,7 @@ from fronta import (
     sqlite_feed,
 )
 from fronta.model import NewTask
-from tests.conftest import CLAIM_TOKEN, REPO, settle, wait_until, worker_env
+from tests.conftest import CLAIM_TOKEN, REPO, request_cancel, settle, wait_until, worker_env
 from tests.stress.backfill import feed_backfill_soak
 from tests.workers import In, sleep_task
 
@@ -317,13 +317,13 @@ async def test_terminal_paths_and_retry_sequences(client, conn, outcome):
     async with client.subscribe("workflow", states=list(State)) as feed:
         task_id = await seed(client, conn, retries=1)
         if outcome == "queued_cancel":
-            await client.store.request_cancel(conn, task_id)
+            await request_cancel(client, conn, task_id)
             expected = [("queued", 0, None), ("cancelled", 0, "cancelled")]
         else:
             row = await claim(client, conn)
             if outcome == "running_cancel":
-                await client.store.request_cancel(conn, task_id)
-                await client.store.request_cancel(conn, task_id)
+                await request_cancel(client, conn, task_id)
+                await request_cancel(client, conn, task_id)
                 await settle(client, conn, row, Reason.CANCELLED)
                 expected = [
                     ("queued", 0, None),

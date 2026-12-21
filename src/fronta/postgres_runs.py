@@ -4,20 +4,24 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 from typing import TYPE_CHECKING, Any
 
 from psycopg import errors, sql
 from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row, tuple_row
 
-from fronta.model import Reason, RunDetail, RunEvent, RunRow, State, WorkflowStats
+from fronta.model import Applied, Reason, RunDetail, RunEvent, RunRow, State, WorkflowStats
 from fronta.store import not_of_run, retried
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from datetime import datetime
+    from uuid import UUID
 
     import psycopg
+
+    from fronta.config import Settings
 
 type Conn = psycopg.AsyncConnection[Any]
 
@@ -37,6 +41,11 @@ _NEXT = sql.SQL("SELECT {columns} FROM fronta.next_run(%(workflow)s, %(after)s)"
     columns=_COLUMNS
 )
 _LIST = sql.SQL("SELECT {columns} FROM fronta.runs {where} ORDER BY id DESC LIMIT %(limit)s")
+_CANCELLING = """
+SELECT task_id FROM fronta.pending_cancels
+WHERE xid = pg_current_xact_id_if_assigned() AND task_id = ANY(%s)
+"""
+_APPLY_CANCELS = "SELECT * FROM fronta.apply_cancels(%s::bigint[], %s::bigint[], %s::uuid[], %s)"
 _GET = sql.SQL("""
 SELECT {columns}, (
     SELECT count(*) FROM fronta.run_events e WHERE e.workflow = r.workflow AND e.run_id = r.id
@@ -57,6 +66,8 @@ def _event(record: tuple[Any, ...]) -> RunEvent:
 
 class PostgresRuns:
     """The run operations of `fronta.store.Store`."""
+
+    settings: Settings
 
     @contextlib.asynccontextmanager
     async def atomic(self, conn: Conn) -> AsyncIterator[None]:
@@ -117,19 +128,38 @@ class PostgresRuns:
         assert row is not None  # noqa: S101  # it always answers
         return float(row[0])
 
-    async def cancel_run(self, conn: Conn, run: RunRow) -> list[int]:
+    async def record_cancel(self, conn: Conn, run: RunRow, task_id: int) -> bool:
         async with conn.cursor(row_factory=tuple_row) as cur:
-            await cur.execute("SELECT * FROM fronta.cancel_run(%s, %s)", (run.workflow, run.id))
-            return [row[0] for row in await cur.fetchall()]
-
-    async def cancel_queued(self, conn: Conn, run: RunRow, task_id: int) -> State | None:
-        async with conn.cursor(row_factory=tuple_row) as cur:
-            await cur.execute("SELECT fronta.cancel_queued(%s, %s)", (run.id, task_id))
+            await cur.execute("SELECT fronta.record_cancel(%s, %s)", (run.id, task_id))
             row = await cur.fetchone()
         assert row is not None  # noqa: S101  # it always answers
         if row[0] is None:
             raise not_of_run(run, task_id)
-        return None if row[0] == "ended" else State(row[0])
+        return bool(row[0])
+
+    async def close_run(self, conn: Conn, run: RunRow) -> None:
+        async with conn.cursor(row_factory=tuple_row) as cur:
+            await cur.execute("SELECT fronta.close_run(%s, %s)", (run.workflow, run.id))
+
+    async def cancelling(self, conn: Conn, ids: list[int]) -> set[int]:
+        async with conn.cursor(row_factory=tuple_row) as cur:
+            await cur.execute(_CANCELLING, (ids,))
+            return {task_id for (task_id,) in await cur.fetchall()}
+
+    async def apply_cancels(
+        self, conn: Conn, ids: list[int] | None, asked: list[tuple[int, UUID]]
+    ) -> tuple[list[Applied], set[int]]:
+        hold_ms = max(1, math.ceil(self.settings.statement_timeout_s * 1000))
+        params = (ids, [i for i, _ in asked], [t for _, t in asked], hold_ms)
+        async with conn.cursor(row_factory=tuple_row) as cur:
+            await cur.execute(_APPLY_CANCELS, params)
+            rows = await cur.fetchall()
+        applied = [
+            Applied(id, type, State(state), limit, workflow, run_id=run_id)
+            for id, type, state, limit, workflow, run_id, stale in rows
+            if not stale
+        ]
+        return applied, {id for id, *_, stale in rows if stale}
 
     async def retry(  # every argument is a distinct input of the retry
         self,

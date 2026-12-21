@@ -29,6 +29,7 @@ async def test_init_is_idempotent(conn):
         "limits",
         "meta",
         "pauses",
+        "pending_cancels",
         "run_events",
         "runs",
         "subscriptions",

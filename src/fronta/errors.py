@@ -38,7 +38,11 @@ class RunClosed(FrontaError):
 
 
 class KeyInUse(FrontaError):
-    """An active task that does not belong to this run has the `key`."""
+    """An active task has the `key`: it is not of this run, or this transaction cancels it."""
+
+
+class CancelNeedsFronta(FrontaError):
+    """A cancel in `client.bind(conn).run()`: only a transaction that Fronta commits can cancel."""
 
 
 class StateTooLarge(FrontaError):

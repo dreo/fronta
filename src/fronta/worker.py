@@ -161,6 +161,8 @@ class Attempt:
         self.execution = self._make_execution()
         self.fatal = False
         self.task: asyncio.Task[None] | None = None
+        if row.cancel_requested_at is not None:  # since the claim: the handler must not begin
+            self.stop(Reason.CANCELLED)
 
     def _make_execution(self) -> Execution:
         definition = self.worker.definitions[self.row.type]
@@ -1129,9 +1131,12 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
             or (hint.kind == "limit" and hint.value in self._limits)
         ):
             self._wake.set()
-        elif hint.kind == "cancel":
+        elif hint.kind in ("cancel", "cancel_run"):
             for attempt in self.attempts.values():
-                if str(attempt.row.id) == hint.value:
+                if (
+                    str(attempt.row.id if hint.kind == "cancel" else attempt.row.run_id)
+                    == hint.value
+                ):
                     # Hints can arrive after requeue: only the current token's durable flag
                     # authorizes cancellation. Wake the reserved renewal connection to check.
                     attempt._renew_requested = True

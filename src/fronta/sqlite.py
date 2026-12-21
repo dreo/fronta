@@ -551,21 +551,6 @@ class SqliteStore(SqliteFeeds, SqliteRuns):
         update = "UPDATE fronta_tasks SET progress = ? WHERE id = ? AND token = ?"
         return await tx.write(lambda db: db.execute(update, values).rowcount == 1)
 
-    async def request_cancel(self, tx: Handle | Bound, task_id: int) -> State | None:
-        rows = await tx.rows(
-            """
-            UPDATE fronta_tasks SET
-                cancel_requested_at = coalesce(cancel_requested_at, :now),
-                state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END,
-                reason = CASE WHEN state = 'queued' THEN 'cancelled' ELSE reason END,
-                finished_at = CASE WHEN state = 'queued' THEN :now ELSE finished_at END
-            WHERE id = :id AND state IN ('queued', 'running')
-            RETURNING finished_at IS NULL  -- the application can have its own type for a text
-            """,
-            {"id": row_id(task_id), "now": time.time()},
-        )
-        return (State.RUNNING if rows[0][0] else State.CANCELLED) if rows else None
-
     async def requeue(self, tx: Handle, task_id: int) -> str:
         try:
             row = await tx.write(

@@ -18,9 +18,9 @@ import pytest
 import pytest_asyncio
 
 from fronta import (
+    CancelNeedsFronta,
     Client,
     ConfigurationError,
-    NotRequeueable,
     Settings,
     TaskNotFound,
     Worker,
@@ -408,8 +408,7 @@ async def test_a_run_in_a_transaction_of_the_application(client, connect, option
                 await run.retry(999)
             await run.enqueue_many(sleep_task, [In(), In()], key=["k", None])
         async with bound.run(workflow, "b") as run:
-            closed = await run.enqueue(sleep_task, In(n=1))
-            await run.cancel()
+            await run.enqueue(sleep_task, In(n=1))
         assert len(await client.list_runs()) == 1
         await end("rollback")
         assert len(await client.list_tasks()) == 1
@@ -418,17 +417,14 @@ async def test_a_run_in_a_transaction_of_the_application(client, connect, option
             assert run.state == {}
             run.state["x"] = "é"
             assert await run.retry(old)
-            assert await run.cancel_task(old)
-            assert not await run.cancel_task(old)
-        async with bound.run(workflow, "b") as run:
-            closed = await run.enqueue(sleep_task, In(n=1))
-            await run.cancel()
+            with pytest.raises(CancelNeedsFronta, match=r"client\.transaction"):
+                await run.cancel_task(old)
+            with pytest.raises(CancelNeedsFronta):
+                await run.cancel()
         await end("commit")
     states = {r.key: (r.state, r.cancelled_at is None) for r in await client.list_runs()}
-    assert states == {"a": ({"x": "é"}, True), "b": ({}, False)}
-    assert (await client.get_task(closed)).state == "cancelled"
-    with pytest.raises(NotRequeueable, match="only the workflow"):
-        await client.requeue(closed)
+    assert states == {"a": ({"x": "é"}, True)}
+    assert (await client.get_task(old)).state == "queued"
 
 
 # ------------------------------------------------------------------ several clients

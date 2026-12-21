@@ -114,11 +114,16 @@ CREATE TABLE IF NOT EXISTS fronta_run_events (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS fronta_run_events_idx ON fronta_run_events (workflow, run_id, seq);
 CREATE INDEX IF NOT EXISTS fronta_run_events_task_idx ON fronta_run_events (task_id);  -- the purge of tasks
+-- A closed run gets none.
 CREATE TRIGGER IF NOT EXISTS fronta_tasks_finished AFTER UPDATE OF state ON fronta_tasks
     WHEN NEW.run_id IS NOT NULL AND OLD.state IN ('queued', 'running') AND NEW.state NOT IN ('queued', 'running')
+        AND NOT EXISTS (SELECT 1 FROM fronta_runs r WHERE r.id = NEW.run_id AND r.cancelled_at IS NOT NULL)
 BEGIN
     INSERT INTO fronta_run_events (workflow, run_id, task_id) VALUES (NEW.workflow, NEW.run_id, NEW.id);
 END;
+
+-- The cancels that the open transaction has recorded; its commit applies and deletes them (see `apply_cancels`).
+CREATE TABLE IF NOT EXISTS fronta_pending_cancels (task_id INTEGER PRIMARY KEY) STRICT;
 
 CREATE TABLE IF NOT EXISTS fronta_subscriptions (
     name          TEXT PRIMARY KEY NOT NULL,

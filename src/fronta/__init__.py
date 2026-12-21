@@ -12,6 +12,7 @@ from fronta.definitions import (
     task,
 )
 from fronta.errors import (
+    CancelNeedsFronta,
     ConfigurationError,
     FrontaError,
     InvalidInput,
@@ -53,6 +54,7 @@ __version__: str = version("fronta")
 
 __all__ = [
     "Batch",
+    "CancelNeedsFronta",
     "Client",
     "ConfigurationError",
     "Context",

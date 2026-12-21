@@ -853,7 +853,7 @@ async def test_on_events_can_cancel_its_run(client, run_worker):
 
 
 async def test_a_workflow_can_cancel_one_task(client, run_worker):
-    """A queued task ends with the block, and its key is free in it. The end is an event."""
+    """A queued task ends at the commit, and its key is free after it. The end is an event."""
     workflow, far = Recorder(), datetime.now(UTC) + timedelta(days=3)
     foreign = await client.enqueue(total_task, Job(), run_at=far)
     async with client.run(workflow, "a") as run:
@@ -865,20 +865,33 @@ async def test_a_workflow_can_cancel_one_task(client, run_worker):
     assert (await client.get_task(old)).state == "queued"
     async with client.run(workflow, "a") as run:
         assert await run.cancel_task(old)
-        assert not await run.cancel_task(old)
-        new = await run.enqueue(total_task, Job(n=2), run_at=far, key="timer")
-        assert new != old
+        assert await run.cancel_task(old)  # open until the commit
+        assert (await client.get_task(old)).state == "queued"
+        with pytest.raises(KeyInUse):
+            await run.enqueue(total_task, Job(n=2), run_at=far, key="timer")
+        with pytest.raises(KeyInUse):
+            await run.enqueue_many(
+                total_task, [Job(n=2), Job(n=3)], run_at=far, key=[None, "timer"]
+            )
         for unknown in (foreign, 10**9):
             with pytest.raises(TaskNotFound):
                 await run.cancel_task(unknown)
     row = await client.get_task(old)
     assert (row.state, row.reason, row.attempt) == ("cancelled", "cancelled", 0)
+    (of_run,) = await client.list_runs(id="a")
+    assert [task.id for task in await client.list_tasks(run_id=of_run.id)] == [old]
+    async with client.run(workflow, "a") as run:
+        new = await run.enqueue(total_task, Job(n=2), run_at=far, key="timer")
+        assert new != old
     async with run_worker(Worker(client, [total_task], workflows=[workflow])):
         await until_seen(workflow, "a", 1)
         async with client.run(workflow, "a") as run:
             (event,) = workflow.calls[0][1]
             assert not await run.cancel_task(event)
             assert await run.cancel_task(new)
+            with pytest.raises(NotRequeueable):  # the key of `new` is free after the commit
+                await run.retry(event, delay=1000)
+        async with client.run(workflow, "a") as run:
             assert await run.retry(event, delay=1000)
             assert await run.cancel_task(event)  # it waits again since this event
         await until_seen(workflow, "a", 3)

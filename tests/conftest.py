@@ -141,8 +141,9 @@ def dsn(request: pytest.FixtureRequest) -> str:
     test_dsn: str = request.getfixturevalue("test_dsn")
     with psycopg.connect(test_dsn, autocommit=True) as conn:
         conn.execute(
-            "TRUNCATE fronta.tasks, fronta.task_types, fronta.events, fronta.runs, "
-            "fronta.run_events, fronta.subscriptions, fronta.limits, fronta.pauses RESTART IDENTITY"
+            "TRUNCATE fronta.tasks, fronta.task_types, fronta.events, fronta.runs,"
+            " fronta.run_events, fronta.subscriptions, fronta.limits, fronta.pauses,"
+            " fronta.pending_cancels RESTART IDENTITY"
         )
     return test_dsn
 
@@ -179,6 +180,12 @@ def completion(row, outcome, data=None, *, token=CLAIM_TOKEN) -> Completion:
     if isinstance(outcome, Reason):
         return Completion(row.id, token, "fail", outcome, data)
     return Completion(row.id, token, outcome, data=data)
+
+
+async def request_cancel(client, conn, task_id) -> State | None:
+    """`client.cancel` without its hint, so a worker finds it with the heartbeat. None: it ended."""
+    applied, _ = await client.store.apply_cancels(conn, [task_id], [])
+    return applied[0].state if applied else None
 
 
 async def settle(client, conn, row, outcome, data=None) -> State | None:

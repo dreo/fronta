@@ -148,16 +148,19 @@ class Applied(NamedTuple):
     held: str | None = None
     """The `limit_key` of the task, if another transaction held the next task of this key: then
     `unpark` it after the commit."""
+    run_id: int | None = None
+    """The run of the task, only from `Store.apply_cancels`: for one hint to all tasks of a run."""
 
 
 class Hint(NamedTuple):
     """News after a commit. It can get lost, so it only makes somebody look at the rows earlier.
 
     The value is a task type, a limit, a workflow with events for a run, the id of a task with a
-    cancel request, or a new state for feeds. `missed` has no value: earlier hints may be lost.
+    cancel request, the `RunRow.id` of a run whose running tasks all have one, or a new state for
+    feeds. `missed` has no value: earlier hints may be lost.
     """
 
-    kind: Literal["task", "limit", "run", "cancel", "feed", "missed"]
+    kind: Literal["task", "limit", "run", "cancel", "cancel_run", "feed", "missed"]
     value: str
 
 

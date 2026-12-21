@@ -37,11 +37,12 @@ from fronta.model import (
     TaskFilter,
     check_name,
 )
+from fronta.store import key_cancelled
 from fronta.transactions import OpenTransactions
 from fronta.workflow import Run, check_run_id, workflow_name
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Callable, Container, Iterable, Mapping, Sequence
     from datetime import datetime
     from uuid import UUID
 
@@ -92,6 +93,8 @@ class Transaction:
         self._hints: set[Hint] = set()
         self._open_runs = 0
         self._ended = False
+        self._cancels = False  # perhaps a cancel is recorded: apply it before the commit
+        self._closed_runs: set[int] = set()  # for one hint to all running tasks of each
 
     async def enqueue[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
         self,
@@ -146,13 +149,29 @@ class Transaction:
         async with Run(self, row, workflow)._block() as run:
             yield run
 
-    async def _cancel_run(self, run: RunRow) -> None:
-        """Cancel a locked run."""
-        if run.cancelled_at is not None:
-            return
-        running = await self._client.store.cancel_run(self.conn, run)
-        self._wake_at_the_end({Hint("cancel", str(id)) for id in running})
-        self._wake_at_the_end({Hint("feed", State.CANCELLED)})
+    async def _close_run(self, run: RunRow) -> None:
+        """Close a locked run; its open tasks are cancelled at the commit."""
+        await self._client.store.close_run(self.conn, run)
+        self._cancels = True
+        self._closed_runs.add(run.id)
+
+    async def _apply(self, asked: Sequence[tuple[int, UUID]] = ()) -> set[int]:
+        """Apply the recorded cancels, as the last write before the commit.
+
+        `asked`: the leases of `decide_start` questions. Returns those that are not valid any more.
+        """
+        if not self._cancels and not asked:
+            return set()
+        applied, stale = await self._client.store.apply_cancels(self.conn, None, list(asked))
+        self._cancels = False
+        self._wake_at_the_end(self._client._cancelled(applied, self._closed_runs))
+        return stale
+
+    async def _not_cancelled(self, ids: list[int], tasks: Sequence[NewTask]) -> None:
+        """A task that this transaction cancels keeps its key until the commit."""
+        if self._cancels and (cancelled := await self._client.store.cancelling(self.conn, ids)):
+            n = next(n for n, task_id in enumerate(ids) if task_id in cancelled)
+            raise key_cancelled(ids[n], tasks[n])
 
     def _check_active(self) -> None:
         if self._ended:
@@ -180,6 +199,7 @@ class Transaction:
             new = _of_run(new, run)
         async with self._client._advised():
             task_id = await self._client.store.enqueue(self.conn, new)
+        await self._not_cancelled([task_id], [new])
         self._wake_at_the_end(_queued(task.name))
         return task_id
 
@@ -220,8 +240,13 @@ class Transaction:
         if run is not None:
             run._check_open()
             new = [_of_run(one, run) for one in new]
-        async with self._client._advised():
-            ids = await self._client.store.enqueue_many(self.conn, new)
+        store = self._client.store
+        async with (
+            self._client._advised(),
+            store.atomic(self.conn) if self._cancels else contextlib.nullcontext(),
+        ):
+            ids = await store.enqueue_many(self.conn, new)
+            await self._not_cancelled(ids, new)
         self._wake_at_the_end(_queued(task.name))
         return ids
 
@@ -242,6 +267,7 @@ class Batch(Transaction):
         if self._open_runs:
             msg = "call ack() after the block of batch.run(): the end of the block saves the run"
             raise RuntimeError(msg)
+        await self._apply()
         await self._client.store.ack(self.conn, self.name, self._seqs)
         self._ended = True
         self._client._wake(self._hints)
@@ -507,6 +533,7 @@ class Client:
             tx = Transaction(self, conn, owned=True)
             try:
                 yield tx
+                await tx._apply()
             finally:
                 tx._ended = True
         self._wake(tx._hints)
@@ -558,6 +585,18 @@ class Client:
         """After a commit of the worker."""
         self._wake(self._news(applied))
 
+    def _cancelled(self, applied: Iterable[Applied], closed_runs: Container[int] = ()) -> set[Hint]:
+        """After a commit with cancels: news, and the requests to running tasks."""
+        hints = set()
+        for task in applied:
+            if task.state is not State.RUNNING:
+                hints |= self._news([task])
+            elif task.run_id in closed_runs:
+                hints.add(Hint("cancel_run", str(task.run_id)))
+            else:
+                hints.add(Hint("cancel", str(task.id)))
+        return hints
+
     def _news(self, applied: Iterable[Applied]) -> set[Hint]:
         """New states for feeds, queued tasks, free limits and events of runs."""
         hints = set()
@@ -601,15 +640,13 @@ class Client:
     async def cancel(self, id: int) -> State:
         """Cancel a queued task at once, or ask a running one to stop. Returns its state."""
         async with self._short() as conn:
-            state = await self.store.request_cancel(conn, id)
-        if state is None:
+            applied, _ = await self.store.apply_cancels(conn, [id], [])
+        if not applied:
             row = await self.get_task(id)
             msg = f"task {id} is {row.state.value}"
             raise NotCancellable(msg)
-        self._wake([Hint("cancel", str(id)) if state is State.RUNNING else Hint("feed", state)])
-        if state is State.CANCELLED and (workflow := (await self.get_task(id)).workflow):
-            self._wake([Hint("run", workflow)])
-        return state
+        self._wake(self._cancelled(applied))
+        return applied[0].state
 
     async def requeue(self, id: int) -> None:
         """Start a failed or cancelled task once more, now. This attempt has no retries.
@@ -731,7 +768,8 @@ class Client:
             if locked is None:
                 msg = f"no run {id}"
                 raise RunNotFound(msg)
-            await tx._cancel_run(locked[0])
+            if locked[0].cancelled_at is None:
+                await tx._close_run(locked[0])
 
     async def _get_run(self, id: int) -> RunDetail:
         """For the server and the CLI: the run with this `RunRow.id`, without a lock."""

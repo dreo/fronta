@@ -9,7 +9,7 @@ import pytest
 
 from fronta import Reason, State
 from fronta.model import Applied, Completion, NewTask
-from tests.conftest import CLAIM_TOKEN, completion, settle
+from tests.conftest import CLAIM_TOKEN, completion, request_cancel, settle
 from tests.workers import sleep_task
 
 
@@ -92,7 +92,7 @@ async def test_stale_writer_cannot_touch_the_replacement_attempt(client, conn):
 
 async def test_cancel_request_then_completion_succeeds(client, conn):
     (row,) = await setup(client, conn)
-    assert await client.store.request_cancel(conn, row.id) is State.RUNNING
+    assert await request_cancel(client, conn, row.id) is State.RUNNING
     lease = (row.id, CLAIM_TOKEN)
     assert await client.store.renew(conn, [lease], 30) == {lease: True}
     assert await settle(client, conn, row, "succeed", "1")
@@ -104,7 +104,7 @@ async def test_cancel_request_then_completion_succeeds(client, conn):
 async def test_completion_then_cancel_request_is_refused(client, conn):
     (row,) = await setup(client, conn)
     assert await settle(client, conn, row, "succeed", "1")
-    assert await client.store.request_cancel(conn, row.id) is None
+    assert await request_cancel(client, conn, row.id) is None
     assert (await client.get_task(row.id)).state is State.SUCCEEDED
 
 
@@ -113,7 +113,7 @@ async def test_pending_cancel_turns_retry_and_release_into_cancelled_but_not_fin
 ):
     retry, release, final = await setup(client, conn, 3)
     for row in (retry, release, final):
-        assert await client.store.request_cancel(conn, row.id) is State.RUNNING
+        assert await request_cancel(client, conn, row.id) is State.RUNNING
     assert await settle(client, conn, retry, Reason.ERROR, "{}") is State.CANCELLED
     assert await settle(client, conn, release, "release") is State.CANCELLED
     assert await settle(client, conn, final, Reason.NON_RETRYABLE, "{}") is State.FAILED
@@ -129,7 +129,7 @@ async def test_pending_cancel_turns_retry_and_release_into_cancelled_but_not_fin
 
 async def test_reap_with_a_pending_cancel_cancels(client, conn):
     (row,) = await setup(client, conn)
-    await client.store.request_cancel(conn, row.id)
+    await request_cancel(client, conn, row.id)
     await expire(conn, row.id)
     assert await client.store.reap(conn) == [Applied(row.id, "sleep", State.CANCELLED)]
     final = await client.get_task(row.id)

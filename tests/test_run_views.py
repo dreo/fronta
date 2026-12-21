@@ -206,7 +206,7 @@ async def test_a_run_that_stays_in_use_is_an_answer_and_no_server_error(client, 
 @pytest.mark.parametrize(
     "call",
     [
-        "SELECT * FROM fronta.cancel_run('Orders', (SELECT min(id) FROM fronta.runs))",
+        "SELECT fronta.close_run('Orders', (SELECT min(id) FROM fronta.runs))",
         "SELECT * FROM fronta.purge_runs(60, 60, 10)",
     ],
 )

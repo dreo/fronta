@@ -17,19 +17,21 @@ import json
 import sqlite3
 import time
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple
 from weakref import WeakValueDictionary
 
 from fronta import codec
 from fronta import sqlite_queue as queue
 from fronta.cleanup import finish_cleanup
-from fronta.model import Reason, RunDetail, RunEvent, RunRow, State, WorkflowStats
+from fronta.model import Applied, Reason, RunDetail, RunEvent, RunRow, State, WorkflowStats
 from fronta.sqlite_file import Bound, Open, row_id
 from fronta.store import RunChanged, not_of_run, retried
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
     from contextlib import AbstractAsyncContextManager
+    from uuid import UUID
 
     from fronta.config import Settings
     from fronta.sqlite_file import Connection, Handle, Params, Run
@@ -72,17 +74,18 @@ UPDATE fronta_runs SET failures = failures + 1, error = :error, updated_at = :no
     not_before = :now + :pause
 WHERE id = :run AND failures = :failures AND (:seqs = '[]' OR ({_COUNT_EVENTS}) > 0)
 """  # noqa: S608  # constant text
-_CANCEL_TASKS = """
+_RECORD = "INSERT INTO fronta_pending_cancels (task_id) VALUES (:id) ON CONFLICT DO NOTHING"
+_RECORD_ALL = """
+INSERT INTO fronta_pending_cancels (task_id)
+SELECT id FROM fronta_tasks WHERE run_id = :run AND state IN ('queued', 'running')
+ON CONFLICT DO NOTHING
+"""
+_CANCEL = """
 UPDATE fronta_tasks SET cancel_requested_at = coalesce(cancel_requested_at, :now),
     state = iif(state = 'queued', 'cancelled', state),
     reason = iif(state = 'queued', 'cancelled', reason),
-    finished_at = iif(state = 'queued', :now, NULL)
-WHERE run_id = :run AND state IN ('queued', 'running') RETURNING id, finished_at IS NULL
-"""
-_CANCEL_QUEUED = """
-UPDATE fronta_tasks SET state = 'cancelled', reason = 'cancelled', cancel_requested_at = :now,
-    finished_at = :now
-WHERE id = :id AND run_id = :run AND state = 'queued' RETURNING id
+    finished_at = iif(state = 'queued', :now, finished_at)
+WHERE id = :id AND state IN ('queued', 'running') RETURNING type, state, workflow, run_id, limit_key
 """
 _NO_OPEN_TASKS = """
 NOT EXISTS (SELECT 1 FROM fronta_tasks t WHERE t.run_id = r.id AND t.state IN ('queued', 'running'))
@@ -101,6 +104,53 @@ SELECT r.id FROM fronta_runs r WHERE r.cancelled_at IS NULL AND r.updated_at < :
     AND {_NO_OPEN_TASKS}
 ORDER BY r.id LIMIT :batch
 """  # noqa: S608  # constant text
+
+
+def _apply_cancels(
+    ids: list[int] | None, asked: list[tuple[int, UUID]], db: sqlite3.Connection
+) -> tuple[list[Applied], set[int]]:
+    """`Store.apply_cancels`. With one writer, nothing changes between a look and a write here.
+
+    The trigger of the run events leaves out closed runs, so none has an event to delete.
+    """
+    if ids is None:
+        ids = [task_id for (task_id,) in db.execute("SELECT task_id FROM fronta_pending_cancels")]
+    stale = {
+        task_id
+        for task_id, token in asked
+        if db.execute(
+            "SELECT 1 FROM fronta_tasks WHERE id = ? AND token = ?", (task_id, str(token))
+        ).fetchone()
+        is None
+    }
+    values = {"now": time.time()}
+    changed = [
+        (task_id, *row)
+        for task_id in sorted(set(ids))
+        if (row := db.execute(_CANCEL, {**values, "id": row_id(task_id)}).fetchone())
+    ]
+    ended = [one for one in changed if one[2] == State.CANCELLED]
+    limit_of = queue.limits_of(db, {task_type for _, task_type, *_ in ended})
+    woken = queue.unpark(
+        db, {(limit_of[t], key) for _, t, *_, key in ended if t in limit_of and key is not None}
+    )
+    db.execute("DELETE FROM fronta_pending_cancels")
+    applied = []
+    for task_id, task_type, state, workflow, run, _ in changed:
+        is_ended = state == State.CANCELLED
+        limit = limit_of.get(task_type) if is_ended else None
+        told = workflow if is_ended else None
+        applied.append(
+            Applied(
+                task_id,
+                task_type,
+                State(state),
+                limit if limit in woken else None,
+                told,
+                run_id=run,
+            )
+        )
+    return applied, stale
 
 
 async def _write_time(tx: Open | Bound) -> float:
@@ -388,9 +438,19 @@ class SqliteRuns:
         }
         return pause if await tx.write(lambda db: db.execute(_FAIL, values).rowcount) else 0
 
-    async def cancel_run(self, tx: Open | Bound, run: RunRow) -> list[int]:
+    async def record_cancel(self, tx: Open | Bound, run: RunRow, task_id: int) -> bool:
+        values = {"id": task_id, "run": run.id}
+        found = await tx.rows(
+            "SELECT finished_at IS NULL FROM fronta_tasks WHERE id = :id AND run_id = :run", values
+        )
+        if not found:
+            raise not_of_run(run, task_id)
+        if found[0][0]:
+            await tx.rows(_RECORD, values)
+        return bool(found[0][0])
+
+    async def close_run(self, tx: Open | Bound, run: RunRow) -> None:
         values = {"run": run.id, "workflow": run.workflow, "now": await _write_time(tx)}
-        tasks = await tx.rows(_CANCEL_TASKS, values)
         await tx.rows(
             "UPDATE fronta_runs SET cancelled_at = :now, error = NULL, failures = 0"
             " WHERE id = :run",
@@ -399,18 +459,20 @@ class SqliteRuns:
         await tx.rows(
             "DELETE FROM fronta_run_events WHERE workflow = :workflow AND run_id = :run", values
         )
-        return [task_id for task_id, is_running in tasks if is_running]
+        await tx.rows(_RECORD_ALL, values)
 
-    async def cancel_queued(self, tx: Open | Bound, run: RunRow, task_id: int) -> State | None:
-        values = {"id": task_id, "run": run.id, "now": await _write_time(tx)}
-        if await tx.rows(_CANCEL_QUEUED, values):
-            return State.CANCELLED
-        found = await tx.rows(
-            "SELECT finished_at IS NULL FROM fronta_tasks WHERE id = :id AND run_id = :run", values
+    async def cancelling(self, tx: Open | Bound, ids: list[int]) -> set[int]:
+        rows = await tx.rows(
+            "SELECT task_id FROM fronta_pending_cancels"
+            " WHERE task_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(ids),),
         )
-        if not found:
-            raise not_of_run(run, task_id)
-        return State.RUNNING if found[0][0] else None
+        return {task_id for (task_id,) in rows}
+
+    async def apply_cancels(
+        self, tx: Handle, ids: list[int] | None, asked: list[tuple[int, UUID]]
+    ) -> tuple[list[Applied], set[int]]:
+        return await tx.write(partial(_apply_cancels, ids, asked))
 
     async def retry(
         self,
@@ -448,6 +510,8 @@ class SqliteRuns:
                 {**values, "run_at": time.time() + delay_s},
             )
             await tx.rows("DELETE FROM fronta_run_events WHERE task_id = :id", {"id": task_id})
+            # An earlier cancel in this transaction was for the attempt before.
+            await tx.rows("DELETE FROM fronta_pending_cancels WHERE task_id = :id", {"id": task_id})
             await tx.rows(  # without any news, the last error of the run is solved
                 "UPDATE fronta_runs SET failures = 0, error = NULL, not_before = NULL"
                 " WHERE id = :run AND failures > 0 AND NOT EXISTS (SELECT 1 FROM fronta_run_events"

@@ -61,6 +61,14 @@ def key_in_use(owner_id: int, task: NewTask) -> KeyInUse:
     )
 
 
+def key_cancelled(owner_id: int, task: NewTask) -> KeyInUse:
+    return KeyInUse(
+        f"task {owner_id} of type {task.type!r} has the key {task.key!r}, and this transaction"
+        " cancels it: the key is free only after the commit. Use another key, or no key and the id"
+        " in `run.state`, or enqueue the new task when the event of the old one comes"
+    )
+
+
 def not_of_run(run: RunRow, task_id: int) -> TaskNotFound:
     return TaskNotFound(f"run {run.key!r} has no task {task_id}, or it was purged")
 
@@ -199,8 +207,9 @@ class Store[TxT](Protocol):
     async def complete(self, tx: TxT, completions: list[Completion]) -> list[Applied]:
         """Settle at most 256 different attempts together.
 
-        If a task of a run is finished then, its run gets an event in the same transaction. This
-        never waits for the lock of the run. The same is true for `reap` and `request_cancel`.
+        If a task of a run is finished then, its run gets an event in the same transaction, unless
+        the run is closed. This never waits for the lock of the run. The same is true for `reap`
+        and `apply_cancels`.
 
         Outside a transaction, it waits for no task that another transaction holds: it settles the
         others, and the held ones after its commit. The same is true for `mark_started` and
@@ -242,8 +251,18 @@ class Store[TxT](Protocol):
     async def set_progress(self, tx: TxT, task_id: int, token: UUID, progress_json: str) -> bool:
         """False: the attempt is not valid any more."""
 
-    async def request_cancel(self, tx: TxT, task_id: int) -> State | None:
-        """Cancel a queued task at once or flag a running one. None when unknown or terminal."""
+    async def apply_cancels(
+        self, tx: TxT, ids: list[int] | None, asked: list[tuple[int, UUID]]
+    ) -> tuple[list[Applied], set[int]]:
+        """Cancel tasks in the last statement before the commit; returns the changed tasks.
+
+        `ids` None: the tasks that this transaction has recorded (`record_cancel`, `close_run`).
+        A queued task ends, with its event, and the next parked task of its limit key comes back
+        if the key has a free slot. A running one gets a request; an ended one stays. The tasks of
+        `asked`, the leases of `decide_start` questions, are locked too, so that the answers
+        written after it find a cancel; the second value has the questions whose lease is not
+        valid any more. The rows wait for short statements of Fronta only, in the order of the ids.
+        """
 
     async def requeue(self, tx: TxT, task_id: int) -> str:
         """Queue a failed or cancelled task for exactly one more start; returns its type.
@@ -371,19 +390,18 @@ class Store[TxT](Protocol):
         `NotRequeueable`: it has succeeded, or an active task has its key.
         """
 
-    async def cancel_queued(self, tx: TxT, run: RunRow, task_id: int) -> State | None:
-        """Cancel a task of this run if it is queued; its end is an event of the run.
+    async def record_cancel(self, tx: TxT, run: RunRow, task_id: int) -> bool:
+        """Record the cancel of a task of this run for `apply_cancels` at the commit; no lock.
 
-        `RUNNING`: the task is active. It gets no lock, because its completion would wait until the
-        commit: call `request_cancel` at the end of the transaction. None: the task has ended.
-        `TaskNotFound`: the run has no such task.
+        False: the task has ended. `TaskNotFound`: the run has no such task. A rollback, also of a
+        savepoint, undoes it.
         """
 
-    async def cancel_run(self, tx: TxT, run: RunRow) -> list[int]:
-        """Close the run, drop its events and cancel its open tasks, like `request_cancel`.
+    async def close_run(self, tx: TxT, run: RunRow) -> None:
+        """Close the run for good, drop its events, and record the cancel of its open tasks."""
 
-        Returns the running ones. It keeps locks on them until the commit, so call it last.
-        """
+    async def cancelling(self, tx: TxT, ids: list[int]) -> set[int]:
+        """Those of these tasks whose cancel this transaction has recorded."""
 
     async def list_runs(
         self, tx: TxT, workflow: str | None, key: str | None, before: int | None, limit: int

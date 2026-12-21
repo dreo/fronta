@@ -28,7 +28,7 @@ from fronta import (
 )
 from fronta.cli import main
 from fronta.model import NewTask
-from tests.conftest import CLAIM_TOKEN, FAST, running_all, settle, wait_until
+from tests.conftest import CLAIM_TOKEN, FAST, request_cancel, running_all, settle, wait_until
 from tests.workers import In, fail_task, limited_task, sleep_task
 
 
@@ -501,7 +501,7 @@ async def test_requeue_starts_once_more_and_emits_a_new_transition(
         )
     ).tasks
     if terminal is State.CANCELLED:
-        await client.store.request_cancel(conn, task_id)
+        await request_cancel(client, conn, task_id)
     assert await settle(client, conn, rows[0], Reason.ERROR, '{"message":"test"}') is terminal
     async with client.subscribe("requeue", states=[State.QUEUED]) as feed:
         await client.requeue(task_id)
@@ -530,7 +530,7 @@ async def test_requeue_refuses_active_tasks_and_dedupe_conflicts(client, conn):
     first = await client.enqueue(sleep_task, In(), key="key")
     with pytest.raises(NotRequeueable):
         await client.requeue(first)
-    await client.store.request_cancel(conn, first)
+    await request_cancel(client, conn, first)
     await client.enqueue(sleep_task, In(), key="key")
     with pytest.raises(NotRequeueable, match="active duplicate"):
         await client.requeue(first)

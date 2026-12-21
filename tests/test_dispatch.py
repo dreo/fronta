@@ -19,7 +19,7 @@ from fronta import Client, Reason, Settings, State, Worker, task
 from fronta import worker as worker_module
 from fronta.model import Claim, Completion, NewTask
 from fronta.worker import _Completions
-from tests.conftest import CLAIM_TOKEN, FAST, completion, settle, wait_until
+from tests.conftest import CLAIM_TOKEN, FAST, completion, request_cancel, settle, wait_until
 from tests.workers import In, limited_task, sleep_task
 
 STOP_CLAIMS = "SELECT fronta.stop_claims()"  # as a pause or a deployment that is not finished
@@ -327,7 +327,7 @@ async def test_mixed_completions_fence_every_row_and_retry_idempotently(client, 
     ids = await batch_seed(client, conn, count=9)
     rows = await batch_claims(client, conn)
     for i in (3, 5, 6):
-        await client.store.request_cancel(conn, ids[i])
+        await request_cancel(client, conn, ids[i])
     await settle(client, conn, rows[8], "succeed", '"already"')
     ends = [
         "succeed",

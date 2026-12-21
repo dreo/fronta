@@ -14,7 +14,7 @@ import pytest
 from fronta import Client, Context, Reason, Settings, State, Worker, task
 from fronta.model import NewTask
 from fronta.worker import Attempt
-from tests.conftest import CLAIM_TOKEN, FAST, wait_until
+from tests.conftest import CLAIM_TOKEN, FAST, request_cancel, wait_until
 from tests.workers import In, sleep_task
 
 CANCELLED_AT: list[float] = []
@@ -80,7 +80,7 @@ async def test_cancellation_reaches_a_handler_while_the_pool_is_saturated(
         await wait_until(lambda: _state(client, hog, State.RUNNING))
         await asyncio.sleep(0.3)  # the hog now holds every ordinary connection
         requested = time.monotonic()
-        assert await client.store.request_cancel(conn, victim) is State.RUNNING
+        assert await request_cancel(client, conn, victim) is State.RUNNING
         await wait_until(lambda: _state(client, victim, State.CANCELLED), timeout=30)
     assert len(CANCELLED_AT) == 1
     assert CANCELLED_AT[0] - requested < settings.grace_s  # delivered, not queued behind the pool
@@ -111,7 +111,7 @@ async def test_renewal_batches_fence_each_row_and_report_cancellation(client, co
             conn, types=["sleep"], worker="batch", lease_s=30, count=3, token=CLAIM_TOKEN
         )
     ).tasks
-    await client.store.request_cancel(conn, rows[1].id)
+    await request_cancel(client, conn, rows[1].id)
     result = await client.store.renew(
         conn, [(rows[0].id, CLAIM_TOKEN), (rows[1].id, CLAIM_TOKEN), (rows[2].id, uuid4())], 30
     )
@@ -167,7 +167,7 @@ async def test_renewal_loop_splits_more_than_one_thousand_attempts_oldest_first(
                 )
             ).tasks
         )
-    await client.store.request_cancel(conn, rows[-1].id)
+    await request_cancel(client, conn, rows[-1].id)
     slow = Client(settings=settings.model_copy(update={"heartbeat_s": 10, "lease_s": 30}))
     worker = Worker(slow, [sleep_task])
     worker.attempts = {

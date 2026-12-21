@@ -20,7 +20,6 @@ from tests import workers
 from tests.conftest import (
     CLAIM_TOKEN,
     FAST,
-    completion,
     max_overlap,
     running,
     running_all,
@@ -655,56 +654,6 @@ async def test_a_completion_during_the_check_returns_its_task(client, conn, dsn)
         assert await settle(client, conn, running[1], "succeed") is State.SUCCEEDED
         await checking.commit()
     assert [r.id for r in await batch_claims(client, conn, types=["limited"])] == waiting
-
-
-class _Abort(Exception):
-    pass
-
-
-async def _three_of_one_key(client, conn):
-    await client.set_limit("service", running_per_key=1)
-    await client.store.publish_types(conn, [limited_task.spec])
-    async with client.run(_Nothing(), "a") as run:
-        ids = await run.enqueue_many(limited_task, [In(n=n) for n in range(3)], limit_key="k")
-    claim = await batch_claims(client, conn, types=["limited"], token=CLAIM_TOKEN)  # parks the rest
-    assert [row.id for row in claim] == ids[:1]
-    return claim[0], ids
-
-
-async def _held_during(client, task_id, action):
-    """`action` runs while an open transaction has cancelled the task; then it rolls back."""
-    async with client.run(_Nothing(), "a") as run:
-        await run.cancel_task(task_id)
-        await action()
-        raise _Abort
-
-
-@pytest.mark.postgres
-async def test_a_new_limit_returns_nothing_after_a_task_that_a_transaction_holds(client, conn):
-    """Else they start before it after a rollback. The next check returns all in order."""
-    _, ids = await _three_of_one_key(client, conn)
-    with pytest.raises(_Abort):
-        await _held_during(client, ids[1], lambda: client.set_limit("service", running_per_key=3))
-    assert await batch_claims(client, conn, types=["limited"]) == []
-    assert await client._return_parked() == 2
-    assert [row.id for row in await batch_claims(client, conn, types=["limited"])] == ids[1:]
-
-
-@pytest.mark.postgres
-async def test_a_completion_returns_nothing_after_a_task_that_a_transaction_holds(client, conn):
-    first, ids = await _three_of_one_key(client, conn)
-    ended = []
-
-    async def end_first():
-        ended.extend(await client.store.complete(conn, [completion(first, "succeed")]))
-
-    with pytest.raises(_Abort):
-        await _held_during(client, ids[1], end_first)
-    assert [task.held for task in ended] == ["k"]
-    assert await batch_claims(client, conn, types=["limited"]) == []
-    async with client.store.short() as tx:
-        assert await client.store.unpark(tx, [("limited", "k")]) == ({"service": 1}, [])
-    assert [row.id for row in await batch_claims(client, conn, types=["limited"])] == ids[1:2]
 
 
 @pytest.mark.postgres

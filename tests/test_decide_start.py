@@ -318,18 +318,21 @@ async def test_cancel_run_inside_decide_start(client, run_worker):
 
 
 async def test_decide_start_can_cancel_tasks(client, run_worker):
-    """The one that it decides about, and another one that waits."""
+    """The one that it decides about, and another one that waits for the same answer: this one is
+    not asked."""
 
     async def cancel(run) -> None:
         for task_id in run.state["both"]:
             assert await run.cancel_task(task_id)
 
     gate = Gate({1: [cancel]})
+    await client.pause(task="job")
     async with client.run(gate, "a") as run:
         ids = [await run.enqueue(job_task, Job(n=1)), await run.enqueue(job_task, Job(n=2))]
         run.state["both"] = ids
         await run.enqueue(job_task, Job(n=3))
     async with run_worker(Worker(client, [job_task], workflows=[gate])):
+        await client.resume(task="job")
 
         async def heard() -> bool:
             return len(gate.events) == 3
@@ -340,6 +343,34 @@ async def test_decide_start_can_cancel_tasks(client, run_worker):
         (2, "cancelled", "cancelled", 0),
         (3, "succeeded", None, 1),
     ]
+    assert gate.asked == [(1, 0), (3, 0)]
+
+
+@pytest.mark.postgres  # on SQLite the code cannot write beside its own transaction
+async def test_a_question_whose_task_has_left_is_no_error(client, conn, run_worker, caplog):
+    """The lease of one task ends while the code decides: nothing of the call is stored, the
+    other task is asked again at once, and the first one comes back with its next claim."""
+    ids: list[int] = []
+
+    async def lose_the_lease(run) -> None:
+        await conn.execute(
+            "UPDATE fronta.tasks SET lease_until = now() - interval '1 s' WHERE id = %s", (ids[0],)
+        )
+        assert [task.id for task in await client.store.reap(conn)] == [ids[0]]
+        run.state["lost"] = True
+
+    gate = Gate({1: [lose_the_lease]})
+    await client.pause(task="job")
+    ids += await add(client, gate, "a", Job(n=1), Job(n=2))
+    async with run_worker(Worker(client, [job_task], workflows=[gate])):
+        await client.resume(task="job")
+        begin = time.monotonic()
+        await ended(client, ids)
+    assert time.monotonic() - begin < 5  # an error of the code would hold them back for 10 s
+    assert sorted(STARTED) == [(1, 1), (2, 1)]
+    assert gate.asked[:3] == [(1, 0), (2, 0), (2, 0)]
+    assert "lost" not in (await client.list_runs())[0].state
+    assert "decide_start of Gate failed" not in caplog.text
 
 
 async def test_cancel_and_shutdown_while_it_decides(client, run_worker):
@@ -463,25 +494,23 @@ async def test_a_decided_start_and_a_pause_wait_for_each_other(client, conn, dsn
 
 
 @pytest.mark.postgres
-async def test_a_decided_start_that_waits_for_its_task_stops_no_other(client, conn, dsn):
-    """An open transaction has cancelled the task. The start must not stop all claims meanwhile."""
+async def test_a_transaction_that_cancels_the_task_holds_back_no_start(client, conn):
+    """The cancel comes at the commit, as a request to the task that has started meanwhile."""
     store, gate = client.store, Gate()
-    await store.publish_types(conn, [job_task.spec, limited_task.spec])
-    await client.set_limit("service", running=5)
+    await store.publish_types(conn, [job_task.spec])
     (one,) = await add(client, gate, "a", Job(n=0))
-    await client.enqueue(limited_task, Job(n=1))
     await store.claim(conn, ["job"], "w", 30, 1, workflows=["Gate"], token=CLAIM_TOKEN)
-    async with await psycopg.AsyncConnection.connect(dsn) as user, store.short() as starter:
-        async with client.bind(user).run(gate, "a") as run:
+    async with client.transaction() as tx:
+        async with tx.run(gate, "a") as run:
             assert await run.cancel_task(one)
-        starting = asyncio.create_task(store.mark_started(starter, [(one, CLAIM_TOKEN)], 30))
-        with pytest.raises(TimeoutError):
-            await asyncio.wait_for(asyncio.shield(starting), 0.1)
-        await asyncio.wait_for(client.pause(task="job"), 2)
-        claim = await asyncio.wait_for(store.claim(conn, ["limited"], "w", 30, 1), 2)
-        assert len(claim.tasks) == 1
-        await user.commit()
-        assert await asyncio.wait_for(starting, 5) == set()
+        async with store.short() as starter:
+            assert await asyncio.wait_for(store.mark_started(starter, [(one, CLAIM_TOKEN)], 30), 2)
+    row = await client.get_task(one)
+    assert (row.state, row.started_at is not None, row.cancel_requested_at is not None) == (
+        State.RUNNING,
+        True,
+        True,
+    )
 
 
 @pytest.mark.postgres
@@ -503,9 +532,9 @@ async def test_a_start_that_comes_too_late_locks_no_task(client, conn):
 
 @pytest.mark.postgres
 @pytest.mark.parametrize("step", ["start", "end"])
-async def test_a_worker_waits_for_no_task_that_a_transaction_holds(client, conn, step):
-    """The transaction cancels the second task and then the first one. A worker that held the first
-    one and waited for the second one made a deadlock, and the cancellations were lost."""
+async def test_a_worker_waits_for_no_task_that_a_transaction_cancels(client, conn, step):
+    """The transaction cancels the second task, a worker starts or ends both, then the transaction
+    cancels the first one. The commit cancels what is still open then."""
     store, gate = client.store, Gate()
     await store.publish_types(conn, [job_task.spec])
     one, two = await add(client, gate, "a", Job(n=1), Job(n=2))
@@ -521,30 +550,17 @@ async def test_a_worker_waits_for_no_task_that_a_transaction_holds(client, conn,
             ended = await store.complete(tx, [completion(row, "succeed") for row in claim.tasks])
             return {task.id for task in ended}
 
-    async def one_is_done_or_waits() -> bool:
-        cur = await conn.execute(
-            "SELECT started_at, finished_at FROM fronta.tasks WHERE id = %s", (one,)
-        )
-        done = (await cur.fetchone())[0 if step == "start" else 1] is not None
-        cur = await conn.execute(
-            "SELECT count(*) FROM pg_stat_activity"
-            " WHERE wait_event_type = 'Lock' AND datname = current_database()"
-        )
-        return done or (await cur.fetchone())[0] > 0
-
     async with client.transaction() as tx:
         async with tx.run(gate, "a") as run:
-            await run.cancel_task(two)
-        working = asyncio.create_task(work())
-        await wait_until(one_is_done_or_waits)
+            assert await run.cancel_task(two)
+        assert await asyncio.wait_for(work(), 2) == {one, two}
         async with tx.run(gate, "a") as run:
-            await run.cancel_task(one)
-    assert await asyncio.wait_for(working, 5) == ({one} if step == "start" else {one, two})
+            assert await run.cancel_task(one) == (step == "start")
     cur = await conn.execute(
         "SELECT cancel_requested_at IS NOT NULL FROM fronta.tasks WHERE id = ANY(%s) ORDER BY id",
         ([one, two],),
     )
-    assert await cur.fetchall() == [(step == "start",), (True,)]
+    assert await cur.fetchall() == [(step == "start",)] * 2
 
 
 async def test_a_shutdown_does_not_wait_for_a_decision(client, run_worker):

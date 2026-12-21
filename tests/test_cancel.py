@@ -7,14 +7,14 @@ from typing import Any
 
 from fronta import Client, Reason, Settings, State, Worker, task
 from fronta.model import Hint
-from tests.conftest import FAST, wait_until
+from tests.conftest import FAST, request_cancel, wait_until
 from tests.workers import In, sleep_task
 
 
 async def test_queued_task_is_cancelled_at_once(client, conn):
     await client.store.publish_types(conn, [sleep_task.spec])
     task_id = await client.enqueue(sleep_task, In())
-    assert await client.store.request_cancel(conn, task_id) is State.CANCELLED
+    assert await request_cancel(client, conn, task_id) is State.CANCELLED
     row = await client.get_task(task_id)
     assert row.state is State.CANCELLED
     assert row.finished_at is not None
@@ -43,7 +43,7 @@ async def test_running_task_is_stopped_within_the_grace_period_and_cancelled(
     async with run_worker(Worker(client, [observe])):
         task_id = await client.enqueue(observe, In())
         await wait_until(lambda: _state(client, task_id, State.RUNNING))
-        assert await client.store.request_cancel(conn, task_id) is State.RUNNING
+        assert await request_cancel(client, conn, task_id) is State.RUNNING
         await wait_until(
             lambda: _state(client, task_id, State.CANCELLED), timeout=settings.grace_s + 3
         )
@@ -91,7 +91,7 @@ async def test_delayed_cancel_hint_does_not_stop_a_requeued_attempt(client, conn
     async with run_worker(Worker(client, [handler])) as worker:
         task_id = await client.enqueue(handler, In())
         await wait_until(lambda: _state(client, task_id, State.RUNNING))
-        await client.store.request_cancel(conn, task_id)
+        await request_cancel(client, conn, task_id)
         await wait_until(lambda: _state(client, task_id, State.CANCELLED))
         await client.store.requeue(conn, task_id)
         await asyncio.wait_for(second_started.wait(), 5)
@@ -114,8 +114,8 @@ async def test_cancel_of_a_terminal_task_is_refused(client, conn, run_worker):
     async with run_worker(Worker(client, [sleep_task])):
         task_id = await client.enqueue(sleep_task, In())
         await wait_until(lambda: _state(client, task_id, State.SUCCEEDED))
-    assert await client.store.request_cancel(conn, task_id) is None
-    assert await client.store.request_cancel(conn, 10**9) is None
+    assert await request_cancel(client, conn, task_id) is None
+    assert await request_cancel(client, conn, 10**9) is None
     row = await client.get_task(task_id)
     assert row.state is State.SUCCEEDED
     assert row.cancel_requested_at is None
@@ -138,7 +138,7 @@ async def test_a_result_produced_after_the_stop_does_not_undo_the_cancel(
     async with run_worker(Worker(client, [late])):
         task_id = await client.enqueue(late, In())
         await wait_until(lambda: _state(client, task_id, State.RUNNING))
-        assert await client.store.request_cancel(conn, task_id) is State.RUNNING
+        assert await request_cancel(client, conn, task_id) is State.RUNNING
         await wait_until(lambda: _terminal(client, task_id), timeout=settings.grace_s + 5)
     row = await client.get_task(task_id)
     assert row.state is State.CANCELLED

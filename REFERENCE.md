@@ -300,9 +300,9 @@ default of 0 it never starts twice. `reason` in the row says how the last attemp
 #### Cancel and timeout
 
 `await client.cancel(id)` ends a queued task at once. A running one gets a request. A success or a final error
-that comes first stays; any other end of the attempt becomes `cancelled`. Inside a transaction that is still
-open, a cancel of a running task holds back the results of its worker until the commit: keep such transactions
-short.
+that comes first stays; any other end of the attempt becomes `cancelled`. A queued task that waited for a
+[`running_per_key`](#limits) slot lets the next one of its key start. `NotCancellable`: the task has already ended.
+A cancel in a [run](#workflow-runs) takes effect at the commit of its transaction.
 
 To stop an attempt after a cancel request, a timeout or at a shutdown, the worker cancels the handler
 (`asyncio.CancelledError`) or sends SIGTERM to the program, and waits for `grace_s`. Then it kills the program.
@@ -479,19 +479,26 @@ together at the end, or nothing after an error.
   ids and counters in it; the results are in the tasks.
 - `run.enqueue(...)` and `run.enqueue_many(...)` have the options of [`client.enqueue`](#enqueue). If the `key`
   belongs to an active task outside of this run, they raise `KeyInUse`, because the run would never hear of
-  its end.
+  its end. The same if this transaction cancels that task: its key is free only after the commit.
 - `await run.retry(event or id, delay=0)` starts a failed or cancelled task of this run once more, without
   further retries. Use it if the class must decide; `retries=` in `run.enqueue` repeats without asking it. It
   returns False if the task already runs again or has ended again since this event.
   `NotRequeueable`: the task has succeeded. `TaskNotFound`: it is not of this run, or it was deleted after
   `retention_s`; then add a new task.
-- `await run.cancel_task(event or id)` cancels one task of this run, [like `client.cancel`](#cancel-and-timeout), but
-  together with the run. A queued task ends, and its `key` is free for a new one. A running one gets the request at
-  the end of the block, so it can still succeed. In a `tx.run`, commit soon, as below. The end is an event
-  in both cases. False: the task has already ended. `TaskNotFound` as above. [Example](#a-person-with-a-time-limit).
-- `await run.cancel()` cancels all open tasks and closes the run for good: `on_events` is not called any more,
-  and new tasks and retries raise `RunClosed`. `run.cancelled` says if this was done. In a `tx.run`, commit
-  soon: until then the running tasks of the run cannot renew their leases, and could end as `worker_lost`.
+- `await run.cancel_task(event or id)` cancels one task of this run, [like `client.cancel`](#cancel-and-timeout), at
+  the commit of the transaction; a rollback, also of a savepoint, undoes it. Until then the task can start or
+  end, and its `key` stays taken. Then a queued task ends; a running one gets the request, so it can still
+  succeed. The end is an event in both cases. True: the task was open, also if you call it again. False: it
+  has already ended. `TaskNotFound` as above. A later `run.retry` of the task drops the cancel.
+  [Example](#a-person-with-a-time-limit).
+- `await run.cancel()` closes the run for good at once: `on_events` is not called any more, its waiting events
+  are dropped, and new tasks and retries raise `RunClosed`. Its open tasks are cancelled at the commit, like
+  `cancel_task`. `run.cancelled` says if this was done.
+- With `client.bind(conn)`, `cancel_task` and `cancel` raise `CancelNeedsFronta`: the cancel must come right
+  before a commit of Fronta, else the workers would wait for your code. Instead, enqueue a task in your
+  transaction whose end tells the workflow (atomic, and the workflow decides what to undo); or use
+  `client.transaction()` with your SQL on `tx.conn` (atomic); or call `client.cancel_run` or `client.cancel`
+  after your commit (a crash between the two loses the cancel).
 - `run.conn` is the connection of the transaction for your own SQL. Do not commit or roll back. On PostgreSQL, an
   error in your SQL undoes the whole call, also if you catch it, except inside
   `async with run.conn.transaction():`.
@@ -548,6 +555,8 @@ async def answer(order: Order, text: str) -> bool:  # for example from your web 
         await run.cancel_task(run.state["timer"])
         return True
 ```
+
+To start the timer again in the same block, enqueue the new one without the `key` of the old one.
 
 ### Each night
 
@@ -618,7 +627,7 @@ class Budget:
   question comes again. `Stop(text)` ends it as `cancelled` with the reason `stopped`, and `on_events` gets an event
   with the text in `error`. Waiting and stopping use no attempt and nothing of a `rate`, unless the limit of the type changed meanwhile.
 - `task` is the row, as from `get_task`. The method can change `run.state`, enqueue and cancel, with the rules of
-  `on_events`.
+  `on_events`. A task that an answer before has cancelled is not asked; the cancel wins over all answers.
 - **It can be asked more than once for one start**, for example if the worker dies after the answer, or if somebody
   has paused the type meanwhile. So do not count calls in `run.state`; reserve for each task id, as above.
 - After an error, a wrong answer or `FRONTA_WORKFLOW_TIMEOUT_S`, the task waits 10 s with the error in its row,
@@ -637,8 +646,8 @@ class Budget:
 your code gave (`"monday"`), and `id` is the number of the row, as in the dashboard, REST, MCP and the terminal:
 two workflows can use the same `key`. A run whose tasks have all ended stays `open`; nothing must close it.
 
-`await client.cancel_run(id)` takes the number and does the same as `run.cancel()`, so it also ends a run whose
-class is gone or fails. It waits for others who have the run open; after `statement_timeout_s` it raises
+`await client.cancel_run(id)` takes the number and does the same as `run.cancel()` in a transaction of its own, so
+it also ends a run whose class is gone or fails. It waits for others who have the run open; after `statement_timeout_s` it raises
 `TimeoutError` (REST: 503) and has changed nothing. An unknown number raises `RunNotFound`. Nothing else can change
 a run from outside: only its own code starts a task again.
 

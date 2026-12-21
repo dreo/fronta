@@ -152,11 +152,13 @@ FROM applied a CROSS JOIN LATERAL (
 ) s
 """
 
-# The same for the run of a finished task.
+# The same for the run of a finished task, unless the run is closed.
 _TOLD = """
 INSERT INTO fronta.run_events (workflow, run_id, task_id)
 SELECT a.workflow, a.run_id, a.id FROM applied a
-WHERE a.run_id IS NOT NULL AND a.state IN ('succeeded', 'failed', 'cancelled') ORDER BY a.id
+WHERE a.run_id IS NOT NULL AND a.state IN ('succeeded', 'failed', 'cancelled')
+    AND fronta.run_open(a.run_id)
+ORDER BY a.id
 """
 
 
@@ -336,19 +338,6 @@ UPDATE fronta.tasks SET progress = %(progress)s::jsonb
 WHERE id = %(id)s AND token = %(token)s
 RETURNING id
 """)
-
-_REQUEST_CANCEL: sql.SQL | sql.Composed = sql.SQL("""
-UPDATE fronta.tasks
-SET cancel_requested_at = coalesce(cancel_requested_at, clock_timestamp()),
-    state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END,
-    reason = CASE WHEN state = 'queued' THEN 'cancelled' ELSE reason END,
-    finished_at = CASE WHEN state = 'queued' THEN clock_timestamp() ELSE finished_at END
-WHERE id = %(id)s AND state IN ('queued', 'running')
-RETURNING id, type, state, attempt, reason, run_id, workflow
-""")
-_REQUEST_CANCEL = _with_events(
-    _REQUEST_CANCEL, "state", where=f" WHERE a.state = 'cancelled'), told AS ({_TOLD}"
-)
 
 _REQUEUE = _with_events(
     sql.SQL("""
@@ -673,8 +662,13 @@ def _chunks(tasks: list[NewTask], places: list[int]) -> Iterator[list[int]]:
         yield sorted(chunk)
 
 
-def _applied(records: list[tuple[int, str, str, str | None, str | None]]) -> list[Applied]:
-    return [Applied(id, type, State(state), *news) for id, type, state, *news in records]
+def _applied(
+    records: list[tuple[int, str, str, str | None, str | None, str | None]],
+) -> list[Applied]:
+    return [
+        Applied(id, type, State(state), limit, workflow, held)
+        for id, type, state, limit, workflow, held in records
+    ]
 
 
 def _refused(completion: Completion, exc: psycopg.DataError) -> Completion:
@@ -1246,10 +1240,6 @@ class PostgresStore(PostgresRuns):
     async def set_progress(self, conn: Conn, task_id: int, token: UUID, progress_json: str) -> bool:
         params = {"id": task_id, "token": token, "progress": progress_json}
         return (await conn.execute(_PROGRESS, params)).rowcount == 1
-
-    async def request_cancel(self, conn: Conn, task_id: int) -> State | None:
-        rec = await (await conn.execute(_REQUEST_CANCEL, {"id": task_id})).fetchone()
-        return None if rec is None else State(rec[0])
 
     async def requeue(self, conn: Conn, task_id: int) -> str:
         try:

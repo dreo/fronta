@@ -115,48 +115,94 @@ CREATE OR REPLACE FUNCTION fronta.open_tasks(p_run bigint) RETURNS SETOF bigint 
         ORDER BY t.run_id, t.state, t.id) t
 $fronta$;
 
--- Closes a run and cancels its open tasks. Returns the running ones: they get a cancel request. now() would
--- be the begin of the transaction of the application, and the purge could delete the run at once.
-CREATE OR REPLACE FUNCTION fronta.cancel_run(p_workflow text, p_run bigint) RETURNS SETOF bigint
-LANGUAGE plpgsql VOLATILE SET enable_seqscan = off AS $fronta$
+-- False if the run was cancelled. Who completes a task asks this after the lock of the task: the cancel can have
+-- committed while it waited. VOLATILE, so each call sees what is committed now, also inside a statement that began
+-- earlier; plpgsql, so that it is not inlined into such a statement.
+CREATE OR REPLACE FUNCTION fronta.run_open(p_run bigint) RETURNS boolean
+LANGUAGE plpgsql VOLATILE AS $fronta$
 BEGIN
-    UPDATE fronta.runs r SET cancelled_at = clock_timestamp(), error = NULL, failures = 0 WHERE r.id = p_run;
-    DELETE FROM fronta.run_events e WHERE e.workflow = p_workflow AND e.run_id = p_run;
-    RETURN QUERY WITH open AS (
-        SELECT t.id FROM fronta.tasks t
-        WHERE t.id = ANY(ARRAY(SELECT fronta.open_tasks(p_run)))
-            AND t.finished_at IS NULL  -- it can end during the wait for its lock
-        ORDER BY t.id FOR UPDATE  -- in the order of completions and renewals
-    ), applied AS (
-        UPDATE fronta.tasks t SET cancel_requested_at = coalesce(t.cancel_requested_at, clock_timestamp()),
-            state = CASE WHEN t.state = 'queued' THEN 'cancelled' ELSE t.state END,
-            reason = CASE WHEN t.state = 'queued' THEN 'cancelled' ELSE t.reason END,
-            finished_at = CASE WHEN t.state = 'queued' THEN clock_timestamp() END
-        FROM open WHERE t.id = open.id RETURNING t.id, t.type, t.state, t.attempt, t.reason
-    ), published AS ({published} WHERE a.state = 'cancelled')
-    SELECT applied.id FROM applied WHERE applied.state = 'running';
+    RETURN NOT EXISTS (SELECT 1 FROM fronta.runs r WHERE r.id = p_run AND r.cancelled_at IS NOT NULL);
 END;
 $fronta$;
 
--- Cancels a task of a run if it is queued: no claim can start it, also before the commit. Returns `cancelled`
--- then, and else `running` for an active one, `ended`, or NULL if the run has no such task.
-CREATE OR REPLACE FUNCTION fronta.cancel_queued(p_run bigint, p_task bigint) RETURNS text
+-- Records the cancel of a task of a run for the commit, see apply_cancels(). Without a lock: while the code of the
+-- application runs, its transaction must hold no row that a worker writes. Returns true for an open task, false
+-- for an ended one, and NULL if the run has no such task.
+CREATE OR REPLACE FUNCTION fronta.record_cancel(p_run bigint, p_task bigint) RETURNS boolean
 LANGUAGE plpgsql VOLATILE SET enable_seqscan = off AS $fronta$
 DECLARE
-    v_outcome text;
+    v_open boolean;
 BEGIN
-    WITH applied AS (
-        UPDATE fronta.tasks t SET state = 'cancelled', reason = 'cancelled', cancel_requested_at = clock_timestamp(),
-            finished_at = clock_timestamp()
-        WHERE t.id = p_task AND t.run_id = p_run AND t.state = 'queued'
-        RETURNING t.id, t.type, t.state, t.attempt, t.reason, t.run_id, t.workflow
-    ), published AS ({published}), told AS ({told})
-    SELECT applied.state INTO v_outcome FROM applied;
-    IF NOT FOUND THEN
-        SELECT CASE WHEN t.finished_at IS NULL THEN 'running' ELSE 'ended' END INTO v_outcome
-        FROM fronta.tasks t WHERE t.id = p_task AND t.run_id = p_run;
+    SELECT t.finished_at IS NULL INTO v_open FROM fronta.tasks t WHERE t.id = p_task AND t.run_id = p_run;
+    IF v_open THEN
+        INSERT INTO fronta.pending_cancels (task_id) VALUES (p_task) ON CONFLICT DO NOTHING;
     END IF;
-    RETURN v_outcome;
+    RETURN v_open;
+END;
+$fronta$;
+
+-- Closes a locked run for good: no events and no new tasks. Its open tasks are cancelled at the commit. now() would
+-- be the begin of the transaction of the application, and the purge could delete the run at once.
+CREATE OR REPLACE FUNCTION fronta.close_run(p_workflow text, p_run bigint) RETURNS void
+LANGUAGE sql VOLATILE SET enable_seqscan = off AS $fronta$
+    UPDATE fronta.runs r SET cancelled_at = clock_timestamp(), error = NULL, failures = 0 WHERE r.id = p_run;
+    DELETE FROM fronta.run_events e WHERE e.workflow = p_workflow AND e.run_id = p_run;
+    INSERT INTO fronta.pending_cancels (task_id) SELECT fronta.open_tasks(p_run) ON CONFLICT DO NOTHING;
+$fronta$;
+
+-- Applies the cancels of a transaction as its last statement before the commit: the recorded ones, or `p_ids`. It
+-- locks them, and the tasks that `decide_start` was asked about, in the order of the ids like completions, and reads
+-- them again after the wait. A queued task ends: its key is free, its run gets the event, and the next parked task of
+-- its limit key comes back with the check of the limit. A running one gets a request; an ended one stays. So a cancel
+-- wins over the answers that follow it. Deferred constraints of the application are checked first, and a client that
+-- stops after this statement keeps the rows for at most `p_hold_ms`. Returns the tasks that it changed, with their
+-- limit if tasks came back under it, and the questions whose attempt is not valid any more (`stale`).
+CREATE OR REPLACE FUNCTION fronta.apply_cancels(p_ids bigint[], p_asked bigint[], p_tokens uuid[], p_hold_ms integer)
+RETURNS TABLE (id bigint, type text, state text, limit_name text, workflow text, run_id bigint, stale boolean)
+LANGUAGE plpgsql VOLATILE SET enable_seqscan = off AS $fronta$
+DECLARE
+    v_xid xid8 := pg_current_xact_id_if_assigned();  -- NULL: this transaction has recorded nothing
+    v_ids bigint[] := coalesce(p_ids, ARRAY(SELECT c.task_id FROM fronta.pending_cancels c WHERE c.xid = v_xid));
+    v_changed bigint[];
+    v_types text[];
+    v_states text[];
+    v_workflows text[];
+    v_runs bigint[];
+    v_keys text[];
+    v_woken text[];
+BEGIN
+    IF cardinality(v_ids) = 0 AND cardinality(p_asked) = 0 THEN
+        RETURN;
+    END IF;
+    SET CONSTRAINTS ALL IMMEDIATE;
+    PERFORM set_config('idle_in_transaction_session_timeout', p_hold_ms::text, true);
+    PERFORM 1 FROM fronta.tasks t WHERE t.id = ANY(v_ids || p_asked) ORDER BY t.id FOR UPDATE OF t;
+    RETURN QUERY SELECT q.id, NULL::text, NULL::text, NULL::text, NULL::text, NULL::bigint, true
+        FROM unnest(p_asked, p_tokens) q(id, token)
+        WHERE NOT EXISTS (SELECT 1 FROM fronta.tasks t WHERE t.id = q.id AND t.token = q.token);
+    WITH applied AS (
+        UPDATE fronta.tasks t SET cancel_requested_at = coalesce(t.cancel_requested_at, clock_timestamp()),
+            state = CASE WHEN t.state = 'queued' THEN 'cancelled' ELSE t.state END,
+            reason = CASE WHEN t.state = 'queued' THEN 'cancelled' ELSE t.reason END,
+            finished_at = CASE WHEN t.state = 'queued' THEN clock_timestamp() ELSE t.finished_at END
+        WHERE t.id = ANY(v_ids) AND t.state IN ('queued', 'running')
+        RETURNING t.id, t.type, t.state, t.attempt, t.reason, t.run_id, t.workflow, t.limit_key
+    ), published AS ({published} WHERE a.state = 'cancelled'), told AS ({told})
+    SELECT array_agg(a.id), array_agg(a.type), array_agg(a.state), array_agg(a.workflow), array_agg(a.run_id),
+        array_agg(a.limit_key)
+    INTO v_changed, v_types, v_states, v_workflows, v_runs, v_keys FROM applied a;
+    SELECT coalesce(array_agg(u.limit_name) FILTER (WHERE u.held IS NULL), '{}') INTO v_woken
+    FROM fronta.unpark(ARRAY(SELECT x.type FROM unnest(v_types, v_states) x(type, state) WHERE x.state = 'cancelled'),
+        ARRAY(SELECT x.key FROM unnest(v_keys, v_states) x(key, state) WHERE x.state = 'cancelled'), true) u;
+    RETURN QUERY SELECT x.id, x.type, x.state, CASE WHEN ty.limit_name = ANY(v_woken) THEN ty.limit_name END,
+        CASE WHEN x.state = 'cancelled' THEN x.workflow END, x.run_id, false
+    FROM unnest(v_changed, v_types, v_states, v_workflows, v_runs) x(id, type, state, workflow, run_id)
+        LEFT JOIN fronta.task_types ty ON ty.name = x.type;
+    -- A statement of its own: it sees the events that completions committed while this one waited for their tasks.
+    DELETE FROM fronta.run_events e USING fronta.runs r
+    WHERE r.id = ANY(ARRAY(SELECT t.run_id FROM fronta.tasks t WHERE t.id = ANY(v_ids)))
+        AND r.cancelled_at IS NOT NULL AND e.workflow = r.workflow AND e.run_id = r.id;
+    DELETE FROM fronta.pending_cancels c WHERE c.xid = v_xid;
 END;
 $fronta$;
 
@@ -193,6 +239,8 @@ BEGIN
             SELECT applied.state INTO outcome FROM applied;
             outcome := coalesce(outcome, 'missing');  -- purged in this moment
             DELETE FROM fronta.run_events e WHERE e.task_id = p_task;
+            -- An earlier cancel in this transaction was for the attempt before.
+            DELETE FROM fronta.pending_cancels c WHERE c.xid = pg_current_xact_id() AND c.task_id = p_task;
             UPDATE fronta.runs r SET failures = 0, error = NULL, not_before = NULL
                 WHERE r.id = p_run AND r.failures > 0 AND NOT EXISTS (SELECT 1 FROM fronta.run_events e
                     WHERE e.workflow = p_workflow AND e.run_id = p_run);
