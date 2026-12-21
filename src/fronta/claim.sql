@@ -121,8 +121,7 @@ BEGIN
             -- Many can be held by other workers. By ctid, a try costs half of the time of an index.
             SELECT t.*, look.place, (SELECT ty.limit_name FROM fronta.task_types ty WHERE ty.name = t.type) AS limit_name
             FROM unnest(v_look.ids, v_look.tids) WITH ORDINALITY look(id, tid, place) CROSS JOIN LATERAL (
-                -- The JSON that the worker gets: the stored size can be compressed.
-                SELECT t.id, t.type, t.limit_key, octet_length(t.input::text) AS bytes FROM fronta.tasks t
+                SELECT t.id, t.type, t.limit_key, t.input FROM fronta.tasks t
                 WHERE t.ctid = look.tid AND t.id = look.id AND t.state = 'queued' AND NOT t.parked AND t.run_at <= now()
                 FOR UPDATE SKIP LOCKED
             ) t LIMIT v_want  -- it stops the locks too
@@ -168,8 +167,11 @@ BEGIN
                     CONTINUE;
                 END IF;
             END IF;
-            EXIT admission WHEN cardinality(v_ids) > 0 AND v_bytes + v_c.bytes > 524288;
-            v_bytes := v_bytes + v_c.bytes;
+            -- The JSON that the worker gets, not the stored size, which can be compressed. Only for a task
+            -- that it takes: the text of a large input costs time.
+            n := octet_length(v_c.input::text);
+            EXIT admission WHEN cardinality(v_ids) > 0 AND v_bytes + n > 524288;
+            v_bytes := v_bytes + n;
             v_ids := v_ids || v_c.id;
             IF i IS NOT NULL THEN
                 v_taken[i] := v_taken[i] + 1;
