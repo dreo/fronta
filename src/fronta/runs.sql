@@ -153,13 +153,13 @@ LANGUAGE sql VOLATILE SET enable_seqscan = off AS $fronta$
 $fronta$;
 
 -- Applies the cancels of a transaction as its last statement before the commit: the recorded ones, or `p_ids`. It
--- locks them, and the tasks that `decide_start` was asked about, in the order of the ids like completions, and reads
--- them again after the wait. Only the open ones: a task that has ended stays, also if a transaction retries it now,
--- and this one does not wait for it. A queued task ends: its key is free, its run gets the event, and the next parked task of
--- its limit key comes back with the check of the limit. A running one gets a request; an ended one stays. So a cancel
--- wins over the answers that follow it. Deferred constraints of the application are checked first, and a client that
--- stops after this statement keeps the rows for at most `p_hold_ms`. Returns the tasks that it changed, with their
--- limit if tasks came back under it, and the questions whose attempt is not valid any more (`stale`).
+-- locks the open ones, and the tasks that `decide_start` was asked about, in the order of the ids like completions,
+-- and reads them again after the wait. A queued task ends: its key is free, its run gets the event, and the next
+-- parked task of its limit key comes back with the check of the limit. A running one gets a request. An ended one
+-- stays, also if a transaction retries it now: this one does not wait for it. So a cancel wins over the answers that
+-- follow it. Deferred constraints of the application are checked first, and a client that stops after this
+-- statement keeps the rows for at most `p_hold_ms`. Returns the tasks that it changed, with their limit if tasks
+-- came back under it, and the questions whose attempt is not valid any more (`stale`).
 CREATE OR REPLACE FUNCTION fronta.apply_cancels(p_ids bigint[], p_asked bigint[], p_tokens uuid[], p_hold_ms integer)
 RETURNS TABLE (id bigint, type text, state text, limit_name text, workflow text, run_id bigint, stale boolean)
 LANGUAGE plpgsql VOLATILE SET enable_seqscan = off AS $fronta$

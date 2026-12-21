@@ -42,6 +42,7 @@ _NEXT = sql.SQL("SELECT {columns} FROM fronta.next_run(%(workflow)s, %(after)s)"
 )
 _LIST = sql.SQL("SELECT {columns} FROM fronta.runs {where} ORDER BY id DESC LIMIT %(limit)s")
 _BIGINT = range(-(2**63), 2**63)
+_NO_COMMIT = (TransactionStatus.IDLE, TransactionStatus.INERROR, TransactionStatus.UNKNOWN)
 _PENDING = "SELECT task_id FROM fronta.pending_cancels WHERE xid = pg_current_xact_id_if_assigned()"
 _CANCELLING = f"""
 SELECT t.id FROM fronta.tasks t
@@ -158,6 +159,8 @@ class PostgresRuns:
     async def apply_cancels(
         self, conn: Conn, ids: list[int] | None, asked: list[tuple[int, UUID]]
     ) -> tuple[list[Applied], set[int]]:
+        if ids is None and conn.info.transaction_status in _NO_COMMIT:
+            return [], set()  # nothing of the transaction can commit, and the commit says why
         hold_ms = max(1, math.ceil(self.settings.statement_timeout_s * 1000))
         ids = None if ids is None else [i for i in ids if i in _BIGINT]  # no other id exists
         params = (ids, [i for i, _ in asked], [t for _, t in asked], hold_ms)
