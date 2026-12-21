@@ -112,35 +112,13 @@ RETURNS TABLE (limit_name text, returned bigint, held text) LANGUAGE sql VOLATIL
 $fronta$;
 
 -- Attempts of limited types have ended: returns the next tasks of their keys, and names the limits under
--- which a waiting task can start now, and the keys whose next task another transaction held. `p_unstarted`
--- has the time of the claim for each attempt that never started, else NULL: those give their tokens back.
---
--- A token is worth one interval of the rate. In the time since the claim, the bucket would perhaps have
--- been full without this token, and then it would have lost that time: so `k` tokens give `k` intervals
--- minus this time. Full intervals would permit more starts than the rate. After `set_limit`, the token
--- had another worth, and after the type got another limit, it came from another one: it gives nothing back.
-CREATE OR REPLACE FUNCTION fronta.after_stop(p_types text[], p_keys text[], p_unstarted timestamptz[],
-    OUT woken text[], OUT held text[])
+-- which a waiting task can start now, and the keys whose next task another transaction held. A claim keeps
+-- its token of the rate, also if the handler never started.
+CREATE OR REPLACE FUNCTION fronta.after_stop(p_types text[], p_keys text[], OUT woken text[], OUT held text[])
 LANGUAGE plpgsql VOLATILE AS $fronta$
 DECLARE
     v_returned text[];
 BEGIN
-    IF num_nonnulls(VARIADIC p_unstarted) > 0 THEN
-        -- In the order of the names, or two batches could wait for each other.
-        PERFORM 1 FROM fronta.limits l WHERE l.rate IS NOT NULL AND l.name = ANY(ARRAY(
-            SELECT ty.limit_name FROM fronta.task_types ty WHERE ty.name = ANY(p_types))) ORDER BY l.name FOR UPDATE;
-        UPDATE fronta.limits l SET empty_at = l.empty_at - make_interval(secs => x.back)
-        FROM (
-            SELECT l.name, max(u.k * l.per_s / l.rate - extract(epoch FROM clock_timestamp() - u.claimed_at)) AS back
-            FROM (
-                SELECT ty.limit_name, u.claimed_at,
-                    row_number() OVER (PARTITION BY ty.limit_name ORDER BY u.claimed_at DESC) AS k
-                FROM unnest(p_types, p_unstarted) u(type, claimed_at)
-                    JOIN fronta.task_types ty ON ty.name = u.type AND ty.limit_changed_at < u.claimed_at
-            ) u JOIN fronta.limits l ON l.name = u.limit_name AND l.updated_at < u.claimed_at
-            GROUP BY l.name
-        ) x WHERE l.name = x.name AND x.back > 0;
-    END IF;
     SELECT coalesce(array_agg(u.limit_name) FILTER (WHERE u.held IS NULL), '{}'),
         coalesce(array_agg(u.held) FILTER (WHERE u.held IS NOT NULL), '{}')
     INTO v_returned, held FROM fronta.unpark(p_types, p_keys, false) u;
@@ -210,20 +188,17 @@ BEGIN
     IF EXISTS (SELECT 1 FROM jsonb_to_recordset(p_types) t(name text, seen text)
         LEFT JOIN fronta.task_types ty ON ty.name = t.name WHERE ty.fingerprint IS DISTINCT FROM t.seen)
     THEN RETURN false; END IF;
-    -- `limit_changed_at` is later than all claims that saw the type with another limit, see after_stop().
     INSERT INTO fronta.task_types AS ty (name, executor, input_schema, output_schema, tags, limit_name, paused,
-        fingerprint, updated_at, limit_changed_at)
+        fingerprint, updated_at)
     SELECT t.name, t.executor, t.input_schema, t.output_schema, t.tags, t.limit_name,
-        fronta.is_paused(t.name, t.tags), t.fingerprint, clock_timestamp(), clock_timestamp()
+        fronta.is_paused(t.name, t.tags), t.fingerprint, clock_timestamp()
     FROM jsonb_to_recordset(p_types) t(name text, executor text, input_schema jsonb, output_schema jsonb,
         tags text[], limit_name text, fingerprint text, seen text)
     WHERE t.fingerprint IS DISTINCT FROM t.seen
     ON CONFLICT (name) DO UPDATE SET
         executor = EXCLUDED.executor, input_schema = EXCLUDED.input_schema,
         output_schema = EXCLUDED.output_schema, tags = EXCLUDED.tags, limit_name = EXCLUDED.limit_name,
-        paused = EXCLUDED.paused, fingerprint = EXCLUDED.fingerprint, updated_at = EXCLUDED.updated_at,
-        limit_changed_at = CASE WHEN ty.limit_name IS DISTINCT FROM EXCLUDED.limit_name
-            THEN EXCLUDED.limit_changed_at ELSE ty.limit_changed_at END;
+        paused = EXCLUDED.paused, fingerprint = EXCLUDED.fingerprint, updated_at = EXCLUDED.updated_at;
     RETURN true;
 END;
 $fronta$;

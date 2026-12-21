@@ -307,9 +307,10 @@ await client.set_limit(
 - Call it from a deployment script, or use `fronta limit set website --rate 50 --per 1 --burst 5 --running 10
   --running-per-key 3`. At each start of the application it would overwrite what an operator has changed.
 - A change is exact from the return of the call. It stops no running tasks.
-- **Limits count claims.** `rate` also counts retries, and a handler begins some milliseconds after its claim.
-  So a service can see a few calls more than the rate permits: at 300 per second up to 8, at 50 at most one. If
-  it counts strictly, use a lower rate. `running` counts leases: a worker that stalled for longer than its
+- **Limits count claims.** Each claim uses one start of the `rate`, also a retry, and also a claim whose task then
+  waits or stops in [`decide_start`](#decide_start) or goes back before its start (a pause, a shutdown). A handler
+  begins some milliseconds after its claim. So a service can see a few calls more than the rate permits: at 300 per
+  second up to 8, at 50 at most one. If it counts strictly, use a lower rate. `running` counts leases: a worker that stalled for longer than its
   lease can still run a task that is not counted.
 - One worker at a time claims tasks of a limit, up to 256 in one claim. To start many short tasks under one
   limit, use few workers with a high `FRONTA_CONCURRENCY`.
@@ -584,7 +585,8 @@ class Budget:
 
 - None starts the task. `RunAt(time)` puts it back until this time (a `datetime` with a time zone), and then the
   question comes again. `Stop(text)` ends it as `cancelled` with the reason `stopped`, and `on_events` gets an event
-  with the text in `error`. Waiting and stopping use no attempt and nothing of a `rate`, unless the limit of the type changed meanwhile.
+  with the text in `error`. Waiting and stopping use no attempt, but the claim before the question used one start of
+  a `rate`: a task that waits often uses up the rate of the others.
 - `task` is the row, as from `get_task`. The method can change `run.state`, enqueue and cancel, with the rules of
   `on_events`.
 - **It can be asked more than once for one start**, for example if the worker dies after the answer, or if somebody

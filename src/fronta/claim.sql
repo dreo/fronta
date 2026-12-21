@@ -190,7 +190,7 @@ BEGIN
         END IF;
     END LOOP;
 
-    v_now := clock_timestamp();  -- one time for bucket and tasks, see after_stop()
+    v_now := clock_timestamp();  -- one time for bucket and tasks
     IF cardinality(v_limits) > 0 THEN
         UPDATE fronta.limits l SET empty_at = make_interval(secs => x.n * l.per_s / l.rate)
             + greatest(l.empty_at, v_now - make_interval(secs => l.burst * l.per_s / l.rate))

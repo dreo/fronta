@@ -811,11 +811,10 @@ def _is_paused(db: sqlite3.Connection, task_type: str, tags: Iterable[str]) -> b
 
 def _publish(db: sqlite3.Connection, spec: TaskTypeSpec) -> Published:
     before = db.execute(
-        "SELECT fingerprint, limit_name, limit_changed_at FROM fronta_task_types WHERE name = ?",
-        (spec.name,),
+        "SELECT fingerprint, limit_name FROM fronta_task_types WHERE name = ?", (spec.name,)
     ).fetchone()
-    moved, now = before is not None and before[1] != spec.limit_name, time.time()
-    columns = (*_TASK_TYPE_COLUMNS, "limit_changed_at")
+    moved = before is not None and before[1] != spec.limit_name
+    columns = _TASK_TYPE_COLUMNS
     values = {
         "name": spec.name,
         "executor": spec.executor,
@@ -825,8 +824,7 @@ def _publish(db: sqlite3.Connection, spec: TaskTypeSpec) -> Published:
         "limit_name": spec.limit_name,
         "paused": _is_paused(db, spec.name, spec.tags),
         "fingerprint": spec.fingerprint,
-        "updated_at": now,
-        "limit_changed_at": now if before is None or moved else before[2],
+        "updated_at": time.time(),
     }
     if before is None or before[0] != spec.fingerprint:
         db.execute(

@@ -382,7 +382,7 @@ class Slow(Gate):
 async def test_a_pause_while_it_decides_comes_before_the_start(client, run_worker, what):
     """The task started after `pause` had returned."""
     await client.set_limit(
-        "service", rate=1, per=timedelta(hours=1), burst=1, running=1, running_per_key=1
+        "service", rate=2, per=timedelta(hours=1), burst=2, running=1, running_per_key=1
     )
     gate = Slow()
     async with run_worker(Worker(client, [limited_task], workflows=[gate])):
@@ -406,10 +406,10 @@ async def test_a_pause_while_it_decides_comes_before_the_start(client, run_worke
         resumed = time.monotonic()
         await client.resume(**what)
         await ended(client, [first])
-        assert time.monotonic() - resumed < 1  # its place, its slots and its token were free
+        assert time.monotonic() - resumed < 1  # its place and its slots were free
     assert STARTED == [(0, 1)]
     assert gate.asked == [(0, 0), (0, 0)]
-    assert (await client.get_task(second)).waiting is Waiting.RATE_LIMIT
+    assert (await client.get_task(second)).waiting is Waiting.RATE_LIMIT  # two claims, two tokens
 
 
 async def test_a_cancel_after_a_pause_while_it_decides(client, run_worker):
@@ -707,26 +707,22 @@ async def test_parked_tasks_of_a_missing_class_do_not_hold_up_their_key(client, 
     assert {(await client.get_task(i)).state for i in lost} == {State.QUEUED}
 
 
-async def test_a_held_back_task_gives_its_token_back(client, run_worker):
+async def test_a_held_back_task_uses_its_start_of_the_rate_and_no_attempt(client, run_worker):
     await client.set_limit("service", rate=3, per=timedelta(hours=1), burst=3)
-    gate = Gate({n: [later(0.5)] for n in range(3)} | {3: [Stop("no")]})
+    gate = Gate({0: [later(0.1)], 1: [Stop("no")]})
     async with client.run(gate, "a") as run:
-        ids = [await run.enqueue(limited_task, Job(n=n), priority=-n) for n in range(6)]
+        ids = [await run.enqueue(limited_task, Job(n=n), priority=-n) for n in range(4)]
     async with run_worker(Worker(client, [limited_task], workflows=[gate])):
-
-        async def three() -> bool:
-            return len(STARTED) == 3
-
-        await wait_until(three)
+        await wait_until(lambda: asyncio.sleep(0, len(gate.asked) == 3))
         await asyncio.sleep(0.5)
-    assert len(STARTED) == 3
+    assert (STARTED, gate.asked) == ([(2, 1)], [(0, 0), (1, 0), (2, 0)])
     left = [await client.get_task(i) for i in ids]
-    states = sorted(r.state.value for r in left)
-    assert states in (
-        ["cancelled", "queued", "queued", "succeeded", "succeeded", "succeeded"],
-        ["queued", "queued", "queued", "succeeded", "succeeded", "succeeded"],  # nobody asked
-    )
-    assert {r.waiting for r in left if r.state == "queued"} == {"rate_limit"}
+    assert [(r.state, r.attempt, r.waiting) for r in left] == [
+        (State.QUEUED, 0, Waiting.RATE_LIMIT),
+        (State.CANCELLED, 0, None),
+        (State.SUCCEEDED, 1, None),
+        (State.QUEUED, 0, Waiting.RATE_LIMIT),
+    ]
 
 
 async def test_feeds_hear_of_a_start_and_not_of_a_claim(client, run_worker):

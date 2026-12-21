@@ -3,8 +3,7 @@
 -- has a token; a condition on the state would make the planner read the index of running tasks with
 -- all its dead entries. The lock of `locked` skips the rows of other transactions, see PostgresStore.complete().
 WITH outcomes AS ({outcomes}), locked AS (
-    SELECT t.id, c.token, c.kind, c.reason, c.data, c.run_at, t.started_at IS NULL AS undecided,
-        CASE WHEN c.kind IN ('release', 'stop', 'postpone') THEN coalesce(t.claimed_at, t.started_at) END AS unstarted, CASE
+    SELECT t.id, c.token, c.kind, c.reason, c.data, c.run_at, t.started_at IS NULL AS undecided, CASE
         WHEN c.kind = 'succeed' THEN 'succeeded'
         WHEN c.reason IN ('non_retryable', 'invalid_input', 'invalid_result') THEN 'failed'
         WHEN t.cancel_requested_at IS NOT NULL OR c.kind = 'stop' THEN 'cancelled'
@@ -35,16 +34,15 @@ UPDATE fronta.tasks t SET
     finished_at = CASE WHEN c.state <> 'queued' THEN clock_timestamp() END,
     token = NULL, lease_until = NULL
 FROM locked c WHERE t.id = c.id AND t.token = c.token
-RETURNING t.id, t.type, t.limit_key, t.state, t.attempt, t.reason, t.workflow, t.run_id, c.unstarted, c.undecided
+RETURNING t.id, t.type, t.limit_key, t.state, t.attempt, t.reason, t.workflow, t.run_id, c.undecided
 -- Feeds have not heard of a claim without a start.
 ), published AS ({published} WHERE NOT (a.undecided AND a.state = 'queued')), told AS ({told}), limited AS MATERIALIZED (
-    SELECT a.id, a.type, a.limit_key, a.unstarted, ty.limit_name
+    SELECT a.id, a.type, a.limit_key, ty.limit_name
     FROM applied a JOIN fronta.task_types ty ON ty.name = a.type WHERE ty.limit_name IS NOT NULL
 ), woken AS MATERIALIZED (
     SELECT w.woken, w.held FROM (
-        SELECT array_agg(type) AS types, array_agg(limit_key) AS keys, array_agg(unstarted) AS unstarted
-        FROM limited HAVING count(*) > 0
-    ) x CROSS JOIN LATERAL fronta.after_stop(x.types, x.keys, x.unstarted) w
+        SELECT array_agg(type) AS types, array_agg(limit_key) AS keys FROM limited HAVING count(*) > 0
+    ) x CROSS JOIN LATERAL fronta.after_stop(x.types, x.keys) w
 )
 -- With the limit of the task, if waiting tasks can start under it now, the workflow that has news, and the key of
 -- the task, if another transaction held its next task.
