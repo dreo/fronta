@@ -88,6 +88,7 @@ async def test_a_renewal_does_not_wait_for_a_locked_row(client, conn, dsn):
 async def test_a_completion_settles_the_row_of_a_renewal_after_its_commit(
     client, conn, dsn, operation
 ):
+    """It waits for the row, in the order of the ids, and loses no result."""
     await client.store.publish_types(conn, [sleep_task.spec])
     for _ in range(2):
         await client.store.enqueue(conn, NewTask("sleep", "{}"))
@@ -99,30 +100,19 @@ async def test_a_completion_settles_the_row_of_a_renewal_after_its_commit(
         ).tasks,
         key=lambda row: row.id,
     )
-    low, high = rows
     async with await psycopg.AsyncConnection.connect(dsn) as holder:
-        # The renewal holds low until its commit, with a new row version. The write does not wait
-        # for it: it settles high now, and low after the commit.
-        lease = (low.id, CLAIM_TOKEN)
+        # The renewal holds the first row until its commit, with a new row version.
+        lease = (rows[0].id, CLAIM_TOKEN)
         assert await client.store.renew(holder, [lease], 30) == {lease: False}
         write = asyncio.create_task(
             client.store.complete(conn, [completion(r, "succeed", "null") for r in rows[::-1]])
             if operation == "complete"
             else client.store.release_claim(conn, CLAIM_TOKEN)
         )
-        try:
-
-            async def high_settled():
-                row = await (
-                    await holder.execute("SELECT token FROM fronta.tasks WHERE id = %s", (high.id,))
-                ).fetchone()
-                return row[0] is None
-
-            await wait_until(high_settled)
-            assert not write.done()
-        finally:
-            await holder.commit()
-            await asyncio.wait_for(write, 5)
+        await asyncio.sleep(0.2)
+        assert not write.done()
+        await holder.commit()
+        assert len(await asyncio.wait_for(write, 5)) == 2
     expected = State.SUCCEEDED if operation == "complete" else State.QUEUED
     for row in rows:
         assert (await client.get_task(row.id)).state is expected

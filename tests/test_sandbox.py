@@ -32,6 +32,7 @@ from fronta.model import NewTask
 from tests.conftest import (
     FAST,
     own_sandboxes,
+    request_cancel,
     spawn_worker,
     wait_until,
     worker_env,
@@ -270,7 +271,7 @@ async def test_term_ignoring_tree_is_killed_on_cancel_and_the_task_is_cancelled(
         task_id = await client.store.enqueue(conn, _new_task(stubborn, In()))
         await wait_until(lambda: _state(client, task_id, State.RUNNING))
         await wait_until(lambda: _marked(task_id), timeout=10)
-        assert await client.store.request_cancel(conn, task_id) is State.RUNNING
+        assert await request_cancel(client, conn, task_id) is State.RUNNING
         await wait_until(lambda: _state(client, task_id, State.CANCELLED), timeout=30)
     assert not own_sandboxes(task_id)
 
@@ -321,7 +322,7 @@ async def test_cooperative_process_gets_sigterm_and_exits_in_time(
         await wait_until(lambda: _marked(task_id), timeout=10)
         with threads():
             started = time.monotonic()
-            await client.store.request_cancel(conn, task_id)
+            await request_cancel(client, conn, task_id)
             await wait_until(lambda: _state(client, task_id, State.CANCELLED), timeout=10)
         assert time.monotonic() - started < settings.grace_s  # cooperative: no kill needed
     assert not own_sandboxes(task_id)
@@ -421,7 +422,7 @@ async def test_a_failing_graceful_stop_still_ends_in_a_verified_kill(
         task_id = await client.store.enqueue(conn, _new_task(stubborn, In()))
         await wait_until(lambda: _state(client, task_id, State.RUNNING))
         await wait_until(lambda: _marked(task_id), timeout=10)
-        assert await client.store.request_cancel(conn, task_id) is State.RUNNING
+        assert await request_cancel(client, conn, task_id) is State.RUNNING
         await wait_until(lambda: _state(client, task_id, State.CANCELLED), timeout=30)
         assert own_sandboxes(task_id) == []
     assert own_sandboxes() == []

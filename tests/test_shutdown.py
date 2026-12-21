@@ -16,7 +16,7 @@ from fronta import Reason, Sandbox, State, Worker, process_task, sandbox, task
 from fronta import worker as worker_module
 from fronta.model import NewTask
 from fronta.worker import EXIT_FATAL, EXIT_NOT_STORED
-from tests.conftest import own_sandboxes, wait_until
+from tests.conftest import own_sandboxes, request_cancel, wait_until
 from tests.workers import In, blocker_task, long_proc, sleep_task, stubborn_task
 
 requires_linux = pytest.mark.skipif(
@@ -490,7 +490,7 @@ async def test_process_batch_settles_sandboxes_before_acknowledging_outcomes(
 
     async with run_worker(Worker(client, [definition])):
         await wait_until(started)
-        await client.store.request_cancel(conn, ids[0])
+        await request_cancel(client, conn, ids[0])
         await wait_until(terminal, timeout=30)
     assert Counter(c.reason for c in written) == {None: 11, Reason.CANCELLED: 1}
     assert (await client.get_task(ids[0])).state is State.CANCELLED

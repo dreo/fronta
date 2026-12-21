@@ -211,9 +211,8 @@ class Store[TxT](Protocol):
         the run is closed. This never waits for the lock of the run. The same is true for `reap`
         and `apply_cancels`.
 
-        Outside a transaction, it waits for no task that another transaction holds: it settles the
-        others, and the held ones after its commit. The same is true for `mark_started` and
-        `release_claim`.
+        It waits for rows in the order of the ids, as `mark_started`, `release_claim` and
+        `apply_cancels` do. Only these short statements of Fronta hold task rows.
 
         A value that the database refuses fails only its own task, without a retry.
         """

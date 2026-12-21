@@ -212,9 +212,9 @@ $fronta$;
 
 -- Starts claimed tasks that waited for `decide_start`, and returns their ids. The others have lost their lease,
 -- are cancelled, their type was paused in the meantime, or another transaction holds them: see
--- PostgresStore.mark_started(). First the rows, without a wait: whoever waits with the lock of the claims keeps
--- out a pause, and so all claims, and whoever waits with rows can be part of a deadlock. The lock is a statement
--- of its own, so the next one sees a pause that has just returned.
+-- PostgresStore.mark_started(). First the rows, in the order of the ids: whoever waits with the lock of the claims
+-- keeps out a pause, and so all claims. Only short statements of Fronta hold them. The lock is a statement of its
+-- own, so the next one sees a pause that has just returned.
 CREATE OR REPLACE FUNCTION fronta.mark_started(p_ids bigint[], p_tokens uuid[], p_lease double precision)
 RETURNS SETOF bigint LANGUAGE plpgsql VOLATILE AS $fronta$
 DECLARE
@@ -222,7 +222,7 @@ DECLARE
 BEGIN
     v_locked := ARRAY(SELECT t.id FROM fronta.tasks t JOIN unnest(p_ids, p_tokens) r(id, token) ON t.id = r.id
         WHERE t.token = r.token AND t.started_at IS NULL AND t.cancel_requested_at IS NULL
-        FOR UPDATE OF t SKIP LOCKED);
+        ORDER BY t.id FOR UPDATE OF t);
     PERFORM pg_advisory_xact_lock_shared(hashtextextended('fronta.claim', 0));
     RETURN QUERY WITH applied AS (
         UPDATE fronta.tasks t SET attempt = t.attempt + 1, started_at = clock_timestamp(),

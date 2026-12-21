@@ -1,7 +1,8 @@
 -- Ends attempts: the table of stops in REFERENCE.md ("Lifecycle") is the CASE of `locked`.
 -- Each row is fenced on its own, so a stale token cannot prevent other outcomes. Only a running task
 -- has a token; a condition on the state would make the planner read the index of running tasks with
--- all its dead entries. The lock of `locked` skips the rows of other transactions, see PostgresStore.complete().
+-- all its dead entries. `locked` waits for rows in the order of the ids, like every statement that locks tasks
+-- and waits: only short statements of Fronta hold them.
 WITH outcomes AS ({outcomes}), locked AS (
     SELECT t.id, c.token, c.kind, c.reason, c.data, c.run_at, t.started_at IS NULL AS undecided,
         CASE WHEN c.kind IN ('release', 'stop', 'postpone') THEN coalesce(t.claimed_at, t.started_at) END AS unstarted, CASE
@@ -12,7 +13,7 @@ WITH outcomes AS ({outcomes}), locked AS (
         ELSE 'failed' END AS state
     FROM fronta.tasks t JOIN outcomes c ON t.id = c.id
     WHERE t.token = c.token
-    ORDER BY t.id {lock}
+    ORDER BY t.id FOR UPDATE OF t
 ), applied AS (
 UPDATE fronta.tasks t SET
     state = c.state,
