@@ -174,6 +174,8 @@ class PostgresRuns:
         finished_at: datetime | None,
         delay_s: float,
     ) -> str | None:
+        if task_id not in _BIGINT:
+            return retried(run, task_id, "missing", None)
         async with conn.cursor(row_factory=tuple_row) as cur:
             try:
                 await cur.execute(

@@ -483,7 +483,7 @@ class SqliteRuns:
         finished_at: datetime | None,
         delay_s: float,
     ) -> str | None:
-        values = {"id": task_id, "run": run.id}
+        values = {"id": row_id(task_id), "run": run.id}
         # Bytes: the application can have its own type for a text.
         rows = await tx.rows(
             """
