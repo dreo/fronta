@@ -85,8 +85,8 @@ class Reason(StrEnum):
     INVALID_RESULT = "invalid_result"
     TIMEOUT = "timeout"
     SHUTDOWN = "shutdown"
-    """The worker stopped at a shutdown, for example at a deploy. The task is queued again at once
-    and gets its attempt back: a shutdown is no fault of the task."""
+    """Its worker stopped the attempt at a shutdown, for example at a deploy. The task is queued
+    again at once and gets its attempt back: a shutdown is no fault of the task."""
     WORKER_LOST = "worker_lost"
     """The lease ended without an outcome. Nobody can know if the handler ran: perhaps it did."""
     CANCELLED = "cancelled"
