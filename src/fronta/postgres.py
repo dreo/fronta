@@ -74,7 +74,7 @@ type Conn = psycopg.AsyncConnection[Any]
 """Any connection. SQL that runs on a caller's connection must set its own row factory; Fronta's
 own connections return tuples."""
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 """Raise it with every change of the tables or functions. Clients require exactly it."""
 
 _OTHER_SCHEMA = (

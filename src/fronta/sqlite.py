@@ -75,7 +75,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 """The number of `fronta.postgres.SCHEMA_VERSION`: a release has one."""
 
 _LISTEN_RETRY_S = 1.0
