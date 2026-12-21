@@ -1,6 +1,6 @@
--- Starts due tasks, best one first. It never waits for another worker: SKIP LOCKED everywhere. Only a change
--- of a type, a pause or a limit comes first (see `stop_claims`).
--- A last row without values says that the claim left something out for now: look again soon.
+-- Starts due tasks, best one first, and returns their ids. It never waits for another worker: SKIP LOCKED
+-- everywhere. Only a change of a type, a pause or a limit comes first (see `stop_claims`).
+-- A last NULL says that the claim left something out for now: look again soon.
 --
 -- A claim locks the limits under which it starts tasks, so its counts are exact. VOLATILE gives each
 -- statement a fresh READ COMMITTED snapshot, which sees what the last holder of a lock did.
@@ -13,7 +13,7 @@
 CREATE OR REPLACE FUNCTION fronta.claim(
     p_types text[], p_workflows text[], p_worker text, p_lease double precision, p_deadline double precision,
     p_count integer, p_token uuid
-) RETURNS SETOF fronta.tasks
+) RETURNS SETOF bigint
 LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, fronta SET plan_cache_mode = force_generic_plan
     SET jit = off
 AS $fronta$
@@ -121,7 +121,8 @@ BEGIN
             -- Many can be held by other workers. By ctid, a try costs half of the time of an index.
             SELECT t.*, look.place, (SELECT ty.limit_name FROM fronta.task_types ty WHERE ty.name = t.type) AS limit_name
             FROM unnest(v_look.ids, v_look.tids) WITH ORDINALITY look(id, tid, place) CROSS JOIN LATERAL (
-                SELECT t.id, t.type, t.limit_key, pg_column_size(t.input) AS bytes FROM fronta.tasks t
+                -- The JSON that the worker gets: the stored size can be compressed.
+                SELECT t.id, t.type, t.limit_key, octet_length(t.input::text) AS bytes FROM fronta.tasks t
                 WHERE t.ctid = look.tid AND t.id = look.id AND t.state = 'queued' AND NOT t.parked AND t.run_at <= now()
                 FOR UPDATE SKIP LOCKED
             ) t LIMIT v_want  -- it stops the locks too
@@ -201,11 +202,11 @@ BEGIN
             token = p_token, lease_until = v_now + make_interval(secs => p_lease),
             claimed_at = CASE WHEN t.gate <> '' THEN v_now END,
             started_at = CASE WHEN t.gate = '' THEN v_now END, worker = p_worker, progress = NULL
-        WHERE t.id = ANY(v_ids) RETURNING t.*
+        WHERE t.id = ANY(v_ids) RETURNING t.id, t.type, t.state, t.attempt, t.reason, t.gate
     ), published AS ({published} WHERE a.gate = '')
-    SELECT applied.* FROM applied ORDER BY array_position(v_ids, applied.id);
+    SELECT applied.id FROM applied ORDER BY array_position(v_ids, applied.id);
     IF cardinality(v_ids) < v_cap AND v_again THEN
-        RETURN NEXT NULL::fronta.tasks;
+        RETURN NEXT NULL;
     END IF;
 END;
 $fronta$;

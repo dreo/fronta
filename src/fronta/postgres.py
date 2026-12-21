@@ -39,7 +39,6 @@ from fronta.errors import (
 )
 from fronta.hints import CHANNEL, FEED_CHANNEL, Hints, parse
 from fronta.model import (
-    KIB,
     MIB,
     Applied,
     Claim,
@@ -86,12 +85,6 @@ _OTHER_SCHEMA = (
 
 _CLAIM_DEADLINE_S = 1.0
 """Then a claim returns what it has and asks for another look."""
-_ANSWER_BYTES = 64 * KIB
-"""Nothing starts while a pause, a limit or a deployment waits for the lock of the claims, and each
-holder keeps it until the server has sent the answer. If the answer does not fit into the buffers of
-the connection (200 KB in a Unix socket) and nobody reads it, because the process is stopped or a
-handler blocks the event loop, that has no end. So what can be larger is read in a statement of its
-own, without the lock."""
 _START_IDS = 1_000
 """Tasks in one answer of `mark_started`."""
 _HELD_PAUSE_S = 0.01
@@ -214,15 +207,14 @@ FROM new LEFT JOIN applied a ON a.id = new.id ORDER BY new.n
 """).format(published=sql.SQL(_PUBLISHED))
 _NEW_IDS = "SELECT nextval('fronta.tasks_id_seq') FROM generate_series(1, %s)"
 
-# Whole rows, or only their ids if they are too large together.
-_CLAIM = sql.SQL("""
-SELECT t.id, whole.* FROM (
-    SELECT c.*, sum(CASE WHEN pg_column_size(c) > {most} THEN {most} + 1
-        ELSE octet_length(record_send(c)) END) OVER () <= {most} AS small
-    FROM fronta.claim(%(types)s::text[], %(workflows)s::text[], %(worker)s::text,
-        %(lease_s)s::float8, %(deadline_s)s::float8, %(count)s::integer, %(token)s::uuid) c
-) t LEFT JOIN LATERAL (SELECT {cols}) whole ON t.small
-""").format(cols=_columns(_TASK_COLUMNS[1:], "t."), most=_ANSWER_BYTES)
+# Only ids: nothing starts while a pause, a limit or a deployment waits for the lock of the
+# claims, and each holder keeps it until the server has sent the answer. An answer that does not
+# fit into the buffers of the connection, while nobody reads it (a stopped process, a blocked
+# event loop), would hold it for ever. The rows come in a statement of their own, without the lock.
+_CLAIM = """
+SELECT id FROM fronta.claim(%(types)s::text[], %(workflows)s::text[], %(worker)s::text,
+    %(lease_s)s::float8, %(deadline_s)s::float8, %(count)s::integer, %(token)s::uuid) c(id)
+"""
 _CLAIMED = sql.SQL("""
 SELECT {cols} FROM fronta.tasks WHERE id = ANY(%(ids)s) AND token = %(token)s
 ORDER BY array_position(%(ids)s, id)
@@ -1117,15 +1109,14 @@ class PostgresStore(PostgresRuns):
             "token": token or uuid4(),
         }
         async with conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(_CLAIM, params, binary=True)
-            rows = await cur.fetchall()
-            again = bool(rows) and rows[-1]["id"] is None
+            ids = [rec["id"] for rec in await (await cur.execute(_CLAIM, params)).fetchall()]
+            again = bool(ids) and ids[-1] is None
             if again:
-                rows.pop()
-            if rows and rows[0]["type"] is None:
-                claimed = {"ids": [rec["id"] for rec in rows], "token": params["token"]}
-                await cur.execute(_CLAIMED, claimed, binary=True)
-                rows = await cur.fetchall()
+                ids.pop()
+            rows = []
+            if ids:
+                claimed = {"ids": ids, "token": params["token"]}
+                rows = await (await cur.execute(_CLAIMED, claimed, binary=True)).fetchall()
         return Claim([_task(rec) for rec in rows], again)
 
     async def next_wake(

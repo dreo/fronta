@@ -93,7 +93,7 @@ async def test_worker_whose_heartbeat_is_rejected_stops_its_task(
 ):
     async with run_worker(Worker(client, [sleep_task])) as worker:
         task_id = await client.enqueue(sleep_task, In(sleep_s=60))
-        await wait_until(lambda: _state(client, task_id, State.RUNNING))
+        await wait_until(lambda: _held(worker, task_id))
         assert not await _gone(worker, task_id)
         # Someone else owns the row now (a new token): this worker's writes must all fail.
         await conn.execute(
@@ -189,6 +189,11 @@ async def _state(client, task_id, state):
 
 async def _gone(worker, task_id):
     return task_id not in [a.row.id for a in worker.attempts.values()]
+
+
+async def _held(worker, task_id):
+    """The worker has the row, not only its claim: a claim reads the rows in a second statement."""
+    return not await _gone(worker, task_id)
 
 
 async def test_heartbeats_end_when_the_attempt_settles_even_if_a_cancellation_is_lost(
@@ -489,7 +494,7 @@ async def test_a_shutdown_without_a_database_ends(client, dsn, caplog, kind, sig
     """With a result that is not stored, and with a claim whose answer got lost."""
     async with _worker_behind_a_relay(dsn, [sleep_task]) as (worker, run, cut, _):
         task_id = await client.enqueue(sleep_task, In(sleep_s=0.5))
-        await wait_until(lambda: _state(client, task_id, State.RUNNING))
+        await wait_until(lambda: _held(worker, task_id))
         store, down = worker.client.store, asyncio.Event()
         original = store.claim
 
@@ -520,7 +525,7 @@ async def test_a_database_that_returns_in_a_shutdown_gets_the_result(
     """The connections from before the outage stay dead."""
     async with _worker_behind_a_relay(dsn, [sleep_task]) as (worker, run, cut, outage):
         task_id = await client.enqueue(sleep_task, In(sleep_s=0.5))
-        await wait_until(lambda: _state(client, task_id, State.RUNNING))
+        await wait_until(lambda: _held(worker, task_id))
         cut(kind)
         await asyncio.sleep(1)
         for _ in range(signals):
@@ -536,7 +541,7 @@ async def test_a_database_that_returns_in_a_shutdown_gets_the_result(
 async def test_a_handler_that_loses_its_lease_in_a_shutdown_is_reported(client, dsn, caplog):
     async with _worker_behind_a_relay(dsn, [sleep_task], grace_s=6.0) as (worker, run, cut, _):
         task_id = await client.enqueue(sleep_task, In(sleep_s=60))
-        await wait_until(lambda: _state(client, task_id, State.RUNNING))
+        await wait_until(lambda: _held(worker, task_id))
         cut("refused")
         worker.request_shutdown()
         # 13 s if the outage also hit a claim, else 4 s. REFERENCE.md promises `grace_s` + 15 s.
@@ -852,7 +857,7 @@ async def test_an_outage_longer_than_the_lease_never_starts_a_task_without_retri
         cut(name)
     async with run_worker(Worker(client, [once])) as worker:
         task_id = await client.enqueue(once, In())
-        await wait_until(lambda: _state(client, task_id, State.RUNNING))
+        await wait_until(lambda: _held(worker, task_id))
         outage.set()
         await wait_until(lambda: _gone(worker, task_id), timeout=settings.lease_s + 5)
         outage.clear()
@@ -886,7 +891,7 @@ async def test_a_reclaimed_task_is_renewed_while_its_lost_attempt_cleans_up(
     patient = settings.model_copy(update={"grace_s": 5.0})
     async with run_worker(Worker(Client(settings=patient), [handler])) as worker:
         task_id = await client.enqueue(handler, In(), retries=1)
-        await wait_until(lambda: _state(client, task_id, State.RUNNING))
+        await wait_until(lambda: _held(worker, task_id))
         async with conn.transaction():  # no renewal may slip in between
             await conn.execute("UPDATE fronta.tasks SET lease_until = now() - interval '1 s'")
             await client.store.reap(conn)

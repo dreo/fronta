@@ -157,8 +157,8 @@ $fronta$;
 -- Whatever starts tasks holds this lock in share mode until it commits, and whatever changes a type, a pause or
 -- a limit takes it alone. So a claim sees one state of them, and after pause() nothing starts. Locks of the
 -- rows cannot do it: claims that overlap kept a pause out until its timeout. Here, one that waits stops new
--- claims. So each of these must be one statement in a transaction of its own, its answer must have a fixed size
--- (see `_ANSWER_BYTES`), and it must wait for rows before it takes the lock: else one stopped process or one open
+-- claims. So each of these must be one statement in a transaction of its own, its answer must be small (a claim
+-- returns only ids), and it must wait for rows before it takes the lock: else one stopped process or one open
 -- transaction would stop all workers.
 CREATE OR REPLACE FUNCTION fronta.stop_claims() RETURNS void LANGUAGE sql VOLATILE AS $fronta$
     SELECT pg_advisory_xact_lock(hashtextextended('fronta.claim', 0))

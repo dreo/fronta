@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import secrets
 from datetime import UTC, datetime, timedelta
 
 import psycopg
@@ -195,40 +194,22 @@ async def test_multiple_types_merge_global_order_and_skip_locked_heads(
     assert [r.id for r in await batch_claims(client, conn, types=["limited", "sleep"])] == [ids[0]]
 
 
-@pytest.mark.postgres
+@pytest.mark.postgres  # SQLite counts the bytes of its text
 async def test_claim_byte_budget_admits_at_least_one_and_bounds_large_batches(client, conn):
-
+    """It counts the JSON, not the stored size: 200 KB of one letter take 3 KB on the disk."""
     await client.store.publish_types(conn, [sleep_task.spec])
-    # Disable TOAST compression to measure the actual stored byte budget deterministically.
-    await conn.execute("ALTER TABLE fronta.tasks ALTER COLUMN input SET STORAGE EXTERNAL")
-    try:
-        payload = codec.encode({"n": 1, "data": secrets.token_hex(100 * 1024)})
-        for _ in range(32):
-            await client.store.enqueue(conn, NewTask("sleep", payload))
-        rows = (
-            await client.store.claim(conn, types=["sleep"], worker="bytes", lease_s=30, count=256)
-        ).tasks
-        assert len(rows) == 2
-        total = (
-            await (
-                await conn.execute(
-                    "SELECT sum(pg_column_size(input)) FROM fronta.tasks WHERE id=ANY(%s)",
-                    ([r.id for r in rows],),
-                )
-            ).fetchone()
-        )[0]
-        assert total <= 512 * 1024
-        await conn.execute("TRUNCATE fronta.tasks")
-        task_id = await client.store.enqueue(
-            conn,
-            NewTask("sleep", codec.encode({"data": "x" * (9 * 1024 * 1024)})),
-        )
-        rows = (
-            await client.store.claim(conn, types=["sleep"], worker="bytes", lease_s=30, count=256)
-        ).tasks
-        assert [r.id for r in rows] == [task_id]
-    finally:
-        await conn.execute("ALTER TABLE fronta.tasks ALTER COLUMN input SET STORAGE EXTENDED")
+    for _ in range(8):
+        await client.store.enqueue(conn, NewTask("sleep", codec.encode({"data": "x" * 200_000})))
+    claim = client.store.claim(conn, types=["sleep"], worker="bytes", lease_s=30, count=256)
+    assert len((await claim).tasks) == 2
+    await conn.execute("TRUNCATE fronta.tasks")
+    task_id = await client.store.enqueue(
+        conn, NewTask("sleep", codec.encode({"data": "x" * (9 * 1024 * 1024)}))
+    )
+    rows = (
+        await client.store.claim(conn, types=["sleep"], worker="bytes", lease_s=30, count=256)
+    ).tasks
+    assert [r.id for r in rows] == [task_id]
 
 
 @pytest.mark.postgres
