@@ -58,15 +58,15 @@ Changelog = "https://github.com/dreo/fronta/blob/main/CHANGELOG.md"
 # The client, the worker and the CLI for the database need none of them. They repeat the packages of
 # `server`: deptry takes `fronta[server]` for an unused dependency.
 server = [                               # `fronta server`: REST and the dashboard
-    "fastapi>=0.110,<1",                 # lifespan= and Annotated dependencies
+    "fastapi>=0.168.3,<1",                 # lifespan= and Annotated dependencies
     "uvicorn>=0.31.1,<1",                # timeout_graceful_shutdown=
 ]
 dashboard = [                            # the same as `server`: the page has no package of its own
-    "fastapi>=0.110,<1",
+    "fastapi>=0.168.3,<1",
     "uvicorn>=0.31.1,<1",
 ]
 mcp = [                                  # `server` with /mcp
-    "fastapi>=0.110,<1",
+    "fastapi>=0.168.3,<1",
     "mcp>=2.2,<3",                       # 2.2: StreamableHTTP advisory fixes; streamable_http_app(max_request_body_size=)
     "uvicorn>=0.31.1,<1",
 ]
