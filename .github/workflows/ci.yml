@@ -25,6 +25,7 @@ defaults:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 60  # a hanging test ends the job; GitHub waits for 6 hours
     strategy:
       fail-fast: false
       matrix:
@@ -123,6 +124,7 @@ jobs:
   macos:
     name: macOS / Python 3.13
     runs-on: macos-latest
+    timeout-minutes: 60
     env:
       FRONTA_TEST_DSN: postgresql://fronta@127.0.0.1:5439/fronta
     steps:
