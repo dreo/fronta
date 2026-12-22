@@ -43,7 +43,7 @@ dependencies = [
     "click>=8.1.1,<9",                   # 8.1.0's decorators are untyped for mypy
     "psycopg-pool>=3.2.8,<4",             # 3.2.8: CancelledError inside connection() no longer swallowed
     "psycopg[binary,pool]>=3.3.9,<4",  # before, a worker could not end if its database did not answer any more
-    "pydantic>=2.12,<3",                 # mcp 2.2 needs 2.12; the lowest version CI tests
+    "pydantic>=2.14.4,<3",                 # mcp 2.2 needs 2.12; the lowest version CI tests
     "pydantic-settings>=2.5,<3",
     "typing-extensions>=4.14.1",         # `TypeVar(default=)`; Python has it from 3.13 on. pydantic needs it too
 ]
