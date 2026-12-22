@@ -294,7 +294,8 @@ async def test_unconfirmed_renewals_stop_all_attempts_before_their_lease_ends(
             raise client.store.TEMPORARY_ERRORS[0]("simulated outage")
         await asyncio.sleep(60)
 
-    slow = {"concurrency": 40, "reaper_interval_s": 60, "lease_s": 3.0, "heartbeat_s": 1.5}
+    # A worker stops `heartbeat_s / 4` before the end. A CI machine can stand still for 0.4 s.
+    slow = {"concurrency": 40, "reaper_interval_s": 60, "lease_s": 8.0, "heartbeat_s": 4.0}
     wide = Client(settings=settings.model_copy(update=slow))
     monkeypatch.setattr(wide.store, "renew", renew)
     worker = Worker(wide, [sleeper])
@@ -304,7 +305,7 @@ async def test_unconfirmed_renewals_stop_all_attempts_before_their_lease_ends(
         async def done():
             return len(stopped) == len(ids)
 
-        await wait_until(done, timeout=10)
+        await wait_until(done, timeout=20)
         ends = {i: (await client.get_task(i)).lease_until for i in ids}
         assert [i for i in ids if stopped[i] >= ends[i]] == []
     assert not worker.attempts
