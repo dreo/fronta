@@ -105,7 +105,7 @@ async def count(conn, query: str) -> int:
 
 
 class Report:
-    """A fan-in that decides about retries itself, like the example of the README."""
+    """A fan-in that decides about retries itself."""
 
     async def on_events(self, run, events) -> None:
         for e in events:

@@ -132,21 +132,13 @@ async def test_the_first_example_needs_no_server(tmp_path):
 async def test_readme(names, client, conn, capsys):
     for code in _for_the_store(client, blocks(README)[2:]):
         names["client"] = client
-        if "subscribe(" in code:
-            async with consuming(code, names, client):
-                pass
-            continue
         async with running(Worker(client, [names["word_count"]])):
             await execute(code, names)
         if test := names.pop("test_word_count", None):
             await test()
-    out = capsys.readouterr().out
-    assert "succeeded {'words': 3} None" in out
-    assert "words: 5" in out
-    assert await (await conn.execute("SELECT body FROM documents")).fetchall() == [
-        ("hello world",),
-        ("one two",),
-    ]
+    assert "words: 5" in capsys.readouterr().out
+    documents = await conn.execute("SELECT body FROM documents")
+    assert await documents.fetchall() == [("hello world",)]
 
 
 async def test_reference(names, dsn, client):

@@ -11,24 +11,32 @@
 888        888   T88b  "Y88888P"  888    Y888     888  d88P     888
 ```
 
-Fronta is a task queue for Python applications with asyncio. The application puts tasks into its own
-database, PostgreSQL or one SQLite file, and worker processes run them. No broker and no other service
-is necessary.
+Fronta runs the background tasks of Python applications that keep their state in their own database.
 
-- A task is an `async def` function, or any program in a [sandbox](#programs-in-a-sandbox).
-- Tasks and your own data commit in one transaction.
-- Limits count over all workers: starts per second, tasks at once, tasks at once for each customer.
-- A [workflow](#workflows) is a small class of yours that decides what comes after each task.
-- Your tests run the same code without a server.
+Your tables hold the orders, the documents or the chat sessions. Fronta puts the tasks next to them, in the same
+PostgreSQL database or SQLite file, and worker processes run them. No broker and no other service is necessary.
 
-**Do not use it if you need** one of these:
+- **Your data and its tasks commit together.** There is no order without its task, and no task without its order.
+- **Limits count over all workers:** starts per second, for example for the API of a model provider, tasks at once,
+  and tasks at once for each customer.
+- **Your tests need no server.** All functions exist on PostgreSQL and on SQLite, which is also enough for a small
+  application in production.
+- **A task is a plain `async def` function.** Each start begins at its first line. There is no replay, so your code
+  need not be deterministic.
 
-- An API that stays the same. Fronta is **alpha**: a release can change the API and the tables, and it
-  takes over no tasks from the database of the release before. [Celery][celery] and
-  [Procrastinate][procrastinate] (also on PostgreSQL) are mature.
-- Periodic tasks (cron), or long functions that go on in the middle after a crash. Look at
-  [Temporal][temporal], [Hatchet][hatchet] or [Windmill][windmill].
-- Windows. Fronta needs Python 3.12 or later on Linux or macOS, and Linux for the sandbox.
+There are also a [sandbox](#programs-in-a-sandbox) for programs that you do not trust, for example code that an
+agent wrote, and a [dashboard with REST and MCP](#dashboard-and-api).
+
+## When to use something else
+
+| You need | Look at |
+|---|---|
+| An API that stays the same. Fronta is **alpha**: a release can change the API and the tables, and it takes over no tasks from the release before | [Procrastinate][procrastinate] (also on PostgreSQL), [Celery][celery] |
+| Many periodic tasks. Fronta has no cron, only a [recipe](REFERENCE.md#each-night) | [Procrastinate][procrastinate] |
+| A long function that goes on in the middle after a crash | [DBOS][dbos], [Temporal][temporal], [Hatchet][hatchet] |
+| Control of your own long programs on one machine, for example crawlers | systemd |
+
+Fronta needs Python 3.12 or later on Linux or macOS, and Linux for the sandbox.
 
 ## A first task
 
@@ -81,38 +89,42 @@ Change one line in `words.py`. The client then reads its address from `FRONTA_DS
 client = fronta.Client()
 ```
 
-In production, the workers are processes of their own. With a SQLite file this works too, on one machine:
+In production, the workers are processes of their own:
 
 ```bash
-export FRONTA_DSN=postgresql://user:password@localhost/app  # PostgreSQL 16 or later
+export FRONTA_DSN=postgresql://user:password@localhost/app  # PostgreSQL 16 or later, or sqlite:///words.db
 fronta db init              # once for each database, in place of client.init()
-fronta worker words:worker  # in a second terminal; as many as you want, also on other machines
+fronta worker words:worker  # in a second terminal; as many as you want
 fronta stats                # what runs, what waits and why
 ```
 
-The worker has the address from its client; the other commands need `FRONTA_DSN` or `--dsn`, also for SQLite
-(`sqlite:///words.db`). The application only enqueues. It opens the client at its start and closes it at its end:
+The application only enqueues. Open the client at its start (`async with client:`) and use it everywhere.
+`await client.get_task(task_id)` tells the state, the progress, the result and the error of a task.
+
+## Your tables hold the state
+
+The task exists exactly if your data is stored:
 
 ```python
-# app.py
-import asyncio
-
-from words import Text, client, word_count
-
-
-async def main() -> None:
-    async with client:
-        task_id = await client.enqueue(word_count, Text(text="one two three"))
-        while (task := await client.get_task(task_id)).state in ("queued", "running"):
-            await asyncio.sleep(0.1)
-        print(task.state, task.result, task.error)
-
-
-asyncio.run(main())
+async with client.transaction() as tx:
+    await tx.conn.execute("INSERT INTO documents (body) VALUES (%s)", ("hello world",))
+    await tx.enqueue(word_count, Text(text="hello world"))
 ```
 
-To react to the end of tasks without asking for each one, use a [workflow](#workflows) or the
-[event feed](#event-feed).
+If your application has its own connection, for example the one of an SQLAlchemy session,
+`await client.bind(conn).enqueue(...)` adds the task to its transaction, and you commit.
+[Both in detail](REFERENCE.md#transactions).
+
+Fronta fits best if each task is one short step and your tables say what comes next:
+
+- Give the task an id, not the data. It reads the row, does the slow work, and then stores the result and the next
+  tasks in one transaction.
+- While you wait for a person or a date, nothing has to run. The row says what it waits for, and the answer enqueues
+  the next task. So it can wait for months, and you can deploy new code in between.
+- A chat with an AI agent is the same: the session and its messages are your rows. Your API process runs a turn,
+  streams the answer and saves the messages. Slow tools are tasks, and each adds a message at its end.
+
+[examples/shop](examples/shop/shop.py) is a complete application with orders, payments and an approval.
 
 ## Test your application
 
@@ -153,10 +165,9 @@ await client.enqueue(fetch, Page(url="https://example.com"), retries=4, limit_ke
 
 **Retries** belong to the call. A task starts at most `1 + retries` times, with a growing pause between the
 starts. The default is 0: after an error, or if its worker dies, the task does not start again. A shutdown, for
-example at a deploy, uses no start: the task starts again at once on the next worker. So a repetition must do no
-harm. A task raises `fronta.NonRetryableError` if a repetition makes no sense. After a failure, `task.reason` says
-why: `error`, `timeout`, `worker_lost` ("perhaps it ran") and
-[others](REFERENCE.md#retries-and-reasons). `await client.requeue(task_id)` starts the task once more.
+example at a deploy, uses no start: the task starts again on the next worker. So a repetition must do no harm. A task
+raises `fronta.NonRetryableError` if a repetition makes no sense. After a failure, `task.reason`
+[says why](REFERENCE.md#retries-and-reasons), and `await client.requeue(task_id)` starts the task once more.
 
 **Limits** have a name and belong to the database. Here 50 tasks start per second (after a quiet time, up to 5 of
 them at once: `burst=`), and 3 run at once for each customer. The others wait and do not hold up other customers.
@@ -170,25 +181,11 @@ Other options of `enqueue` are `run_at` (a `datetime` with a time zone), `priori
 while a task with this key waits or runs, a second call adds nothing and returns its id. `enqueue_many` adds
 many tasks in one commit. [All rules](REFERENCE.md#tasks).
 
-## The transaction of your application
-
-The task exists exactly if your data is stored:
-
-```python
-async with client.transaction() as tx:
-    await tx.conn.execute("INSERT INTO documents (body) VALUES (%s)", ("hello world",))
-    await tx.enqueue(word_count, Text(text="hello world"))
-```
-
-If your application has its own connection, for example the one of an SQLAlchemy session,
-`await client.bind(conn).enqueue(...)` adds the task to its transaction, and you commit.
-[Both in detail](REFERENCE.md#transactions).
-
 ## Workflows
 
-Fronta has no workflow language. A workflow is a class of yours with one method. `client.run` opens a run of
-it: a small state, and the tasks that belong to it. When tasks of the run have finished, a worker calls
-`on_events`, which decides: add tasks, repeat some, or cancel the rest.
+A task can enqueue the next one itself. If the next step needs the ends of several tasks, use a workflow: a class of
+yours with one method. `client.run` opens a run of it, with a small state and the tasks that belong to it. When some
+of them have finished, a worker calls `on_events`, which decides what comes next.
 
 ```python
 # report.py
@@ -204,9 +201,6 @@ class Report:
         for event in events:
             if event.type != "word_count":  # the end of a task that this method added
                 continue
-            if event.state == "failed" and event.attempt < 5:
-                await run.retry(event, delay=10 * event.attempt)
-                continue
             run.state["left"] -= 1
             if event.state == "succeeded":
                 run.state["words"] += event.result["words"]
@@ -220,55 +214,28 @@ async def main() -> None:
             if not run.state:  # a second start of this program adds nothing
                 run.state.update(left=2, words=0)
                 for text in ("hello world", "one two three"):
-                    await run.enqueue(word_count, Text(text=text))
+                    await run.enqueue(word_count, Text(text=text), retries=4)
         await fronta.Worker(client, [word_count], workflows=[Report()]).run(until_idle=True)
 
 
 asyncio.run(main())
 ```
 
-- An event has the `id`, `type`, `state`, `reason`, `attempt`, `input`, `result` and `error` of a task that has
-  ended for good. With `retries=` in `run.enqueue`, the worker repeats without asking the class; use `run.retry`
-  if the class must decide.
-- The state, the new tasks and the repetitions commit together with the events, so each result counts once, also
-  after a crash. The same is true for your own SQL on `run.conn`. But the method itself can be called again for
-  the same events: do not call other services in it, enqueue a task that does.
-- The events wait until a worker has the class in `workflows=[...]`. A run needs no end: without activity, it is
-  deleted after 90 days.
-- A second method, `decide_start`, can delay or stop each task, for example for a budget.
+- The state, the new tasks and your own SQL on `run.conn` commit together with the events, so each result counts
+  once, also after a crash. But the method itself can be called again for the same events: do not call other
+  services in it, enqueue a task that does.
+- The class can also repeat a task (`run.retry`), cancel the rest, or delay each start with a second method,
+  `decide_start`. `tx.run` opens a run in your transaction.
+- The run is for the coordination of its tasks. It is deleted after 90 days without activity, so keep what must stay
+  in your tables.
 
-Your own rows, a run and its tasks can commit together:
-
-```python
-async with client.transaction() as tx:
-    await tx.conn.execute("INSERT INTO documents (body) VALUES (%s)", ("one two",))
-    async with tx.run(Report(), "tuesday") as run:  # `run.id` is "tuesday"
-        run.state.update(left=1, words=0)
-        await run.enqueue(word_count, Text(text="one two"))
-```
-
-[All rules](REFERENCE.md#workflow-runs).
-
-### Event feed
-
-A workflow hears only of its own tasks. To react to all others, read the event feed. It needs both lines,
-`async with` and `async for`:
-
-```python
-async with client.subscribe("failures", states=["failed"]) as feed:
-    async for batch in feed:
-        for event in batch.events:
-            print(event.type, event.id, event.reason)
-        await batch.ack()  # without it, the same events come again
-```
-
-From the first `subscribe` with this name on, the database collects the events, also while this program does not run,
-and keeps them for 7 days. `backfill=True` also brings what happened before. [All rules](REFERENCE.md#event-feed).
+[All rules](REFERENCE.md#workflow-runs). A workflow hears only of its own tasks. To react to all others, read the
+[event feed](REFERENCE.md#event-feed).
 
 ## Programs in a sandbox
 
-A worker on Linux can run any program, for example code that a model wrote. You define the command; the
-caller gives only the input. The program reads it as JSON from stdin, here `{"text": "hello world"}`:
+A worker on Linux can run any program. You define the command. The caller gives only the input, and the program reads
+it as JSON from stdin:
 
 ```python
 uppercase = fronta.process_task(
@@ -280,11 +247,11 @@ uppercase = fronta.process_task(
 ```
 
 Add it to the list of the `Worker` and enqueue it like other tasks. The result has `exit_code`, `stdout`,
-`stderr` and `truncated`; an exit code other than 0 is an error. The program sees only the system directories and
-writes only to private directories in memory. It reaches only the hosts on the list (default: none), through the
-proxy in `HTTPS_PROXY`. Memory, time, processes and output have limits; for the whole sandbox and not only for each
-process if the worker has [a cgroup of its own](REFERENCE.md#limits-of-a-sandbox). This needs `bwrap` from the package
-`bubblewrap` of your Linux distribution.
+`stderr` and `truncated`; an exit code other than 0 is an error.
+
+The program sees only the system directories, writes only to private directories in memory, and reaches only the
+hosts on the list (default: none), through the proxy in `HTTPS_PROXY`. Memory, time, processes and output have
+[limits](REFERENCE.md#limits-of-a-sandbox). This needs `bwrap` from the package `bubblewrap` of your Linux distribution.
 
 The sandbox shares the kernel with the host: read
 [what it does not do](REFERENCE.md#what-the-sandbox-does-not-do) before you run hostile code. Functions
@@ -311,20 +278,11 @@ commands for the terminal.
 | Writers at the same time | many | one for the whole file, so keep your transactions short |
 | Your SQL in `tx.conn` | `%s` | `?` |
 | `client.bind(conn)` takes | `psycopg.AsyncConnection` | a connection of `sqlite3` or `aiosqlite` |
-| A waiting worker starts a new task | after some milliseconds | after up to 50 ms |
-
-All functions exist on both. [The rules for SQLite](REFERENCE.md#sqlite).
-
-Measured on one machine (i5-13500T, PostgreSQL 18 on the same machine, `fsync = on`), with tasks that do no work:
-
-| | PostgreSQL | SQLite |
-|---|---|---|
-| From `client.enqueue` to the start, median (95%) | 11 to 13 ms (18 ms) | 21 to 33 ms (60 ms) |
+| From `client.enqueue` to the start, median | 11 to 13 ms | 21 to 33 ms |
 | Tasks per second, 16 workers with concurrency 64 | 46,500 | 2,100 |
-| Tasks per second, 1 worker with concurrency 64 | 4,600 | 2,200 |
-| `enqueue_many` with 1,000 inputs | 50,800 per second | 47,500 per second |
 
-All numbers, and how to measure your own: [benchmarks/RESULTS.md](benchmarks/RESULTS.md).
+[The rules for SQLite](REFERENCE.md#sqlite). The numbers are from one machine (i5-13500T, with PostgreSQL 18 on it) and
+tasks that do no work: [all of them, and how to measure your own](benchmarks/RESULTS.md).
 
 ## Before production
 
@@ -347,6 +305,6 @@ maintainer named in `pyproject.toml`.
 
 [celery]: https://docs.celeryq.dev/
 [procrastinate]: https://procrastinate.readthedocs.io/
+[dbos]: https://docs.dbos.dev/
 [temporal]: https://docs.temporal.io/develop/python
 [hatchet]: https://docs.hatchet.run/
-[windmill]: https://www.windmill.dev/docs/intro
