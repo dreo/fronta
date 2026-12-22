@@ -29,11 +29,14 @@ take a new database or drop the schema `fronta` with all its tasks, run `fronta 
 - **The sandbox opens single hosts:** `Sandbox(network=["api.example.com:443"])`. Memory, CPU time and processes
   have limits without any setting, for the whole sandbox if the worker has its own cgroup. `max_seconds` replaces the
   attempt timeout. The error says what was refused or stopped. [Rules](REFERENCE.md#sandboxed-processes).
+- **Machines for agents (experimental).** `fronta.machines` gives each chat a small Linux computer whose files stay:
+  virtual machines at Cloudflare, or Docker. Process tasks with `bwrap` stay beside it, for single programs.
+  [Which one to take](README.md#programs-and-agents), [rules](REFERENCE.md#machines-for-agents).
 - **You can see why.** `reason` says how the last attempt ended, `waiting` why a task does not start. The dashboard
   first says if the system is healthy, and if not, what blocks; it also shows runs, limits and pauses. REST and
   MCP have the same, and the terminal has `fronta stats`, `task`, `run`, `limit`, `pause` and `resume`.
 - `list_tasks`, `cancel`, `limits`, `list_runs` and `cancel_run` in Python.
-- The extras `fronta[mcp]`, `fronta[dashboard]` and `fronta[bubblewrap]`. [What each one is
+- The extras `fronta[mcp]`, `fronta[dashboard]`, `fronta[cloudflare]` and `fronta[bubblewrap]`. [What each one is
   for](REFERENCE.md#server).
 
 ### Changed

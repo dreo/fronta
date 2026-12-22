@@ -70,6 +70,9 @@ mcp = [                                  # `server` with /mcp
     "mcp>=2.2,<3",                       # 2.2: StreamableHTTP advisory fixes; streamable_http_app(max_request_body_size=)
     "uvicorn>=0.31.1,<1",
 ]
+cloudflare = [                           # `fronta.machines.cloudflare`
+    "httpx>=0.27,<1",
+]
 bubblewrap = []                          # process tasks: `bwrap` comes from the Linux distribution
 
 [project.scripts]
@@ -125,14 +128,14 @@ root_package = "fronta"
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Layers: cli > server | worker > delivery | executors > client : definitions : workflow > sandbox > proxy | cgroup > postgres | sqlite > sqlite_runs > postgres_runs | hints | sqlite_queue | sqlite_feed > silence | sqlite_file > store | codec > model | config > errors | cleanup"
+name = "Layers: cli > server | worker > delivery | executors > client : definitions : workflow > sandbox | machines > proxy | cgroup > postgres | sqlite > sqlite_runs > postgres_runs | hints | sqlite_queue | sqlite_feed > silence | sqlite_file > store | codec > model | config > errors | cleanup"
 type = "layers"
 layers = [
     "fronta.cli",
     "fronta.server | fronta.worker",
     "fronta.delivery | fronta.executors",
     "fronta.client : fronta.definitions : fronta.workflow",  # each names the others in its types
-    "fronta.sandbox",
+    "fronta.sandbox | fronta.machines",
     "fronta.proxy | fronta.cgroup",
     "fronta.postgres | fronta.sqlite",
     "fronta.sqlite_runs",
@@ -148,6 +151,36 @@ name = "The client and the definitions do not know the sandbox"
 type = "forbidden"
 source_modules = ["fronta.client", "fronta.definitions", "fronta.workflow"]
 forbidden_modules = ["fronta.sandbox"]
+
+[[tool.importlinter.contracts]]
+name = "The machines do not know the queue"
+type = "forbidden"
+source_modules = ["fronta.machines"]
+forbidden_modules = [
+    "fronta.cli",
+    "fronta.server",
+    "fronta.worker",
+    "fronta.executors",
+    "fronta.client",
+    "fronta.definitions",
+    "fronta.workflow",
+    "fronta.sandbox",
+]
+
+[[tool.importlinter.contracts]]
+name = "The queue does not know the machines"
+type = "forbidden"
+source_modules = [
+    "fronta.cli",
+    "fronta.server",
+    "fronta.worker",
+    "fronta.executors",
+    "fronta.client",
+    "fronta.definitions",
+    "fronta.workflow",
+    "fronta.sandbox",
+]
+forbidden_modules = ["fronta.machines"]
 
 [[tool.importlinter.contracts]]
 name = "Only the PostgreSQL store knows the database driver"

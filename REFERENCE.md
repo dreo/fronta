@@ -878,16 +878,121 @@ for CodeRange` and needs a higher `memory` or None.
 - The program can see the id of the worker, which has the host name in it, the kernel version, the CPUs and the
   memory of the host.
 
+## Machines for agents
+
+**Experimental.** A small Linux computer for each key, for example for each chat of an agent. It starts with the
+first command. It stops when nobody uses it, and its folder `/work` is there again at the next command, also months
+later. [Which way to run a program](README.md#programs-and-agents) compares it with a process task.
+
+```python
+from fronta.machines.docker import DockerMachines
+
+machines = DockerMachines("my-agent-image", name="myapp")
+
+
+class Chat(BaseModel):
+    id: str  # a uuid4, never used again
+
+
+class Script(BaseModel):
+    chat_id: str
+    command: str
+
+
+# For slow commands. `running_per_key=1` and `limit_key=chat_id` run one at a time in each chat.
+@fronta.task("run_script", input=Script, limit="chat")
+async def run_script(ctx: fronta.Context, script: Script) -> dict[str, object]:
+    result = await machines.run(script.chat_id, script.command, timeout_s=1800)
+    return result._asdict()
+
+
+@fronta.task("delete_machine", input=Chat)
+async def delete_machine(ctx: fronta.Context, chat: Chat) -> None:
+    await machines.delete(chat.id)
+
+
+async def delete_chat(chat: Chat) -> None:
+    async with client.transaction() as tx:
+        await tx.conn.execute("DELETE FROM chats WHERE id = %s", (chat.id,))
+        await tx.enqueue(delete_machine, chat, retries=20)  # its files go when this has run
+```
+
+The machines are independent of the queue. Your API process calls them directly, so that a short command does not
+wait and its output reaches the browser at once. A task calls them for slow commands, and for the delete.
+
+| Call | What it does |
+|---|---|
+| `await machines.run(key, command, stdin=b"", timeout_s=120, max_output=1 << 20, on_output=None)` | Runs a shell command in `/work` as the user 1000. Returns `exit_code`, `output` (stdout and stderr) and `truncated`. `await on_output(text)` gets the output while it runs |
+| `await machines.read(key, path)`, `await machines.write(key, path, data)` | A file as `bytes`, at most 32 MiB. A write replaces the whole file or nothing |
+| `await machines.delete(key)` | Deletes the machine and its files. You can repeat it |
+
+- **A key** has 1 to 100 letters, digits, `-` and `_`. **Never use one again for another chat**, else it finds the old
+  files until the delete has run. Row numbers can come back, so store a `uuid4` with the chat. Whoever can choose the
+  key can reach the files: take it from your own row, after you have checked its owner.
+- **Each command is a new shell.** `cd` and variables do not stay, files and programs in the background do. Outside of
+  `/work`, nothing is safe. A program in the background ends when the machine stops.
+- **Several commands can run at once** in one machine. If they must not, make them tasks with a
+  [limit](#limits) for each key.
+- **The end of a command:** exit code 124 after `timeout_s`, 137 if it was killed. If your call is cancelled, or
+  `on_output` raises, the command is stopped.
+- **`fronta.MachineError`** says that there is no result. The command can have run, so repeat only what does no harm.
+- **After a delete**, a command with the same key makes a new, empty machine. End the work of a chat before you delete it.
+
+### Docker
+
+`DockerMachines(image, name="fronta", network=False, memory="1g", cpus=1, max_pids=512, idle_s=600, options=())`
+
+- For development and tests, it needs only the program `docker`. Each key is one container and one volume, both with the
+  name `{name}.{key}`. The user 1000 must own `/work` in the image. Start with the
+  [Dockerfile](cloudflare/Dockerfile) for Cloudflare: then both run the same.
+- `network=True` opens the whole network, also your private one. There is no list of hosts.
+- A container ends `idle_s` after the time limit of its last command. New settings and a new image count from its next
+  start.
+- **In production**, a normal container is a weak wall against hostile commands, because it shares the kernel. Take a
+  server that has nothing else, with Docker and [gVisor](https://gvisor.dev/docs/user_guide/install/), and set
+  `options=["--runtime=runsc"]` and `DOCKER_HOST=ssh://user@server` for your program. Each command is an SSH
+  connection: raise `MaxStartups` of its `sshd` (default 10). Whoever has the SSH key controls that server. The files
+  are only on its disk, without a limit for each key, so watch its space and make backups. A hostile command can keep
+  its own container running.
+
+### Cloudflare
+
+`CloudflareMachines(url, token)` needs `fronta[cloudflare]` and is opened with `async with`. Each key is a virtual
+machine with its own kernel, behind a small Worker in your account. It needs the plan Workers Paid. You pay for the
+memory while a machine runs, and for the CPU in use.
+
+1. Copy the folder [cloudflare](cloudflare/wrangler.jsonc) of this repository into your project. Set a name, the hosts that a
+   machine can reach, and the size in `wrangler.jsonc`, and your packages in `Dockerfile`.
+2. `npx wrangler r2 bucket create fronta-machines`
+3. `npx wrangler deploy`
+4. `npx wrangler secret put TOKEN` with a long random value, which your application also gets. Until then, the
+   Worker refuses all requests.
+
+- **Files:** `/work` is copied to your R2 bucket `SAVE_S` (30 s) after the last command, and again before the machine
+  stops, `IDLE_S` (10 min) after it. If Cloudflare loses the machine before, the changes since the last copy are lost.
+  During a copy, new commands wait and the programs in the background stand still.
+- **The bucket** keeps one copy for each key, without an end date. Do not change or expire it. Parts of an upload that
+  failed are deleted by R2 after 7 days, also after a `delete`.
+- **Network:** only HTTPS to the hosts in `HOSTS`. The Worker opens the TLS connection and checks the host name again.
+  `SSL_CERT_FILE` and similar variables give the programs its certificate. A host that accepts uploads is a way out for the
+  files of a chat.
+- **EU:** set `JURISDICTION` to `eu` and create the bucket with `--jurisdiction eu`, before the first use.
+- A command that writes 64 MiB more than `max_output` is killed.
+- **An update** with `npx wrangler deploy` does not stop machines. One with a running command can stay on the old version
+  until the command ends. A new image counts from the next start of a machine.
+- It uses functions that are in beta at Cloudflare.
+
 ## Server
 
 `fronta server` serves the dashboard at `/`, REST under `/api/v1` and MCP at `/mcp`. It needs only the database and an
-extra:
+extra (the table has all of them):
 
 | Install | For |
 |---|---|
 | `fronta` | the client, the worker and the other commands |
 | `fronta[server]` or `fronta[dashboard]` | the server without `/mcp`; both are the same |
 | `fronta[mcp]` | the server with `/mcp` (streamable HTTP) |
+| `fronta[cloudflare]` | [machines at Cloudflare](#cloudflare) |
 | `fronta[bubblewrap]` | no packages; `bwrap` comes from the [operating system](#sandboxed-processes) |
 
 | | REST | MCP tool |

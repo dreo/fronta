@@ -79,5 +79,9 @@ class SandboxError(FrontaError):
     """The sandbox cannot be set up on this host (probe failed) or a spawn failed."""
 
 
+class MachineError(FrontaError):
+    """A machine gave no result: it does not start, or the connection to it was lost."""
+
+
 class NotRequeueable(FrontaError):
     """The task is not failed/cancelled, or its dedupe key is occupied by an active task."""

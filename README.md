@@ -24,8 +24,8 @@ PostgreSQL database or SQLite file, and worker processes run them. No broker and
 - **A task is a plain `async def` function.** Each start begins at its first line. There is no replay, so your code
   need not be deterministic.
 
-There are also a [sandbox](#programs-in-a-sandbox) for programs that you do not trust, for example code that an
-agent wrote, and a [dashboard with REST and MCP](#dashboard-and-api).
+There are also a [sandbox](#a-program-in-a-sandbox) for programs that you do not trust, a
+[computer for each chat](#a-machine-for-each-chat) of an agent, and a [dashboard with REST and MCP](#dashboard-and-api).
 
 ## When to use something else
 
@@ -232,7 +232,18 @@ asyncio.run(main())
 [All rules](REFERENCE.md#workflow-runs). A workflow hears only of its own tasks. To react to all others, read the
 [event feed](REFERENCE.md#event-feed).
 
-## Programs in a sandbox
+## Programs and agents
+
+| | Function | [Process task](#a-program-in-a-sandbox) | [Machine](#a-machine-for-each-chat) |
+|---|---|---|---|
+| For | your own code | a script or program that you do not trust | an agent that works with a shell |
+| Starts | in the worker | clean, for each task | once for each chat; many commands build on each other |
+| Files | those of the worker | gone at the end | `/work` stays |
+| Runs in | the worker | `bwrap` on Linux, next to the worker | a virtual machine at Cloudflare, or Docker |
+
+They do not depend on each other, and one application can use all three.
+
+### A program in a sandbox
 
 A worker on Linux can run any program. You define the command. The caller gives only the input, and the program reads
 it as JSON from stdin:
@@ -256,6 +267,27 @@ hosts on the list (default: none), through the proxy in `HTTPS_PROXY`. Memory, t
 The sandbox shares the kernel with the host: read
 [what it does not do](REFERENCE.md#what-the-sandbox-does-not-do) before you run hostile code. Functions
 (`@fronta.task`) run in the worker without a sandbox.
+
+### A machine for each chat
+
+**Experimental.** An agent gets a small Linux computer with a shell and files. It stops when nobody uses it, and the
+files are there again when the user comes back after two months:
+
+```python
+from fronta.machines.docker import DockerMachines
+
+# On your computer. In production: CloudflareMachines(url, token)
+machines = DockerMachines("my-agent-image")
+
+
+async def shell(chat_id: str, command: str, send: fronta.machines.OnOutput) -> str:
+    """The tool of the agent. `chat_id` is a uuid4; `send` gets the output while it runs."""
+    result = await machines.run(chat_id, command, timeout_s=60, on_output=send)
+    return f"{result.output}\n[exit code {result.exit_code}]"
+```
+
+Your API process calls it directly, without a task, so nothing waits in a queue. Tasks are for slow commands, and for
+the delete of the machine: this task commits with your delete of the chat. [How to set it up](REFERENCE.md#machines-for-agents).
 
 ## Dashboard and API
 
