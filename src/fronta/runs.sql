@@ -153,7 +153,7 @@ $fronta$;
 -- Applies the cancels of a transaction as its last statement before the commit: the recorded ones, or `p_ids`. It
 -- locks the open ones, and the tasks that `decide_start` was asked about, in the order of the ids like completions,
 -- and reads them again after the wait. A queued task ends: its key is free, its run gets the event, and the next
--- parked task of its limit key comes back with the check of the limit. A running one gets a request. An ended one
+-- parked task of its limit key comes back if this one was not parked. A running one gets a request. An ended one
 -- stays, also if a transaction retries it now: this one does not wait for it. So a cancel wins over the answers that
 -- follow it. Deferred constraints of the application are checked first, and a client that stops after this
 -- statement keeps the rows for at most `p_hold_ms`. Returns the tasks that it changed, with their limit if tasks
@@ -189,14 +189,14 @@ BEGIN
             reason = CASE WHEN t.state = 'queued' THEN 'cancelled' ELSE t.reason END,
             finished_at = CASE WHEN t.state = 'queued' THEN clock_timestamp() ELSE t.finished_at END
         WHERE t.id = ANY(v_ids) AND t.id = ANY(v_open) AND t.state IN ('queued', 'running')
-        RETURNING t.id, t.type, t.state, t.attempt, t.reason, t.run_id, t.workflow, t.limit_key
+        RETURNING t.id, t.type, t.state, t.attempt, t.reason, t.run_id, t.workflow,
+            CASE WHEN t.state = 'cancelled' AND NOT t.parked THEN t.limit_key END AS left_key
     ), published AS ({published} WHERE a.state = 'cancelled'), told AS ({told})
     SELECT array_agg(a.id), array_agg(a.type), array_agg(a.state), array_agg(a.workflow), array_agg(a.run_id),
-        array_agg(a.limit_key)
+        array_agg(a.left_key)
     INTO v_changed, v_types, v_states, v_workflows, v_runs, v_keys FROM applied a;
     SELECT coalesce(array_agg(u.limit_name), '{}') INTO v_woken
-    FROM fronta.unpark(ARRAY(SELECT x.type FROM unnest(v_types, v_states) x(type, state) WHERE x.state = 'cancelled'),
-        ARRAY(SELECT x.key FROM unnest(v_keys, v_states) x(key, state) WHERE x.state = 'cancelled'), true) u;
+    FROM fronta.unpark(v_types, v_keys, false) u;  -- it ignores the tasks without a key
     RETURN QUERY SELECT x.id, x.type, x.state, CASE WHEN ty.limit_name = ANY(v_woken) THEN ty.limit_name END,
         CASE WHEN x.state = 'cancelled' THEN x.workflow END, x.run_id, false
     FROM unnest(v_changed, v_types, v_states, v_workflows, v_runs) x(id, type, state, workflow, run_id)

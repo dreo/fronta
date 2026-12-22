@@ -29,9 +29,10 @@ $fronta$;
 
 -- Returns the first waiting tasks of these limit keys to the queue, for each type of the limit and each
 -- gate: none can stop the others, also if it is paused or has no worker. A completion returns one for each attempt
--- that it ended and looks at nothing else: another completion can end at the same moment, and neither
--- sees what the other one frees or returns. The check returns only what is missing in the queue for the
--- free slots of the key, so it finds nothing if all completions did their part.
+-- that it ended, a cancel one for each task that it took out of the queue, and they look at nothing else: another
+-- one can end at the same moment, and neither sees what the other one frees, takes or returns. More than the
+-- limit of the key is never necessary. The check returns only what is missing in the queue for the
+-- free slots of the key, so it finds nothing if all of them did their part.
 -- It waits for no row and skips the parked tasks that another statement of Fronta holds, which returns or
 -- cancels them, and takes the next ones instead. So the order within a key is best effort, and two checks that
 -- count the same free slot can return one task too many, which the next claim parks again. If that statement
@@ -41,7 +42,7 @@ $fronta$;
 CREATE OR REPLACE FUNCTION fronta.unpark(p_types text[], p_keys text[], p_check boolean)
 RETURNS TABLE (limit_name text, returned bigint) LANGUAGE sql VOLATILE AS $fronta$
     WITH keys AS MATERIALIZED (
-        SELECT l.name, l.running_per_key, x.key, count(*) AS ended
+        SELECT l.name, l.running_per_key, x.key, least(count(*), l.running_per_key) AS ended
         FROM unnest(p_types, p_keys) x(type, key) JOIN fronta.task_types ty ON ty.name = x.type
             JOIN fronta.limits l ON l.name = ty.limit_name
         WHERE x.key IS NOT NULL AND l.running_per_key IS NOT NULL

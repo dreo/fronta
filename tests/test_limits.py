@@ -868,6 +868,26 @@ async def test_cancels_of_neighbours_in_a_key_at_once_return_the_next(client, co
     assert [row.id for row in await batch_claims(client, conn, types=["limited"])] == [last]
 
 
+@pytest.mark.postgres
+async def test_cancels_of_two_tasks_in_the_queue_at_once_return_the_next(client, conn, dsn):
+    """Each cancel still sees the task of the other one in the queue."""
+    running = await _seed_key(client, conn, n=5)
+    assert await settle(client, conn, running, "succeed") is State.SUCCEEDED
+    cur = await conn.execute("SELECT id FROM fronta.tasks WHERE state = 'queued' ORDER BY id")
+    one, two, *others = [task_id for (task_id,) in await cur.fetchall()]
+    await conn.execute("UPDATE fronta.tasks SET parked = false WHERE id = %s", (two,))
+    async with (
+        await psycopg.AsyncConnection.connect(dsn) as first,
+        await psycopg.AsyncConnection.connect(dsn) as second,
+    ):
+        await client.store.apply_cancels(first, [one], [])
+        await client.store.apply_cancels(second, [two], [])
+        await first.commit()
+        await second.commit()
+    [claimed] = await batch_claims(client, conn, types=["limited"])
+    assert claimed.id in others
+
+
 async def test_a_bulk_cancel_in_one_key_leaves_the_next_task_startable(client, conn):
     await client.set_limit("service", running_per_key=1)
     await client.store.publish_types(conn, [limited_task.spec])
