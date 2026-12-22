@@ -52,7 +52,7 @@ One application can use all three.
 | Tasks at once per customer | Any number | Per task type instead | One (`lock`) | Any number via partitions | No |
 | SQLite | Tests and small deployments | No | No | Yes | No |
 | Code | Functions | Functions | Functions | Deterministic workflows with steps | Functions |
-| After the death of a worker | Again within 20 s, with a retry left | Again after 30 s | With a periodic task of yours | With Conductor or a restart | With `acks_late` |
+| After the death of a worker | Again within 20 s, with a retry left | Again within about 30 s | With a periodic task of yours | With Conductor or a restart | With `acks_late` |
 | Resumes a workflow by replay after a crash | No | No | No | Yes | No |
 | Dashboard | Included | Included | Django admin | Conductor | Flower |
 | Sandboxed programs and agent machines | Yes | No | No | No | No |
@@ -61,7 +61,7 @@ PgQueuer and Procrastinate support in-memory tests. PgQueuer runs these tests in
 DBOS 3.9.0 needs a synchronous SQLAlchemy connection to its database for a shared transaction.
 DBOS recommends PostgreSQL for production. Conductor is separate. For Celery 5.7.0, install Flower separately.
 
-The authors of Fronta killed a worker of each PostgreSQL queue in the middle of a task (`kill -9`, default settings).
+The authors of Fronta killed a worker in the middle of a task (`kill -9`, default settings).
 With Fronta 0.7.0, the task started again after 14 s (median of 5), and with PgQueuer 2.4.0 after 26 s.
 Procrastinate needs a periodic task for this. [Script](benchmarks/compare.py) · [Results](benchmarks/COMPARISON.md)
 
