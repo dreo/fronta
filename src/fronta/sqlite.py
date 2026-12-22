@@ -411,6 +411,9 @@ class SqliteStore(SqliteFeeds, SqliteRuns):
         )
         raise TypeError(msg)
 
+    def waits(self, tx: Handle | Bound) -> bool:
+        return not isinstance(tx, Bound) or tx.waits
+
     def in_transaction(self, tx: Open | Bound) -> bool:
         """So the hints go out at once. Each worker sees the commit itself, see `listen()`.
 
@@ -468,16 +471,17 @@ class SqliteStore(SqliteFeeds, SqliteRuns):
         """`tasks` differ only in input, key and limit key."""
         if not tasks:
             return []
-        texts = await asyncio.to_thread(_json_list, tasks)  # a large call: not on the event loop
+        compute = asyncio.to_thread if self.waits(tx) else _at_once
+        texts = await compute(_json_list, tasks)  # a large call: not on the event loop
         values = {**_shared_values(tasks[0]), "tasks": texts}
         if tasks[0].run_id is None:
             rows = await tx.rows(queue.ENQUEUE_MANY, values)
-            return await asyncio.to_thread(_ids, tasks, rows)
+            return await compute(_ids, tasks, rows)
         assert not isinstance(tx, Short)  # noqa: S101  # a run always has an open transaction
         async with self.atomic(tx):
             rows = await tx.rows(queue.ENQUEUE_MANY, values)
             foreign = {id for id, _, run_id in rows if run_id != tasks[0].run_id}
-            ids = await asyncio.to_thread(_ids, tasks, rows)
+            ids = await compute(_ids, tasks, rows)
             for task, task_id in zip(tasks, ids, strict=True) if foreign else ():
                 if task_id in foreign:
                     raise key_in_use(task_id, task)
@@ -833,6 +837,10 @@ _PARKED = (
 async def _finds(tx: Handle, sql: str, params: Params = ()) -> bool:
     """Whether there is something to write. Workers without work leave the write lock alone."""
     return await tx.read(lambda db: db.execute(sql, params).fetchone()) is not None
+
+
+async def _at_once[*Ts, T](function: Callable[[*Ts], T], *args: *Ts) -> T:
+    return function(*args)
 
 
 def _unpark_unlimited(db: sqlite3.Connection) -> dict[str, int]:

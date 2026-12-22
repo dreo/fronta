@@ -1192,8 +1192,16 @@ writes; execute `BEGIN IMMEDIATE` first. Three traps:
   "database is locked" when another process has written in between.
 - With an SQLAlchemy `AsyncConnection`, call `begin()` before you take the driver connection. Without it,
   SQLAlchemy does not know about the transaction and its `commit()` does nothing.
-- A plain `sqlite3` connection blocks your event loop while it waits for the lock. If a
-  `client.transaction()` of the same process holds the lock, both wait until "database is locked".
+- **A plain `sqlite3` connection waits for the lock on your event loop.** If the lock belongs to somebody who
+  needs the same loop to reach the commit, both wait until "database is locked", or until the worker ends with
+  exit code 70. That can be an `on_events` or a `client.transaction()` of this process, or your own request.
+  `aiosqlite` does not block the loop. With `sqlite3`:
+  - In a process with a `Worker`, write in a thread (`asyncio.to_thread`). For `bind`, open the connection with
+    `check_same_thread=False`, execute `BEGIN IMMEDIATE` in a thread, and go on in the event loop.
+  - Until your commit, `await` only calls of Fronta on this connection: they never give control back to the loop.
+
+In `on_events` and `decide_start`, write with `run.conn`, not with a connection of your own: that one can wait for
+the lock that the run holds.
 
 **Speed** (commit 5 ms): about 2,100 tasks without work per second with `FRONTA_CONCURRENCY=64`, also with more
 processes; 143 enqueues per second one after another, 4,800 at the same time; from the enqueue to the start 21 to

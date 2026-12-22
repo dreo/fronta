@@ -162,6 +162,10 @@ def _has_pending(db: sqlite3.Connection) -> bool:
     return db.execute(f"{_PENDING} LIMIT 1").fetchone() is not None
 
 
+async def _directly(operation: Awaitable[None]) -> None:
+    await operation
+
+
 async def _read(tx: Open | Bound, sql: str, params: Params) -> list[Any]:
     """Without the write lock, which workflow code takes with its first write."""
     if isinstance(tx, Bound):
@@ -357,16 +361,19 @@ class SqliteRuns:
             for statement in statements:
                 await tx.execute(statement)
 
+        finish = finish_cleanup
         if isinstance(tx, Bound):
             await tx.begin()
+            if not tx.waits:  # then nothing can cancel it in the middle
+                finish = _directly
         await tx.execute("SAVEPOINT fronta_run")
         try:
             yield
         except BaseException:
             with contextlib.suppress(sqlite3.Error):  # the first error has ended the transaction
-                await finish_cleanup(end("ROLLBACK TO fronta_run", "RELEASE fronta_run"))
+                await finish(end("ROLLBACK TO fronta_run", "RELEASE fronta_run"))
             raise
-        await finish_cleanup(end("RELEASE fronta_run"))
+        await finish(end("RELEASE fronta_run"))
 
     async def open_run(self, tx: Open | Bound, workflow: str, key: str) -> RunRow:
         values = {"workflow": workflow, "key": key, "now": time.time()}

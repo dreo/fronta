@@ -922,6 +922,10 @@ class PostgresStore(PostgresRuns):
             raise TypeError(msg)
         return conn
 
+    def waits(self, conn: Conn) -> bool:
+        del conn
+        return True
+
     def in_transaction(self, conn: Conn) -> bool:
         info = conn.info
         return (

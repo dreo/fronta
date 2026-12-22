@@ -268,7 +268,8 @@ class Transaction:
         run: Run | None,
         **options: Any,  # noqa: ANN401  # the options of `enqueue_many`
     ) -> list[int]:
-        new = await _new_tasks(self._client.settings, task, inputs, **options)
+        waits = self._client.store.waits(self.conn)
+        new = await _new_tasks(self._client.settings, task, inputs, waits=waits, **options)
         self._check_active()
         if run is not None:
             await run._check_open()
@@ -910,6 +911,7 @@ async def _new_tasks[I: BaseModel](  # noqa: PLR0913  # the public enqueue signa
     key: str | Sequence[str | None] | None,
     limit_key: str | Sequence[str | None] | None,
     metadata: JSON,
+    waits: bool = True,
 ) -> list[NewTask]:
     check_definition(task)
     common = NewTask(
@@ -940,7 +942,7 @@ async def _new_tasks[I: BaseModel](  # noqa: PLR0913  # the public enqueue signa
             error = PayloadTooLarge if isinstance(exc, PayloadTooLarge) else InvalidInput
             msg = f"inputs[{n}]: {exc}"
             raise error(msg) from exc
-        if time.monotonic() > pause_at:
+        if waits and time.monotonic() > pause_at:
             await asyncio.sleep(0)
             pause_at = time.monotonic() + _ENCODE_SLICE_S
     return new

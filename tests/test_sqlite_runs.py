@@ -505,3 +505,31 @@ async def test_code_cannot_lose_a_call_that_it_has_cancelled(client):
         await _seen(client, 1)
     assert len(workflow.calls) == 2
     assert len(await client.list_tasks()) == 1
+
+
+async def test_a_plain_connection_never_gives_control_back_inside_a_transaction(client):
+    """Two requests at once in one event loop: the second waits for the lock of the file, and it
+    blocks the loop. So the first one must reach its commit without a pause."""
+    path, workflow = client.settings.dsn.removeprefix("sqlite:///"), Seen()
+
+    async def request(n):
+        with contextlib.closing(sqlite3.connect(path, timeout=0)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            bound = client.bind(db)
+            await bound.enqueue(sleep_task, In(n=n), key=f"one-{n}")
+            await bound.enqueue_many(sleep_task, [In(n=n)] * 5_000)
+            async with bound.run(workflow, "shared") as run:
+                run.state["last"] = n
+                await run.enqueue(sleep_task, In(n=n))
+                await run.enqueue_many(sleep_task, [In(n=n)] * 2)
+            with contextlib.suppress(ZeroDivisionError):
+                async with bound.run(workflow, "undone") as run:
+                    await run.enqueue(sleep_task, In(n=n))
+                    _ = 1 / 0
+            db.commit()
+
+    await asyncio.gather(*(request(n) for n in range(3)))
+    assert [run.key for run in await client.list_runs()] == ["shared"]
+    async with client.transaction() as tx:
+        cursor = await tx.conn.execute("SELECT count(*) FROM fronta_tasks")
+        assert (await cursor.fetchone())[0] == 3 * (1 + 5_000 + 3)

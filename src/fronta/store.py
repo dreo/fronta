@@ -140,6 +140,9 @@ class Store[TxT](Protocol):
         If the connection commits each statement by itself, the block is one transaction.
         """
 
+    def waits(self, tx: TxT) -> bool:
+        """False: a call with this handle must not give control back to the event loop."""
+
     def in_transaction(self, tx: TxT) -> bool:
         """Whether a transaction is open on a handle of `join()`. Asks only local values."""
 

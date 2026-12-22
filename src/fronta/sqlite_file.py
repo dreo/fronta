@@ -537,6 +537,9 @@ class Bound:
 
     def __init__(self, conn: Any) -> None:  # noqa: ANN401  # aiosqlite is no dependency of Fronta
         self._conn = conn
+        self.waits = not isinstance(conn, sqlite3.Connection)
+        """False: no call may give control back to the event loop. The application holds the lock of
+        the file, and its next request would block the loop until the first one has committed."""
 
     async def execute(self, sql: str, params: Params = ()) -> Any:  # noqa: ANN401  # its own cursor
         cursor = await _awaited(self._conn.execute(sql, params))
