@@ -3,6 +3,25 @@
 The rules behind the [README](README.md). Before 1.0, each release can change them: see the
 [changelog](CHANGELOG.md). The SQL in the examples is for PostgreSQL; [SQLite](#sqlite) needs `?` for `%s`.
 
+Many examples use this file:
+
+```python
+# words.py
+import fronta
+from pydantic import BaseModel
+
+client = fronta.Client()  # the database in FRONTA_DSN
+
+
+class Text(BaseModel):
+    text: str
+
+
+@fronta.task("word_count", input=Text)
+async def word_count(ctx: fronta.Context, job: Text) -> dict[str, int]:
+    return {"words": len(job.text.split())}
+```
+
 ## Scope
 
 - The client, the server and workers for functions run on Linux and macOS, workers with
@@ -899,7 +918,14 @@ for CodeRange` and needs a higher `memory` or None. Each thread counts with its 
 
 **Experimental.** A small Linux computer for each key, for example for each chat of an agent. It starts with the
 first command. It stops when nobody uses it, and its folder `/work` is there again at the next command, also months
-later. [Which way to run a program](README.md#three-ways-to-run-work) compares it with a process task.
+later. One application can use all three ways to run work:
+
+| | Function (`@fronta.task`) | [Process task](#sandboxed-processes) | Machine |
+|---|---|---|---|
+| For | your own code | a program that you do not trust | an agent that works with a shell |
+| Runs in | the worker | a `bwrap` sandbox on Linux, next to the worker | Docker, or a virtual machine at Cloudflare |
+| Starts | in a running worker | clean, for each task | once for each key; its commands build on each other |
+| Files | those of the worker | gone at the end | `/work` stays, also for months |
 
 ```python
 from fronta.machines.docker import DockerMachines
