@@ -74,7 +74,7 @@ type Conn = psycopg.AsyncConnection[Any]
 """Any connection. SQL that runs on a caller's connection must set its own row factory; Fronta's
 own connections return tuples."""
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 """Raise it with every change of the tables or functions. Clients require exactly it."""
 
 _OTHER_SCHEMA = (
@@ -117,8 +117,8 @@ _SUMMARY_COLUMNS = (
 )  # fmt: skip
 
 _TASK_TYPE_COLUMNS = (
-    "name", "executor", "input_schema", "output_schema", "tags", "limit_name", "paused",
-    "fingerprint", "updated_at",
+    "name", "executor", "input_schema", "output_schema", "tags", "limit_name", "retries",
+    "paused", "fingerprint", "updated_at",
 )  # fmt: skip
 
 
@@ -1231,6 +1231,7 @@ class PostgresStore(PostgresRuns):
                     "output_schema": s.output_schema,
                     "tags": s.tags,
                     "limit_name": s.limit_name,
+                    "retries": s.retries,
                     "fingerprint": s.fingerprint,
                     "seen": p.replaced,
                 }

@@ -39,9 +39,8 @@ def test_task_decorator_builds_a_definition_with_defaults():
     assert (sleep_task.limit, sleep_task.tags) == (None, ())
 
 
-@pytest.mark.parametrize("name", ["retries", "max_attempts", "attempt_timeout", "backoff"])
-def test_a_definition_takes_no_retry_rules(name):
-    """The place that enqueues knows what a repetition costs; the task only names final errors."""
+@pytest.mark.parametrize("name", ["max_attempts", "backoff", "attempt_timeout"])
+def test_a_definition_has_only_the_number_of_retries_and_a_time_limit(name):
     with pytest.raises(TypeError, match=name):
         task("t", input=In, **{name: 1})
     with pytest.raises(TypeError, match=name):
@@ -189,8 +188,43 @@ def test_fingerprint_is_stable_and_changes_with_the_published_fields():
     spec = sleep_task.spec
     assert spec.fingerprint == sleep_task.spec.fingerprint
     assert len(spec.fingerprint) == 64
-    other = replace(spec, limit_name="service")
-    assert other.fingerprint != spec.fingerprint
+    for other in (replace(spec, limit_name="service"), replace(spec, retries=1)):
+        assert other.fingerprint != spec.fingerprint
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"retries": -1}, {"retries": True}, {"retries": None}, {"timeout_s": 0}, {"timeout_s": -1},
+     {"timeout_s": float("nan")}, {"timeout_s": float("inf")}],
+)  # fmt: skip
+def test_wrong_retries_and_time_limits_are_rejected(options):
+    with pytest.raises(ValueError, match=r"retries|timeout_s"):
+        task("x", input=In, **options)(_nothing)
+
+
+async def _nothing(ctx, inp) -> None: ...
+
+
+async def test_the_retries_of_the_definition_count_unless_a_call_gives_its_own(client):
+    steady = task("steady", input=In, retries=4)(_nothing)
+    program = process_task("program", ["true"], input=In, retries=2)
+
+    async def starts(*ids: int) -> list[int]:
+        return [(await client.get_task(id)).max_attempts for id in ids]
+
+    async with client.transaction() as tx:
+        ids = [await tx.enqueue(steady, In()), await tx.enqueue(steady, In(), retries=0)]
+        ids += await tx.enqueue_many(steady, [In(), In()])
+    assert await starts(*ids) == [5, 1, 5, 5]
+    ids = [await client.enqueue(program, In()), await client.enqueue(steady, In(), retries=9)]
+    ids += await client.enqueue_many(steady, [In()], retries=1)
+    async with client.run(Flow(), "one") as run:
+        ids += [await run.enqueue(steady, In()), *await run.enqueue_many(program, [In()])]
+    assert await starts(*ids) == [3, 10, 2, 5, 3]
+
+
+class Flow:
+    async def on_events(self, run, events) -> None: ...
 
 
 def test_input_schema_is_the_pydantic_validation_schema():
@@ -244,6 +278,11 @@ async def test_worker_start_publishes_schemas_and_limits(client, conn, run_worke
     assert rows["sleep"].output_schema == sleep_task.spec.output_schema
     assert rows["sleep"].fingerprint == sleep_task.spec.fingerprint
     assert rows["limited"].limit_name == "service"
+    steady = task("sleep", input=In, retries=4)(_nothing)
+    async with run_worker(Worker(client, [steady])):
+        row = await client.store.get_task_type(conn, "sleep")
+    assert row is not None
+    assert (rows["sleep"].retries, row.retries) == (0, 4)
 
 
 async def test_same_name_different_fingerprint_last_writer_wins_with_a_warning(

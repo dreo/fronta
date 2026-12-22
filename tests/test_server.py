@@ -145,6 +145,20 @@ async def test_list_task_types_returns_the_published_definitions(api):
     assert row["fingerprint"] == sleep_task.spec.fingerprint
 
 
+async def test_the_retries_of_the_type_count_for_rest_and_mcp(client, conn, api, server):
+    await client.store.publish_types(conn, [replace(sleep_task.spec, retries=6)])
+    (row,) = (await api.get("/task-types")).json()
+    assert row["retries"] == 6
+    ids = [
+        (await api.post("/tasks", json={"type": "sleep", "input": {}, **more})).json()["id"]
+        for more in ({}, {"retries": 0}, {"retries": None})
+    ]
+    async with mcp_session(server) as session:
+        added = await session.call_tool("enqueue", {"type": "sleep", "input": {}})
+        ids.append(added.structured_content["id"])
+    assert [(await client.get_task(id)).max_attempts for id in ids] == [7, 1, 7, 7]
+
+
 @pytest.mark.usefixtures("published")
 async def test_enqueue_get_and_cancel_through_rest(client, api):
     created = await api.post(

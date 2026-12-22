@@ -32,7 +32,6 @@ There are also a [sandbox](#a-program-in-a-sandbox) for programs that you do not
 | You need | Look at |
 |---|---|
 | An API that stays the same. Fronta is **alpha**: a release can change the API and the tables, and it takes over no tasks from the release before | [Procrastinate][procrastinate] (also on PostgreSQL), [Celery][celery] |
-| Many periodic tasks. Fronta has no cron, only a [recipe](REFERENCE.md#each-night) | [Procrastinate][procrastinate] |
 | A long function that goes on in the middle after a crash | [DBOS][dbos], [Temporal][temporal], [Hatchet][hatchet] |
 | Control of your own long programs on one machine, for example crawlers | systemd |
 
@@ -148,7 +147,7 @@ async def test_word_count() -> None:
 Retries, limits, transactions and workflows work here as in production. Set `FRONTA_BACKOFF_S=0` for the tests, so
 that they do not wait before a retry. [More about tests](REFERENCE.md#test-your-application).
 
-## Retries, limits and pauses
+## Retries, limits and schedules
 
 ```python
 class Page(BaseModel):
@@ -163,11 +162,12 @@ await client.set_limit("website", rate=50, running_per_key=3)  # once, in a depl
 await client.enqueue(fetch, Page(url="https://example.com"), retries=4, limit_key="customer-7")
 ```
 
-**Retries** belong to the call. A task starts at most `1 + retries` times, with a growing pause between the
-starts. The default is 0: after an error, or if its worker dies, the task does not start again. A shutdown, for
-example at a deploy, uses no start: the task starts again on the next worker. So a repetition must do no harm. A task
-raises `fronta.NonRetryableError` if a repetition makes no sense. After a failure, `task.reason`
-[says why](REFERENCE.md#retries-and-reasons), and `await client.requeue(task_id)` starts the task once more.
+**Retries** belong to the call, or to the definition for all calls: `@fronta.task(..., retries=4)`. A task starts at
+most `1 + retries` times, with a growing pause between the starts. The default is 0: after an error, or if its worker
+dies, the task does not start again. A shutdown, for example at a deploy, uses no start: the task starts again on the
+next worker. So a repetition must do no harm. A task raises `fronta.NonRetryableError` if a repetition makes no sense.
+After a failure, `task.reason` [says why](REFERENCE.md#retries-and-reasons), and `await client.requeue(task_id)`
+starts the task once more.
 
 **Limits** have a name and belong to the database. Here 50 tasks start per second (after a quiet time, up to 5 of
 them at once: `burst=`), and 3 run at once for each customer. The others wait and do not hold up other customers.
@@ -176,6 +176,16 @@ them at once: `burst=`), and 3 run at once for each customer. The others wait an
 
 **Pauses** are for incidents: after `fronta pause --tag external` or `await client.pause(task="fetch")`, no worker
 starts such a task, until `resume`.
+
+**Schedules** start a task at the times of a cron expression. They belong to the database too, so nothing else has to
+run for them. The script can repeat the call at each deployment; a changed time counts at once:
+
+```python
+await client.set_schedule("front-page", "0 3 * * mon-fri", fetch, Page(url="https://example.com"))
+```
+
+There is one task of a schedule at a time, and a time that passes while no worker runs is made up for once.
+[All rules](REFERENCE.md#schedules).
 
 Other options of `enqueue` are `run_at` (a `datetime` with a time zone), `priority` (higher first) and `key`:
 while a task with this key waits or runs, a second call adds nothing and returns its id. `enqueue_many` adds
@@ -320,7 +330,7 @@ tasks that do no work: [all of them, and how to measure your own](benchmarks/RES
 
 - Let systemd or your container platform restart the workers. After SIGTERM, a worker gives its tasks 30 s
   to end ([how long a stop can take](REFERENCE.md#stop-a-worker)). If a worker dies, the others find its tasks
-  after up to 50 s.
+  after up to 20 s.
 - All functions of a worker share one event loop. Put blocking calls into `asyncio.to_thread`, and let
   `asyncio.CancelledError` pass.
 - Finished tasks are deleted after 7 days. [All settings](REFERENCE.md#configuration) are `FRONTA_*` variables.

@@ -260,6 +260,22 @@ async def test_attempt_timeout_cancels_the_handler_and_retries(client, dsn, run_
     assert (final.attempt, final.reason) == (2, Reason.TIMEOUT)
 
 
+async def test_the_time_limit_of_a_definition_replaces_the_one_of_the_worker(
+    client, dsn, run_worker
+):
+    async def wait(_ctx, inp) -> None:
+        await asyncio.sleep(inp.sleep_s)
+
+    short = task("short", input=In, timeout_s=0.3)(wait)
+    long = task("long", input=In, timeout_s=30)(wait)
+    impatient = Client(settings=settings_with(dsn, attempt_timeout_s=0.5))
+    async with run_worker(Worker(impatient, [short, long])):
+        cut, whole = [await client.enqueue(one, In(sleep_s=1.5)) for one in (short, long)]
+        await settled(client, whole, State.SUCCEEDED)
+        row = await settled(client, cut, State.FAILED)
+    assert (row.reason, row.error) == (Reason.TIMEOUT, {"message": "attempt exceeded 0.3 s"})
+
+
 async def test_heartbeats_extend_the_lease_while_the_handler_runs(client, run_worker):
     async with run_worker(Worker(client, [sleep_task])):
         task_id = await client.enqueue(sleep_task, In(sleep_s=2.5))

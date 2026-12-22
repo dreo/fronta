@@ -350,6 +350,9 @@ class Store[TxT](Protocol):
         It waits for nobody: it skips locked runs, and runs that wait after `fail_run`.
         """
 
+    async def has_events(self, tx: TxT, workflow: str) -> bool:
+        """Whether a run of this workflow has undelivered events. It locks nothing."""
+
     async def run_events(
         self, tx: TxT, run: RunRow, limit: int, max_bytes: int
     ) -> tuple[list[int], list[RunEvent]]:

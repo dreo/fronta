@@ -68,6 +68,10 @@ def _check_integer(value: int, what: str, low: int, high: int) -> None:
         raise InvalidInput(msg)
 
 
+def check_retries(value: int) -> None:
+    _check_integer(value, "retries", 0, MAX_RETRIES)
+
+
 class State(StrEnum):
     QUEUED = "queued"
     RUNNING = "running"
@@ -248,6 +252,7 @@ class TaskTypeRow:
     output_schema: dict[str, Any] | None
     tags: list[str]
     limit_name: str | None
+    retries: int
     paused: bool
     fingerprint: str
     updated_at: datetime
@@ -263,6 +268,7 @@ class TaskTypeSpec:
     output_schema: dict[str, Any] | None
     tags: tuple[str, ...] = ()
     limit_name: str | None = None
+    retries: int = 0
 
     @property
     def fingerprint(self) -> str:
@@ -274,6 +280,7 @@ class TaskTypeSpec:
                 "output_schema": self.output_schema,
                 "tags": self.tags,
                 "limit_name": self.limit_name,
+                "retries": self.retries,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -485,7 +492,7 @@ class NewTask:
         check_name(self.type)
         check_key(self.key, "key")
         check_key(self.limit_key, "limit_key")
-        _check_integer(self.retries, "retries", 0, MAX_RETRIES)
+        check_retries(self.retries)
         _check_integer(self.priority, "priority", MIN_PRIORITY, MAX_PRIORITY)
         if self.run_at is not None:
             check_run_at(self.run_at)

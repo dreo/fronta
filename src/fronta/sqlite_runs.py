@@ -424,6 +424,10 @@ class SqliteRuns:
             tx.seen = _Seen(run.id, state=row[3], cancelled_at=row[4])
         return run
 
+    async def has_events(self, tx: Handle, workflow: str) -> bool:
+        query = "SELECT 1 FROM fronta_run_events WHERE workflow = ? LIMIT 1"
+        return await tx.read(lambda db: db.execute(query, (workflow,)).fetchone()) is not None
+
     async def run_events(
         self, tx: Open, run: RunRow, limit: int, max_bytes: int
     ) -> tuple[list[int], list[RunEvent]]:

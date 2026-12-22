@@ -763,6 +763,7 @@ function dashboard() {
         sample[name] = prop.default !== undefined ? prop.default : ({ integer: 0, number: 0, boolean: false, array: [], object: {} }[kind] ?? '');
       }
       this.form.input = JSON.stringify(sample, null, 2);
+      this.form.retries = type.retries;
     },
     enqueue() {
       return this.act(async () => {

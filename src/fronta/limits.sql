@@ -174,16 +174,17 @@ BEGIN
     IF EXISTS (SELECT 1 FROM jsonb_to_recordset(p_types) t(name text, seen text)
         LEFT JOIN fronta.task_types ty ON ty.name = t.name WHERE ty.fingerprint IS DISTINCT FROM t.seen)
     THEN RETURN false; END IF;
-    INSERT INTO fronta.task_types AS ty (name, executor, input_schema, output_schema, tags, limit_name, paused,
-        fingerprint, updated_at)
-    SELECT t.name, t.executor, t.input_schema, t.output_schema, t.tags, t.limit_name,
+    INSERT INTO fronta.task_types AS ty (name, executor, input_schema, output_schema, tags, limit_name, retries,
+        paused, fingerprint, updated_at)
+    SELECT t.name, t.executor, t.input_schema, t.output_schema, t.tags, t.limit_name, t.retries,
         fronta.is_paused(t.name, t.tags), t.fingerprint, clock_timestamp()
     FROM jsonb_to_recordset(p_types) t(name text, executor text, input_schema jsonb, output_schema jsonb,
-        tags text[], limit_name text, fingerprint text, seen text)
+        tags text[], limit_name text, retries integer, fingerprint text, seen text)
     WHERE t.fingerprint IS DISTINCT FROM t.seen
     ON CONFLICT (name) DO UPDATE SET
         executor = EXCLUDED.executor, input_schema = EXCLUDED.input_schema,
         output_schema = EXCLUDED.output_schema, tags = EXCLUDED.tags, limit_name = EXCLUDED.limit_name,
+        retries = EXCLUDED.retries,
         paused = EXCLUDED.paused, fingerprint = EXCLUDED.fingerprint, updated_at = EXCLUDED.updated_at;
     RETURN true;
 END;

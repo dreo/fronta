@@ -102,6 +102,10 @@ class PostgresRuns:
             await cur.execute(query, params)
             return [RunRow(**rec) for rec in await cur.fetchall()]
 
+    async def has_events(self, conn: Conn, workflow: str) -> bool:
+        query = "SELECT 1 FROM fronta.run_events WHERE workflow = %s LIMIT 1"
+        return await (await conn.execute(query, (workflow,))).fetchone() is not None
+
     async def run_events(
         self, conn: Conn, run: RunRow, limit: int, max_bytes: int
     ) -> tuple[list[int], list[RunEvent]]:

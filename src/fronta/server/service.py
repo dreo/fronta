@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -145,7 +145,7 @@ class Service:
         task_type: str,
         input: dict[str, Any],
         *,
-        retries: int = 0,
+        retries: int | None = None,
         priority: int = 0,
         run_at: datetime | None = None,
         key: str | None = None,
@@ -161,14 +161,17 @@ class Service:
         new = NewTask(
             type=task_type,
             input_json=encoded,
-            retries=retries,
+            retries=0 if retries is None else retries,
             priority=priority,
             run_at=run_at,
             key=key,
             limit_key=limit_key,
             metadata_json=encode_metadata(metadata, self.settings.progress_cap),
         )
-        self._validate(await self._task_type(task_type), input)
+        published = await self._task_type(task_type)
+        self._validate(published, input)
+        if retries is None:
+            new = replace(new, retries=published.retries)
         return await self.client._enqueue(new)
 
     def _validate(self, row: TaskTypeRow, input: dict[str, Any]) -> None:

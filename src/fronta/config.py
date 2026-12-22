@@ -34,9 +34,9 @@ class Settings(BaseSettings):
     )
 
     # Liveness
-    lease_s: float = Field(30.0, gt=0, allow_inf_nan=False)
-    heartbeat_s: float = Field(10.0, gt=0, allow_inf_nan=False)
-    reaper_interval_s: float = Field(15.0, gt=0, allow_inf_nan=False)
+    lease_s: float = Field(15.0, gt=0, allow_inf_nan=False)
+    heartbeat_s: float = Field(5.0, gt=0, allow_inf_nan=False)
+    reaper_interval_s: float = Field(3.0, gt=0, allow_inf_nan=False)
     grace_s: float = Field(30.0, ge=0, allow_inf_nan=False)
     kill_timeout_s: float = Field(5.0, gt=0, allow_inf_nan=False)
 

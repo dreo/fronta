@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS fronta_task_types (
     output_schema TEXT,                                         -- NULL = any JSON value
     tags          TEXT NOT NULL,
     limit_name    TEXT,                                         -- its row in `fronta_limits` can be missing
+    retries       INTEGER NOT NULL,                             -- if an enqueue by name gives none
     paused        INTEGER NOT NULL,                             -- derived from `fronta_pauses`
     fingerprint   TEXT NOT NULL,
     updated_at    REAL NOT NULL

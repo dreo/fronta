@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Generic, Protocol
 
@@ -20,7 +21,7 @@ from typing_extensions import TypeVar
 
 from fronta import codec
 from fronta.errors import InvalidInput, PayloadTooLarge
-from fronta.model import Executor, Sandbox, TaskTypeSpec, check_name
+from fronta.model import Executor, Sandbox, TaskTypeSpec, check_name, check_retries
 
 if TYPE_CHECKING:
     import asyncio
@@ -84,8 +85,14 @@ class TaskDefinition(Generic[InputT, OutputT]):
         handler: Handler[InputT, OutputT] | None,
         limit: str | None,
         tags: Sequence[str],
+        retries: int = 0,
+        timeout_s: float | None = None,
     ) -> None:
         check_name(name)
+        check_retries(retries)
+        if timeout_s is not None and not 0 < timeout_s < math.inf:
+            msg = f"timeout_s must be a positive number of seconds, got {timeout_s!r}"
+            raise InvalidInput(msg)
         if limit is not None:
             check_name(limit, "limit name")
         if isinstance(tags, str):
@@ -99,6 +106,8 @@ class TaskDefinition(Generic[InputT, OutputT]):
         self.handler = handler
         self.limit = limit
         self.tags = tuple(sorted(set(tags)))
+        self.retries = retries
+        self.timeout_s = timeout_s  # None: `attempt_timeout_s` of the worker
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self.name!r}>"
@@ -116,6 +125,7 @@ class TaskDefinition(Generic[InputT, OutputT]):
             ),
             tags=self.tags,
             limit_name=self.limit,
+            retries=self.retries,
         )
 
     def encode_input(self, input: InputT | Mapping[str, Any], cap: int) -> str:
@@ -160,6 +170,7 @@ class ProcessTaskDefinition(TaskDefinition[InputT, dict[str, Any]]):
         sandbox: Sandbox,
         limit: str | None,
         tags: Sequence[str],
+        retries: int = 0,
     ) -> None:
         if not argv:
             msg = "argv must not be empty"
@@ -171,6 +182,8 @@ class ProcessTaskDefinition(TaskDefinition[InputT, dict[str, Any]]):
             handler=None,
             limit=limit,
             tags=tags,
+            retries=retries,
+            timeout_s=sandbox.max_seconds,
         )
         self.argv = argv
         self.sandbox = sandbox
@@ -206,18 +219,23 @@ def _can_be_awaited(handler: object) -> bool:
     )
 
 
-def task[InputT: BaseModel, OutputT](
+def task[InputT: BaseModel, OutputT](  # noqa: PLR0913  # one keyword per field
     name: str,
     *,
     input: type[InputT],
     output: type[BaseModel] | None = None,
     limit: str | None = None,
     tags: Sequence[str] = (),
+    retries: int = 0,
+    timeout_s: float | None = None,
 ) -> Callable[[Handler[InputT, OutputT]], TaskDefinition[InputT, OutputT]]:
     """Declare an asyncio task type. Decorates `async def handler(ctx, input) -> output`.
 
     `limit` names a limit that `Client.set_limit` sets; until then the tasks wait. Several types can
     share one limit. `Client.pause` can stop all types that have one of these `tags`.
+
+    `retries` counts for each enqueue that does not give its own number. An attempt may take
+    `timeout_s` seconds; without it, the setting `attempt_timeout_s` of the worker counts.
     """
 
     def decorate(handler: Handler[InputT, OutputT]) -> TaskDefinition[InputT, OutputT]:
@@ -234,6 +252,8 @@ def task[InputT: BaseModel, OutputT](
             handler=handler,
             limit=limit,
             tags=tags,
+            retries=retries,
+            timeout_s=timeout_s,
         )
 
     return decorate
@@ -247,8 +267,12 @@ def process_task[InputT: BaseModel](  # noqa: PLR0913  # one keyword per field
     sandbox: Sandbox | None = None,
     limit: str | None = None,
     tags: Sequence[str] = (),
+    retries: int = 0,
 ) -> ProcessTaskDefinition[InputT]:
-    """Declare a sandboxed process task type. `argv[0]` is resolved inside the sandbox."""
+    """Declare a sandboxed process task type. `argv[0]` is resolved inside the sandbox.
+
+    The time limit of an attempt is `Sandbox.max_seconds`.
+    """
     if isinstance(argv, (str, bytes)):
         msg = f"argv must be a list with one text for each argument, got the single text {argv!r}"
         raise InvalidInput(msg)
@@ -259,4 +283,5 @@ def process_task[InputT: BaseModel](  # noqa: PLR0913  # one keyword per field
         sandbox=sandbox or Sandbox(),
         limit=limit,
         tags=tags,
+        retries=retries,
     )

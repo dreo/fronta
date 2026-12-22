@@ -101,13 +101,13 @@ def make_mcp(service: Service, body_limit: int) -> tuple[MCPServer[Any], ASGIApp
     @tool(
         name="enqueue",
         description="Enqueue a task; returns its id (dedupe by key). It starts at most"
-        " 1 + `retries` times.",
+        " 1 + `retries` times; without `retries`, the number of its type counts.",
     )
     async def enqueue(  # noqa: PLR0913  # the operation's parameters, as specified
         type: str,
         input: dict[str, Any],
         *,
-        retries: Integer = 0,
+        retries: Integer | None = None,
         priority: Integer = 0,
         run_at: str | None = None,
         key: str | None = None,

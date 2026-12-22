@@ -15,7 +15,7 @@ from weakref import WeakValueDictionary
 
 from pydantic import TypeAdapter
 
-from fronta import codec
+from fronta import codec, schedule
 from fronta.cleanup import finish_cleanup
 from fronta.config import Settings
 from fronta.definitions import check_definition
@@ -105,7 +105,7 @@ class Transaction:
         task: TaskDefinition[I, Any],
         input: I | Mapping[str, Any],
         *,
-        retries: int = 0,
+        retries: int | None = None,
         priority: int = 0,
         run_at: datetime | None = None,
         key: str | None = None,
@@ -225,7 +225,9 @@ class Transaction:
         **options: Any,  # noqa: ANN401  # the options of `enqueue`
     ) -> int:
         self._check_active()
-        new = _new_task(self._client.settings, task, input, **options)
+        return await self._add(_new_task(self._client.settings, task, input, **options), run)
+
+    async def _add(self, new: NewTask, run: Run | None) -> int:
         if run is not None:
             new = _of_run(new, run)
         async with self._client._advised():
@@ -233,7 +235,7 @@ class Transaction:
             task_id = await self._client.store.enqueue(self.conn, new)
         if task_id in cancelling:
             raise key_cancelled(task_id, new)
-        self._wake_at_the_end(_queued(task.name))
+        self._wake_at_the_end(_queued(new.type))
         return task_id
 
     async def enqueue_many[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
@@ -241,7 +243,7 @@ class Transaction:
         task: TaskDefinition[I, Any],
         inputs: Sequence[I | Mapping[str, Any]],
         *,
-        retries: int = 0,
+        retries: int | None = None,
         priority: int = 0,
         run_at: datetime | None = None,
         key: str | Sequence[str | None] | None = None,
@@ -485,7 +487,7 @@ class Client:
         task: TaskDefinition[I, Any],
         input: I | Mapping[str, Any],
         *,
-        retries: int = 0,
+        retries: int | None = None,
         priority: int = 0,
         run_at: datetime | None = None,
         key: str | None = None,
@@ -496,7 +498,7 @@ class Client:
 
         The task starts at most `1 + retries` times, whatever stops it: an error, a timeout or the
         loss of its worker. Some errors permit no retry, see `Reason`. A shutdown uses no start:
-        the task is queued again at once.
+        the task is queued again at once. Without `retries`, the number of the definition counts.
         """
         return await self._enqueue(
             _new_task(
@@ -523,7 +525,7 @@ class Client:
         task: TaskDefinition[I, Any],
         inputs: Sequence[I | Mapping[str, Any]],
         *,
-        retries: int = 0,
+        retries: int | None = None,
         priority: int = 0,
         run_at: datetime | None = None,
         key: str | Sequence[str | None] | None = None,
@@ -752,6 +754,51 @@ class Client:
         async with self._short() as conn:
             return await self.store.limits(conn)
 
+    async def set_schedule[I: BaseModel](  # noqa: PLR0913  # the options of `enqueue`
+        self,
+        name: str,
+        cron: str,
+        task: TaskDefinition[I, Any],
+        input: I | Mapping[str, Any],
+        *,
+        timezone: str = "UTC",
+        jitter: timedelta | float = 0,
+        retries: int | None = None,
+        priority: int = 0,
+        limit_key: str | None = None,
+        metadata: JSON = None,
+    ) -> None:
+        """Start the task at the times of a cron expression: `0 3 * * mon-fri` or `*/15 * * * *`.
+
+        Call it at each deployment, like `set_limit`: the same values change nothing, and new ones
+        replace the task that waits for its time. One that is due or runs goes on.
+
+        `jitter` delays each start by a random time between 0 and this one (seconds), so that many
+        schedules with the same expression do not start at the same moment.
+
+        There is one task at a time: its end, after all retries, plans the next one. Times that pass
+        until then are left out. If no worker runs at a time, the task starts once, later.
+        """
+        new = _new_task(
+            self.settings,
+            task,
+            input,
+            retries=retries,
+            priority=priority,
+            run_at=None,
+            key=None,
+            limit_key=limit_key,
+            metadata=metadata,
+        )
+        jitter_s = jitter.total_seconds() if isinstance(jitter, timedelta) else float(jitter)
+        await schedule.set_schedule(
+            self, name, new, cron=cron, timezone=timezone, jitter_s=jitter_s
+        )
+
+    async def remove_schedule(self, name: str) -> None:
+        """End a schedule, if there is one. Its task that is due or runs goes on."""
+        await schedule.remove_schedule(self, name)
+
     async def _return_parked(self) -> int:
         """Return the parked tasks that no completion returns. Without rare events: none."""
         store, returned = self.store, 0
@@ -794,6 +841,8 @@ class Client:
     async def cancel_run(self, id: int) -> None:
         """Cancel all open tasks of a run and close it for good, like `Run.cancel`.
 
+        The run of a schedule stays open: this removes the schedule, until it is set again.
+
         `id`: a `RunRow.id`, so this needs no object of the workflow. A run that is cancelled
         already stays as it is. It waits for `on_events` and for others who have opened the run;
         `TimeoutError`: for longer than `statement_timeout_s`.
@@ -803,8 +852,12 @@ class Client:
             if locked is None:
                 msg = f"no run {id}"
                 raise RunNotFound(msg)
-            if locked[0].cancelled_at is None:
-                await tx._close_run(locked[0])
+            row = locked[0]
+            if row.workflow == schedule.Schedules.name:
+                async with Run(tx, row, schedule.Schedules())._block() as run:
+                    await schedule.cancel(run)
+            elif row.cancelled_at is None:
+                await tx._close_run(row)
 
     async def _get_run(self, id: int) -> RunDetail:
         """For the server and the CLI: the run with this `RunRow.id`, without a lock."""
@@ -876,7 +929,7 @@ def _new_task[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
     task: TaskDefinition[I, Any],
     input: I | Mapping[str, Any],
     *,
-    retries: int,
+    retries: int | None,
     priority: int,
     run_at: datetime | None,
     key: str | None,
@@ -887,7 +940,7 @@ def _new_task[I: BaseModel](  # noqa: PLR0913  # the public enqueue signature
     return NewTask(
         type=task.name,
         input_json=task.encode_input(input, settings.payload_cap),
-        retries=retries,
+        retries=task.retries if retries is None else retries,
         priority=priority,
         run_at=run_at,
         key=key,
@@ -905,7 +958,7 @@ async def _new_tasks[I: BaseModel](  # noqa: PLR0913  # the public enqueue signa
     task: TaskDefinition[I, Any],
     inputs: Sequence[I | Mapping[str, Any]],
     *,
-    retries: int,
+    retries: int | None,
     priority: int,
     run_at: datetime | None,
     key: str | Sequence[str | None] | None,
@@ -917,7 +970,7 @@ async def _new_tasks[I: BaseModel](  # noqa: PLR0913  # the public enqueue signa
     common = NewTask(
         type=task.name,
         input_json="",
-        retries=retries,
+        retries=task.retries if retries is None else retries,
         priority=priority,
         run_at=run_at,
         metadata_json=encode_metadata(metadata, settings.progress_cap),

@@ -9,8 +9,8 @@ The rules behind the [README](README.md). Before 1.0, each release can change th
   [process tasks](#sandboxed-processes) only on Linux. Python 3.12 or later. Windows is not supported.
 - The database is PostgreSQL 16 or later (18 is recommended) or [SQLite](#sqlite). Nothing else is necessary.
 - A task goes to any worker that has its type. There are no other queue names.
-- Fronta does not have: cron (but a workflow can [repeat a task each night](#each-night)), replay of workflow code, an end time for waiting tasks, a higher priority for
-  old tasks, cancellation of the tasks that a task has added, streaming of results, a global order, separate
+- Fronta does not have: replay of workflow code, an end time for waiting tasks, a higher priority for old tasks,
+  cancellation of the tasks that a task has added, streaming of results, a global order, separate
   tenants. It cannot make effects outside of the database happen exactly once.
 
 ## Promises
@@ -100,12 +100,14 @@ worker = fronta.Worker(client, [resize], lifespan=resources)
   its module is imported.
 - `input` is a Pydantic model. `output` is one too, or left out: then each JSON value is a result.
 - `limit` names a [limit](#limits), and `tags` are names for [`pause`](#pauses).
-- A definition has no retry rules: [`retries`](#retries-and-reasons) belongs to the call, the timeout and the
-  backoff to the [settings](#configuration) of the worker.
-- `fronta.process_task(name, argv, input=, sandbox=, limit=, tags=)` runs a
-  [program](#sandboxed-processes).
+- `retries=2` counts for each task that is added without its own [`retries`](#retries-and-reasons). The default
+  is 0. A new number does not change tasks that wait already.
+- `timeout_s=120` is the time limit of [one attempt](#cancel-and-timeout). Without it, the
+  [setting](#configuration) `FRONTA_ATTEMPT_TIMEOUT_S` of the worker counts.
+- `fronta.process_task(name, argv, input=, sandbox=, limit=, tags=, retries=)` runs a
+  [program](#sandboxed-processes). Its time limit is `Sandbox(max_seconds=)`.
 - A worker has only the types in its list. At its start, after its checks and its `lifespan` have succeeded, it
-  stores each definition in the database (name, JSON schemas, tags, limit), where the server and the limits use
+  stores each definition in the database (name, JSON schemas, tags, limit, retries), where the server and the limits use
   it. If two workers have different definitions with the same name, the last start counts, also for its limit,
   and the log has a warning. A worker that fails before stores nothing.
 - `lifespan` is optional. It opens what all tasks of a worker share, and closes it after the last one.
@@ -169,7 +171,7 @@ The call commits the task and returns its id. The input is an object of the mode
 
 | Option | Default | |
 |---|---|---|
-| `retries` | 0 | 0 to 2147483646 [more starts](#retries-and-reasons) |
+| `retries` | of the definition | 0 to 2147483646 [more starts](#retries-and-reasons) |
 | `priority` | 0 | a 32-bit integer, higher first. Use few different values: 1,000 of them make a claim 3 to 10 times slower, so a time stamp is a bad priority |
 | `run_at` | now | a `datetime` with a time zone, from 0001-01-02 to 9999-12-31 UTC |
 | `key` | None | 1 to 1024 bytes. While a task of this type with this key is queued or running, the call changes nothing and returns its id. After its end, the same key adds a new task |
@@ -208,6 +210,47 @@ returns the ids in the same order. Tasks of one priority also start in this orde
   `transaction()`.
 - Two calls with the same keys do not block each other for ever. Two transactions with several such calls
   can: then PostgreSQL ends one of them with an error. Use the same order of keys in both.
+
+### Schedules
+
+```python
+class Clean(BaseModel):
+    days: int
+
+
+@fronta.task("clean", input=Clean, retries=2)
+async def clean(ctx: fronta.Context, job: Clean) -> None: ...
+
+
+# In your deployment script, like `set_limit`:
+await client.set_schedule("clean", "0 3 * * *", clean, Clean(days=30), timezone="Europe/Prague")
+await client.remove_schedule("old-report")  # no error if there is none
+```
+
+- **A schedule is data in the database**, known by its name. Only `set_schedule` changes it: the start of a worker
+  does nothing. The same values again change nothing. New values replace the task that waits. If that one was due
+  already, the new one starts in its place. A task that runs goes on.
+- **One task at a time.** The next task waits in the queue with its `run_at`, so you see it like each other
+  task. When it has ended for good, also after a failure or a cancel, a worker plans the next one, up to about
+  `FRONTA_REAPER_INTERVAL_S` later. Times that pass until then are left out.
+- **If no worker runs at a time, the task starts once, later.** Times are not made up for one by one.
+- `remove_schedule` cancels the task that waits, but not one that runs.
+- Any worker can plan the next task, also one that does not have its type.
+- `cron` has the five fields minute, hour, day, month and weekday, with `*`, `1-5`, `*/15`, `8-18/2` and `1,15`. Months
+  can be `jan` to `dec`, and weekdays `sun` to `sat`; 0 and 7 are Sunday. If day and weekday are both restricted,
+  one of them is enough. The shortest interval is a minute.
+- `timezone` is an IANA name, by default `UTC`. When the clocks change, a time that the day does not have moves by the
+  change (02:30 becomes 03:30), and one that comes twice counts once. An expression with `*` for the hour goes by the
+  real time. A system without time zone data needs the package `tzdata`.
+- `jitter=600` (seconds or a `timedelta`, at most a day) delays each start by a new random time of up to 10 minutes. Use
+  it if many schedules have the same expression. Keep it shorter than the interval: a time that passes meanwhile is
+  left out.
+- The other options are `retries`, `priority`, `limit_key` and `metadata` of [`enqueue`](#enqueue). The input and the
+  metadata must fit into `FRONTA_RUN_STATE_CAP`.
+- Each schedule is a [run](#look-at-a-run) of the workflow `fronta.schedule`; its state has the values and the next
+  time. To cancel this run removes the schedule, until `set_schedule` creates it again. To stop the tasks for a
+  time, [pause](#pauses) the type.
+- With a schedule for one of its types, `until_idle=True` does not end: a task always waits.
 
 ### Transactions
 
@@ -431,7 +474,14 @@ larger input comes alone). With `until_idle=True` it ends by itself, for [tests]
 object can run again, also on another event loop.
 
 Each worker also looks for the tasks of dead workers, about every `FRONTA_REAPER_INTERVAL_S` and up to 100 each
-time, so such a task ends as `worker_lost` up to 50 s after its worker with the default settings. And it deletes [what is too old](#retention-and-transaction-hygiene).
+time, so such a task ends as `worker_lost` up to 20 s after its worker with the default settings, and its place
+under a limit is free again. As often, it plans the next tasks of [schedules](#schedules). And each worker deletes
+[what is too old](#retention-and-transaction-hygiene).
+
+`FRONTA_LEASE_S` decides how long this takes. A shorter lease helps sooner after a dead worker, a longer one
+protects the tasks that run: they lose their attempt if the database is away, or if a handler blocks the event loop,
+for longer than the lease. With the default, tasks went on after 10 s without PostgreSQL and were lost after 13 s.
+If your database can be away for longer, set 30 and 10, or give the tasks `retries`.
 
 ### Stop a worker
 
@@ -573,39 +623,6 @@ async def answer(order: Order, text: str) -> bool:  # for example from your web 
 ```
 
 To start the timer again in the same block, enqueue the new one without the `key` of the old one.
-
-### Each night
-
-Fronta has no cron, but the end of each task can add the next one, as in [this
-pipeline](examples/pipeline/pipeline.py):
-
-```python
-class Clean(BaseModel):
-    days: int
-
-
-@fronta.task("clean", input=Clean)
-async def clean(ctx: fronta.Context, job: Clean) -> None: ...
-
-
-class Nightly:
-    async def on_events(self, run: fronta.Run, events: list[fronta.RunEvent]) -> None:
-        await self.plan(run)  # also after a failure or a cancellation
-
-    async def plan(self, run: fronta.Run) -> None:
-        tomorrow = datetime.now(UTC) + timedelta(days=1)
-        night = tomorrow.replace(hour=3, minute=0, second=0, microsecond=0)
-        await run.enqueue(clean, Clean(days=30), run_at=night, retries=2)
-
-
-async with client.run(Nightly(), "clean") as run:  # at each deployment; only the first one plans
-    if not run.state:
-        run.state["planned"] = True
-        await Nightly().plan(run)
-```
-
-A task cannot do this for itself. If it enqueues itself with its own `key`, it is still running and has the key: the
-call returns its own id, adds nothing, and the chain ends. Without a `key`, each repetition adds one more chain.
 
 ### Errors in workflow code
 
@@ -1067,12 +1084,12 @@ the prefix. Wrong values are an error at the start. Times are in seconds, sizes 
 | `FRONTA_POOL_SIZE` | 4 | connections of a client for its calls, and as many again for open `transaction()` blocks |
 | `FRONTA_CONNECT_TIMEOUT_S` | 10 | for a connection |
 | `FRONTA_STATEMENT_TIMEOUT_S` | 30 | for a statement of Fronta; an answer can take the sum of both. On PostgreSQL it also limits each of your statements on a connection of Fronta (`tx.conn`, `run.conn`, `batch.conn`): `QueryCanceled`. On your own connection with `bind(conn)`, only your limit counts |
-| `FRONTA_ATTEMPT_TIMEOUT_S` | 3600 | for an attempt; `Sandbox(max_seconds=)` replaces it |
+| `FRONTA_ATTEMPT_TIMEOUT_S` | 3600 | for an attempt; `timeout_s` of the [definition](#definitions) or `Sandbox(max_seconds=)` replaces it |
 | `FRONTA_BACKOFF_S` | 1 | before the first [retry](#retries-and-reasons), 0 to 3600 |
 | `FRONTA_GRACE_S` | 30 | time to end for a stopped attempt |
 | `FRONTA_KILL_TIMEOUT_S` | 5 | for each step of a hard stop |
-| `FRONTA_LEASE_S`, `FRONTA_HEARTBEAT_S` | 30, 10 | the lease of a running task, and its renewal. `heartbeat_s` is at most half of `lease_s`; a lease under 0.16 s can be refused |
-| `FRONTA_REAPER_INTERVAL_S` | 15 | how often a worker looks for tasks of dead workers |
+| `FRONTA_LEASE_S`, `FRONTA_HEARTBEAT_S` | 15, 5 | the lease of a running task, and its renewal. `heartbeat_s` is at most half of `lease_s`; a lease under 0.16 s can be refused |
+| `FRONTA_REAPER_INTERVAL_S` | 3 | how often a worker looks for tasks of dead workers and plans [schedules](#schedules) |
 | `FRONTA_WORKFLOW_CONCURRENCY` | 4 | runs for which a worker calls `on_events` at once, and as many for `decide_start` |
 | `FRONTA_WORKFLOW_TIMEOUT_S` | 30 | for one call of these methods |
 | `FRONTA_RETENTION_S`, `FRONTA_RUN_RETENTION_S` | 7 days, 90 days | [what is deleted](#retention-and-transaction-hygiene) |
@@ -1132,7 +1149,7 @@ because the only lock is the one for the whole file:
 | | PostgreSQL | SQLite |
 |---|---|---|
 | An open batch | locks its events | marks its events for `lease_s` and renews the mark every `heartbeat_s` |
-| The events of a consumer that was killed (`kill -9`) come again | within 1 s | after at most `lease_s` (30 s); newer events can come before them |
+| The events of a consumer that was killed (`kill -9`) come again | within 1 s | after at most `lease_s` (15 s); newer events can come before them |
 | From the first `batch.enqueue`, `batch.run` or `batch.conn.execute`, also of a `SELECT`, to the end of the batch | others work on | all other writers of the file wait |
 
 On both, the end of the loop, an error and a cancellation give the events back at once. `client.close()` does

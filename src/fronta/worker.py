@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import logging
 import math
 import os
@@ -43,6 +44,7 @@ from fronta.errors import (
 )
 from fronta.executors import AsyncioExecution, Execution, ProcessExecution, ProcessFailed
 from fronta.model import Claim, Completion, Hint, Reason, State, Waiting
+from fronta.schedule import Schedules
 from fronta.workflow import workflow_name
 
 if TYPE_CHECKING:
@@ -67,6 +69,9 @@ of an unexpected error: the worker shut down in order and leaves the restart to 
 
 EXIT_NOT_STORED = 72
 """Exit status when the database did not confirm every outcome before the end of the shutdown."""
+
+_TIDY_ROUNDS = 5
+"""The reaper looks for tasks of dead workers in each round, for other leftovers in every fifth."""
 
 _WARN_INTERVAL_S = 60.0
 """Pause between two warnings about work that waits for a workflow class."""
@@ -157,7 +162,8 @@ class Attempt:
         self._renewed_at = time.monotonic() if claimed_at is None else claimed_at
         self._renew_requested = False
         self.ctx = TaskContext(self, worker.state)
-        self.timeout_s = worker.settings.attempt_timeout_s
+        definition = worker.definitions[row.type]
+        self.timeout_s = definition.timeout_s or worker.settings.attempt_timeout_s
         self.execution = self._make_execution()
         self.fatal = False
         self.task: asyncio.Task[None] | None = None
@@ -168,7 +174,6 @@ class Attempt:
         definition = self.worker.definitions[self.row.type]
         settings = self.worker.settings
         if isinstance(definition, ProcessTaskDefinition):
-            self.timeout_s = definition.sandbox.max_seconds or self.timeout_s
             return ProcessExecution(
                 definition,
                 self.row,
@@ -518,7 +523,7 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
         self.workflows: dict[str, Workflow] = {}
         for workflow in workflows:
             name = workflow_name(workflow)
-            if name in self.workflows:
+            if name in self.workflows or name == Schedules.name:
                 msg = f"duplicate workflow {name!r}"
                 raise ConfigurationError(msg)
             self.workflows[name] = workflow
@@ -760,6 +765,7 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
             asyncio.create_task(store.listen(self._on_hint), name="listener"),
             asyncio.create_task(self._renewals(), name="renewals"),
             asyncio.create_task(self._reaper(), name="reaper"),
+            asyncio.create_task(self._scheduler(), name="scheduler"),
             asyncio.create_task(self._purger(), name="purger"),
         ]
         deliveries = None
@@ -954,7 +960,8 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
             return False
         stuck: list[str] = []
         tasks = self._other_tasks(stats.types, backlog, refused, stuck)
-        events = sum(w.events for w in stats.workflows if w.workflow in self.workflows)
+        known = {*self.workflows, Schedules.name}
+        events = sum(w.events for w in stats.workflows if w.workflow in known)
         for one, why in failing:
             if one is not None and one.events:
                 events -= one.events
@@ -1206,7 +1213,7 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
         failures: tuple[type[Exception], ...] = (OSError, *store.ERRORS)
         has_processes = any(isinstance(d, ProcessTaskDefinition) for d in self.definitions.values())
         warned_at = time.monotonic()
-        while True:
+        for number in itertools.count():
             await asyncio.sleep(settings.reaper_interval_s * random.uniform(0.8, 1.2))  # noqa: S311
             try:
                 async with store.short() as tx:
@@ -1216,6 +1223,8 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
                     log.warning(
                         "reaped task %s (%s): lease expired -> %s", task.id, task.type, task.state
                     )
+                if number % _TIDY_ROUNDS:
+                    continue
                 if returned := await self.client._return_parked():
                     log.info("returned %d parked task(s) that no completion returned", returned)
                 if time.monotonic() - warned_at >= _WARN_INTERVAL_S:
@@ -1225,6 +1234,22 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
                     await self._scavenge()
             except failures as exc:
                 log.warning("reaper failed: %s", exc)
+
+    async def _scheduler(self) -> None:
+        """Plan the next tasks of schedules. Many at once must not hold up the reaper."""
+        settings, store = self.settings, self.client.store
+        failures: tuple[type[Exception], ...] = (OSError, *store.ERRORS)
+        schedules = Deliveries(self.client, {Schedules.name: Schedules()}, self._code)
+        while True:
+            await asyncio.sleep(settings.reaper_interval_s * random.uniform(0.8, 1.2))  # noqa: S311
+            try:
+                async with store.short() as tx:
+                    news = await store.has_events(tx, Schedules.name)
+            except failures as exc:
+                log.warning("cannot look for schedules: %s", exc)
+                continue
+            while news:
+                news = await schedules.deliver(Schedules.name)
 
     async def _warn_about_missing_workflows(self) -> None:
         """Events and tasks wait without a time limit: somebody must hear of a missing class."""
@@ -1236,7 +1261,8 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
                 ("event(s)", row.events, row.oldest_event_age_s),
                 ("task(s)", row.queued_due, row.oldest_due_age_s),
             ):
-                if row.workflow not in self.workflows and (age_s or 0) > _WARN_INTERVAL_S:
+                known = row.workflow in (*self.workflows, Schedules.name)
+                if not known and (age_s or 0) > _WARN_INTERVAL_S:
                     log.warning(
                         "%d %s of workflow %r wait for a worker that has its class, the oldest"
                         " for %.0f s",

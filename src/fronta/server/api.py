@@ -45,7 +45,7 @@ class EnqueueRequest(BaseModel):
 
     type: str = Field(min_length=1, max_length=255)
     input: dict[str, Any]
-    retries: int = Field(0, strict=True, ge=0, le=MAX_RETRIES)
+    retries: int | None = Field(None, strict=True, ge=0, le=MAX_RETRIES)
     priority: int = Field(0, strict=True, ge=MIN_PRIORITY, le=MAX_PRIORITY)
     run_at: str | None = Field(None, json_schema_extra={"format": "date-time"})
     key: str | None = Field(None, min_length=1, max_length=1024)

@@ -14,7 +14,6 @@ The tests: `tests/test_example_pipeline.py`.
 import asyncio
 import os
 import sys
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -25,6 +24,7 @@ INBOX = Path(os.environ.get("INBOX", "inbox")).resolve()
 REPORTS = Path(os.environ.get("REPORTS", "reports"))
 PROGRAM = str(Path(__file__).with_name("html2text.py"))
 KEEP_DAYS = 30
+TIMEZONE = os.environ.get("TIMEZONE", "UTC")
 
 client = fronta.Client()
 
@@ -72,7 +72,7 @@ async def report(ctx: fronta.Context, job: Batch) -> dict[str, int]:
     return {"documents": len(lines)}
 
 
-@fronta.task("cleanup", input=Cleanup)
+@fronta.task("cleanup", input=Cleanup, retries=2)
 async def cleanup(ctx: fronta.Context, job: Cleanup) -> dict[str, int]:
     async with ctx.client.transaction() as tx:
         old = await tx.conn.execute(
@@ -113,22 +113,7 @@ class Conversion:
                 await run.enqueue(report, Batch(name=run.id), retries=5)
 
 
-class Nightly:
-    """The end of each cleanup adds the next one, also after an error: a small cron."""
-
-    async def start(self, run: fronta.Run) -> None:
-        if not run.state:
-            run.state["since"] = datetime.now(UTC).isoformat()
-            await self.on_events(run, [])
-
-    async def on_events(self, run: fronta.Run, events: list[fronta.RunEvent]) -> None:
-        del events
-        tomorrow = datetime.now().astimezone() + timedelta(days=1)
-        at_three = tomorrow.replace(hour=3, minute=0, second=0, microsecond=0)
-        await run.enqueue(cleanup, Cleanup(), run_at=at_three, retries=2)
-
-
-worker = fronta.Worker(client, [convert, report, cleanup], workflows=[Conversion(), Nightly()])
+worker = fronta.Worker(client, [convert, report, cleanup], workflows=[Conversion()])
 
 
 # ---------------------------------------------------------------- the commands
@@ -141,8 +126,7 @@ async def init(client: fronta.Client) -> None:
             "CREATE TABLE IF NOT EXISTS documents (batch TEXT, path TEXT, words INTEGER, text TEXT,"
             " error TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (batch, path))"
         )
-    async with client.run(Nightly(), "cleanup") as run:
-        await Nightly().start(run)
+    await client.set_schedule("cleanup", "0 3 * * *", cleanup, Cleanup(), timezone=TIMEZONE)
 
 
 async def add(client: fronta.Client, name: str, folder: str) -> None:

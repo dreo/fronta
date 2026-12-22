@@ -75,7 +75,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 """The number of `fronta.postgres.SCHEMA_VERSION`: a release has one."""
 
 _LISTEN_RETRY_S = 1.0
@@ -809,6 +809,7 @@ def _publish(db: sqlite3.Connection, spec: TaskTypeSpec) -> Published:
         "output_schema": None if spec.output_schema is None else json.dumps(spec.output_schema),
         "tags": json.dumps(spec.tags),
         "limit_name": spec.limit_name,
+        "retries": spec.retries,
         "paused": _is_paused(db, spec.name, spec.tags),
         "fingerprint": spec.fingerprint,
         "updated_at": time.time(),

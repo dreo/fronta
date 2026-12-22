@@ -128,13 +128,13 @@ root_package = "fronta"
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Layers: cli > server | worker > delivery | executors > client : definitions : workflow > sandbox | machines > proxy | cgroup > postgres | sqlite > sqlite_runs > postgres_runs | hints | sqlite_queue | sqlite_feed > silence | sqlite_file > store | codec > model | config > errors | cleanup"
+name = "Layers: cli > server | worker > delivery | executors > client : definitions : schedule : workflow > sandbox | machines > proxy | cgroup > postgres | sqlite > sqlite_runs > postgres_runs | hints | sqlite_queue | sqlite_feed > silence | sqlite_file > store | codec > model | config > errors | cleanup"
 type = "layers"
 layers = [
     "fronta.cli",
     "fronta.server | fronta.worker",
     "fronta.delivery | fronta.executors",
-    "fronta.client : fronta.definitions : fronta.workflow",  # each names the others in its types
+    "fronta.client : fronta.definitions : fronta.schedule : fronta.workflow",  # each names the others in its types
     "fronta.sandbox | fronta.machines",
     "fronta.proxy | fronta.cgroup",
     "fronta.postgres | fronta.sqlite",
@@ -149,7 +149,7 @@ layers = [
 [[tool.importlinter.contracts]]
 name = "The client and the definitions do not know the sandbox"
 type = "forbidden"
-source_modules = ["fronta.client", "fronta.definitions", "fronta.workflow"]
+source_modules = ["fronta.client", "fronta.definitions", "fronta.schedule", "fronta.workflow"]
 forbidden_modules = ["fronta.sandbox"]
 
 [[tool.importlinter.contracts]]
@@ -163,6 +163,7 @@ forbidden_modules = [
     "fronta.executors",
     "fronta.client",
     "fronta.definitions",
+    "fronta.schedule",
     "fronta.workflow",
     "fronta.sandbox",
 ]
@@ -177,6 +178,7 @@ source_modules = [
     "fronta.executors",
     "fronta.client",
     "fronta.definitions",
+    "fronta.schedule",
     "fronta.workflow",
     "fronta.sandbox",
 ]
@@ -192,6 +194,7 @@ source_modules = [
     "fronta.executors",
     "fronta.client",
     "fronta.definitions",
+    "fronta.schedule",
     "fronta.delivery",
     "fronta.workflow",
     "fronta.sandbox",
@@ -222,6 +225,7 @@ source_modules = [
     "fronta.executors",
     "fronta.client",
     "fronta.definitions",
+    "fronta.schedule",
     "fronta.sandbox",
     "fronta.postgres",
     "fronta.hints",

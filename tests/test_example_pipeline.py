@@ -55,15 +55,12 @@ async def test_each_document_has_one_line_in_the_report(client, folder, tmp_path
     ]
 
 
-async def test_the_cleanup_runs_at_night_and_again(client):
+async def test_the_cleanup_waits_for_the_night(client):
     await pipeline.init(client)  # a second start of the program adds no second cleanup
     (first,) = await client.list_tasks(type="cleanup")
     assert first.state == "queued"
-    night = (await client.get_task(first.id)).run_at.astimezone()
-    assert (night.hour, night > datetime.now(UTC)) == (3, True)
-    async with client.run(pipeline.Nightly(), "cleanup") as run:
-        await pipeline.Nightly().on_events(run, [])  # what the end of the first one does
-    assert len(await client.list_tasks(type="cleanup")) == 2
+    row = await client.get_task(first.id)
+    assert (row.run_at.hour, row.run_at > datetime.now(UTC), row.max_attempts) == (3, True, 3)
 
 
 async def test_the_cleanup_deletes_old_documents(client):
@@ -73,8 +70,7 @@ async def test_the_cleanup_deletes_old_documents(client):
         )
         await tx.conn.execute("INSERT INTO documents (batch, path) VALUES ('x', 'new')")
     cleanup = await client.enqueue(pipeline.cleanup, pipeline.Cleanup(days=1))
-    (night,) = [t for t in await client.list_tasks(type="cleanup") if t.id != cleanup]
-    await client.cancel(night.id)
+    await client.remove_schedule("cleanup")  # else the worker is never idle
     await fronta.Worker(client, [pipeline.cleanup]).run(until_idle=True)
     assert (await client.get_task(cleanup)).result == {"deleted": 1}
 

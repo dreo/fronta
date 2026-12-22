@@ -102,7 +102,7 @@ class Deliveries:
 
         async def work() -> None:
             try:
-                while any([await self._deliver(name) for name in self.workflows]):
+                while any([await self.deliver(name) for name in self.workflows]):
                     if self._stopping:
                         break
             finally:
@@ -117,7 +117,7 @@ class Deliveries:
                 self._news.clear()
                 group.create_task(work(), name="fronta-delivery")
 
-    async def _deliver(self, name: str) -> bool:
+    async def deliver(self, name: str) -> bool:
         """Bring one batch of events to one run; False: no run has any."""
         client, store = self.client, self.client.store
         row: RunRow | None = None

@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS fronta.task_types (
     output_schema jsonb,                                                     -- NULL = any JSON value
     tags          text[] NOT NULL,
     limit_name    text,                                                      -- its row in `limits` can be missing
+    retries       integer NOT NULL,                                          -- if an enqueue by name gives none
     paused        boolean NOT NULL,                                          -- derived from `pauses`
     fingerprint   text NOT NULL,
     updated_at    timestamptz NOT NULL DEFAULT now()

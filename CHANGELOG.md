@@ -6,7 +6,7 @@ All notable changes to Fronta are documented here. The format follows
 contracts. Backward compatibility with older Fronta releases or schemas is not supported;
 follow each release's database initialization instructions.
 
-## [0.7.0] - 2026-12-21
+## [0.7.0] - 2026-12-22
 
 **This version needs a new, empty database. There is no upgrade path**, and the old API is gone: an application must
 change its calls ([tables below](#removed-or-renamed)). Let the old workers empty the queue, stop all old programs,
@@ -23,6 +23,9 @@ take a new database or drop the schema `fronta` with all its tasks, run `fronta 
 - **Limits in the database.** A task type names a limit; `client.set_limit` or `fronta limit set` gives its numbers,
   also while tasks wait: starts per second (new), tasks at once, and tasks at once for each `limit_key`. Several
   types can share one. Many waiting tasks of one key do not slow down the others. [Rules](REFERENCE.md#limits).
+- **Schedules.** `client.set_schedule("clean", "0 3 * * *", clean, Clean(days=30), timezone="Europe/Prague")` starts a
+  task at the times of a cron expression, one at a time. A deployment repeats the call; a changed time counts at
+  once. `jitter=` spreads the starts, `remove_schedule` ends it. No other process is necessary. [Rules](REFERENCE.md#schedules).
 - **Pauses by tag.** `client.pause(tag="external")` or `fronta pause --tag external` stops all types with this tag.
 - **One transaction without a connection of your own:** `client.transaction()`. `batch.enqueue()` and `batch.run()`
   do the same in a feed. `enqueue_many()` adds many tasks in one commit.
@@ -41,10 +44,12 @@ take a new database or drop the schema `fronta` with all its tasks, run `fronta 
 
 ### Changed
 
-- **A task starts once, if the call does not say something else.** `retries=` of the call replaces `max_attempts` of
-  the task (it was 3). A lost worker now also uses a start. A shutdown still uses none: the task goes back to the
-  queue at once, also without retries, so a task that each deploy stops starts again at each deploy without end.
-  `requeue` permits exactly one more.
+- **A task starts once, if neither the call nor the definition says something else.** `retries=` replaces
+  `max_attempts` (it was 3): `@task(retries=2)` for all calls, or `enqueue(..., retries=2)` for one. A lost worker now
+  also uses a start. A shutdown still uses none: the task goes back to the queue at once, also without retries, so a
+  task that each deploy stops starts again at each deploy without end. `requeue` permits exactly one more.
+- **The tasks of a dead worker come back after at most 20 s**, not 50: the lease is 15 s (`FRONTA_LEASE_S`), and
+  workers look every 3 s. A handler that blocks the event loop for more than 15 s now ends its worker.
 - A worker starts scheduled tasks, retries and the tasks of a rate exactly on time, in place of one look per second.
 - `client.bind(conn)` does not slow down your commits any more: the wake-up comes from a connection of the client,
   which must be open.
@@ -71,12 +76,13 @@ take a new database or drop the schema `fronta` with all its tasks, run `fronta 
 | `get_task`, `requeue`, `stats`, `subscribe`, `unsubscribe` | methods of the client; `stats()` returns an object |
 | `pause(name)`, `resume(name)` | `client.pause(task=name)`, `client.resume(task=name)` |
 | `Worker(tasks, settings=...)`, `create_app(settings)` | `Worker(client, tasks)`, `create_app(client)` |
-| `@task(max_attempts=3)`, the default | `client.enqueue(..., retries=2)`; the default is 0 |
-| `@task(attempt_timeout=...)`, `@task(backoff=...)`, `Policy`, `Backoff` | `FRONTA_ATTEMPT_TIMEOUT_S` and `FRONTA_BACKOFF_S` of the worker |
+| `@task(max_attempts=3)`, the default | `@task(retries=2)` or `client.enqueue(..., retries=2)`; the default is 0 |
+| `@task(attempt_timeout=...)`, `Policy` | `@task(timeout_s=...)`, or `FRONTA_ATTEMPT_TIMEOUT_S` of the worker for all |
+| `@task(backoff=...)`, `Backoff` | `FRONTA_BACKOFF_S` of the worker |
 | `@task(max_concurrency=4, max_concurrency_per_key=2)` | `@task(limit="name")` and `set_limit("name", running=4, running_per_key=2)` |
 | `concurrency_key=` | `limit_key=` |
 | `failures`; the errors `AttemptTimeout` and `LeaseExpired` | `attempt`; the reasons `timeout` and `worker_lost` |
-| `policy` of a task type in REST and MCP | `tags` and `limit_name` |
+| `policy` of a task type in REST and MCP | `tags`, `limit_name` and `retries` |
 | `POST /api/v1/task-types/{type}/pause`, `/resume` | `POST /api/v1/pause`, `/resume` with `{task}` or `{tag}` |
 | `Sandbox(memory_bytes=, cpu_time_s=, tmpfs_bytes=, max_output_bytes=, ro_binds=)` | `Sandbox(memory=, cpu_seconds=, disk=, max_output=, files=)` |
 | `FRONTA_POLL_INTERVAL_S`, `fronta db init --prune` | not necessary |
