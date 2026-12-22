@@ -49,7 +49,7 @@ take a new database or drop the schema `fronta` with all its tasks, run `fronta 
 - `client.bind(conn)` does not slow down your commits any more: the wake-up comes from a connection of the client,
   which must be open.
 - A worker that is stopped while its database is gone ends soon after the grace period, with status 72, and names
-  the tasks whose end it could not store. Before, it waited for ever.
+  the tasks whose end it could not store. Before, it waited for ever. This needs psycopg 3.3.9, now the minimum.
 - `fronta[server]` has no `/mcp`; install `fronta[mcp]`. The server has no pages about its API any more (they loaded
   scripts of other hosts); `/api/v1/openapi.json` describes it. A token with spaces is refused at the start.
 - REST and MCP refuse fields and parameters that they do not know, and numbers like `1_0` or `true`. `run_at` must be

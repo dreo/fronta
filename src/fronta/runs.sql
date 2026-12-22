@@ -104,14 +104,12 @@ BEGIN
 END;
 $fronta$;
 
--- The open tasks of a run: one range of `tasks_run_idx` for each state. With `state IN (...)` the planner takes the
--- index of another column and reads all open tasks of the database, if there were few at the last ANALYZE. Only
--- `tasks_run_idx` has a range of these three columns. `run_id = p_run` must not be added: PostgreSQL then uses it as
--- the only bound and reads all tasks of the run.
+-- The open tasks of a run: one range of `tasks_run_idx` for each state. With `state IN (...)` or `state = ...` the
+-- planner takes the index of another column and reads all open tasks of the database, if there were few at the last
+-- ANALYZE. A comparison of rows, `(run_id, state, id) > (...)`, reads all tasks of the run before PostgreSQL 18.
 CREATE OR REPLACE FUNCTION fronta.open_tasks(p_run bigint) RETURNS SETOF bigint LANGUAGE sql STABLE AS $fronta$
     SELECT t.id FROM unnest(ARRAY['queued', 'running']) s(state) CROSS JOIN LATERAL (
-        SELECT t.id FROM fronta.tasks t WHERE t.run_id IS NOT NULL AND (t.run_id, t.state, t.id) > (p_run, s.state, 0)
-            AND (t.run_id, t.state, t.id) <= (p_run, s.state, 9223372036854775807)
+        SELECT t.id FROM fronta.tasks t WHERE t.run_id = p_run AND t.state >= s.state AND t.state <= s.state
         ORDER BY t.run_id, t.state, t.id) t
 $fronta$;
 
