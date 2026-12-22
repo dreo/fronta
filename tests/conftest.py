@@ -259,6 +259,14 @@ def own_sandboxes(task_id: int | None = None, *, worker_pid: int | None = None) 
     return [pid for pid, env in sandbox._proc_environs() if own in env and task in env]
 
 
+async def handler_runs(worker: Worker[Any], task_id: int) -> bool:
+    """The database says "running" before the worker has the answer to its claim.
+
+    A worker that stops in between returns the task, as if it had never claimed it.
+    """
+    return any(a.row.id == task_id and a.started for a in worker.attempts.values())
+
+
 async def lease_renewed(conn: psycopg.AsyncConnection[Any], task_id: int) -> None:
     """Wait until the worker has renewed the lease: then it runs the task, and not only the database
     says so. Or until the task has ended."""

@@ -357,13 +357,13 @@ async def test_an_operator_starts_a_task_again(dash, client):
         await page.wait_for_selector(button)
     await pages[0].click(button)
     await _text(pages[0], state, "succeeded")  # it follows the task
-    assert not await pages[0].is_visible(button)
+    await pages[0].locator(button).wait_for(state="hidden", timeout=10000)  # one frame later
     await pages[1].click(button)  # the page is old: the server decides
     await _text(pages[1], "[role=alert]", "only failed or cancelled tasks can be requeued")
     assert (await client.get_task(task_id)).attempt == 1
     await pages[0].goto(f"{dash.base}/#/tasks?task={of_a_run}")
     await _text(pages[0], "[data-testid=task-run]", "Only the workflow can start it again")
-    assert not await pages[0].is_visible(button)
+    await pages[0].locator(button).wait_for(state="hidden", timeout=10000)  # one frame later
 
 
 async def test_a_refresh_of_the_list_shows_why_its_tasks_wait_now(dash, client, conn):

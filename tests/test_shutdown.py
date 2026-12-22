@@ -16,7 +16,7 @@ from fronta import Reason, Sandbox, State, Worker, process_task, sandbox, task
 from fronta import worker as worker_module
 from fronta.model import NewTask
 from fronta.worker import EXIT_FATAL, EXIT_NOT_STORED
-from tests.conftest import lease_renewed, own_sandboxes, request_cancel, wait_until
+from tests.conftest import handler_runs, lease_renewed, own_sandboxes, request_cancel, wait_until
 from tests.workers import In, blocker_task, long_proc, sleep_task, stubborn_task
 
 requires_linux = pytest.mark.skipif(
@@ -61,6 +61,7 @@ async def test_second_signal_skips_the_grace_wait(client, conn, subprocess_worke
     slow = await client.enqueue(sleep_task, In(sleep_s=60), retries=1)
     proc = subprocess_worker("tests.subworkers:crash_worker", FRONTA_GRACE_S="30")
     await wait_until(lambda: is_running(client, slow), timeout=20)
+    await lease_renewed(conn, slow)
     started = time.monotonic()
     proc.send_signal(signal.SIGTERM)
     time.sleep(0.5)  # back-to-back signals of the same number coalesce in the kernel
@@ -71,9 +72,9 @@ async def test_second_signal_skips_the_grace_wait(client, conn, subprocess_worke
 
 
 async def test_in_process_shutdown_stops_running_attempts(client, run_worker):
-    async with run_worker(Worker(client, [sleep_task])):
+    async with run_worker(Worker(client, [sleep_task])) as worker:
         slow = await client.enqueue(sleep_task, In(sleep_s=60), retries=1)
-        await wait_until(lambda: is_running(client, slow))
+        await wait_until(lambda: handler_runs(worker, slow))
     stopped = await client.get_task(slow)
     assert (stopped.state, stopped.reason) == (State.QUEUED, Reason.SHUTDOWN)
 
