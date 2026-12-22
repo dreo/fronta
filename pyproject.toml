@@ -1,7 +1,7 @@
 [project]
 name = "fronta"
 version = "0.7.0"
-description = "Distributed task queue for asyncio tasks and sandboxed processes"
+description = "Background tasks for Python applications that keep their state in their own database"
 readme = "README.md"
 authors = [
     { name = "Ondrej", email = "ondrej@ilcik.com" }

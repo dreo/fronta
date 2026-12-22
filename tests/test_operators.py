@@ -3,6 +3,7 @@
 import asyncio
 import re
 import secrets
+import sys
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -205,6 +206,7 @@ def _answers(trace: str) -> list[tuple[str, int]]:
     return found
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="psycopg can trace only on Linux")
 @pytest.mark.postgres
 async def test_no_answer_with_the_lock_of_all_claims_can_grow(client, conn, tmp_path):
     """The lock lasts until the server has sent the answer. If that is more than the buffers of a

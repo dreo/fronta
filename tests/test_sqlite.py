@@ -119,7 +119,11 @@ async def test_the_address_is_relative_with_three_slashes_and_absolute_with_four
         ("sqlite:///:memory:", "not a SQLite address"),
         ("sqlite:///app.db?mode=ro", "not a SQLite address"),
         ("sqlite:////no/such/directory/app.db", "there is no directory"),
-        ("sqlite:////proc/app.db", "must be writable|unable to open"),
+        pytest.param(
+            "sqlite:////proc/app.db",
+            "must be writable|unable to open",
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="there is no /proc"),
+        ),
     ],
 )
 async def test_an_address_that_cannot_work_is_refused(address, message):
@@ -186,9 +190,9 @@ async def test_many_processes_can_create_the_tables_at_the_same_time(tmp_path):
 
 
 def _left(path: Path) -> list[str]:
-    """The threads of clients and the descriptors of the file."""
+    """The threads of clients and, on Linux, the descriptors of the file."""
     found = [t.name for t in threading.enumerate() if t.name.startswith("fronta-sqlite")]
-    for fd in Path("/proc/self/fd").iterdir():
+    for fd in Path("/proc/self/fd").iterdir() if sys.platform == "linux" else ():
         with contextlib.suppress(FileNotFoundError):  # the one that has listed the others
             found.append(str(fd.readlink()))
     return [name for name in found if name.startswith(("fronta", str(path)))]

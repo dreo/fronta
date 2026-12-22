@@ -67,7 +67,7 @@ async def total_task(ctx: Context[Any], job: Job) -> int:
 
 
 class Recorder:
-    """Keeps the events that it got, per run."""
+    """Keeps the events that it got, per run: each once, because a call can come again."""
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, list[RunEvent]]] = []
@@ -77,11 +77,12 @@ class Recorder:
         run.state["seen"] = run.state.get("seen", 0) + len(events)
 
     def events(self, run: str) -> list[tuple[int, str, str | None, int]]:
+        once = {
+            (e.id, e.finished_at): e for key, events in self.calls for e in events if key == run
+        }
         return [
             (e.input["n"], e.state.value, e.reason and e.reason.value, e.attempt)
-            for key, events in self.calls
-            for e in events
-            if key == run
+            for e in once.values()
         ]
 
 
