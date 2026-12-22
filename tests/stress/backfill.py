@@ -1,7 +1,7 @@
 """Million-row backfill, durable live load, nonblocking barriers and vacuum measurements.
 
 Run through tests.stress.acceptance backfill. Worker, producer and concurrency counts
-come from the feed case in benchmarks/matrix.json.
+come from the feed case in matrix.json.
 """
 
 # ruff: noqa: PLR0915, T201
@@ -16,9 +16,8 @@ from collections import defaultdict
 
 import psycopg
 
-from fronta import Settings, Worker, runtime, store, subscribe
-from fronta import feed as feed_module
-from fronta.model import NewTask, Policy
+from fronta import Client, Worker, postgres
+from fronta.model import NewTask
 from tests.conftest import running_all, wait_until
 from tests.stress.__main__ import (
     producer_processes,
@@ -34,23 +33,22 @@ from tests.workers import In, sleep_task
 
 async def feed_backfill_soak(conn, settings, seed_value, *, seconds=6):
     """Compare actual terminal identities with acknowledged events during continuous work."""
-    current = settings.model_copy(update={"concurrency": 16, "lease_s": 10, "heartbeat_s": 1})
+    current = Client(
+        settings=settings.model_copy(update={"concurrency": 16, "lease_s": 10, "heartbeat_s": 1})
+    )
     complete = asyncio.Event()
     submitted, delivered = set(), []
 
     async def produce():
-        async with await psycopg.AsyncConnection.connect(
-            runtime.dsn_of(current), **runtime.connection_kwargs(current, "backfill-producer")
-        ) as producer:
-            deadline = time.monotonic() + seconds
-            while time.monotonic() < deadline:
-                submitted.add(await sleep_task.enqueue(In(), conn=producer))
-                await asyncio.sleep(0.005)
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            submitted.add(await current.enqueue(sleep_task, In()))
+            await asyncio.sleep(0.005)
 
         async def empty():
             row = await (
                 await conn.execute(
-                    "SELECT NOT EXISTS (SELECT FROM fronta.tasks "
+                    "SELECT NOT EXISTS (SELECT 1 FROM fronta.tasks "
                     "WHERE state IN ('queued','running'))"
                 )
             ).fetchone()
@@ -60,19 +58,25 @@ async def feed_backfill_soak(conn, settings, seed_value, *, seconds=6):
         complete.set()
 
     async with (
-        running_all([Worker([sleep_task], settings=current) for _ in range(2)]),
+        current,
+        running_all([Worker(Client(settings=current.settings), [sleep_task]) for _ in range(2)]),
         asyncio.TaskGroup() as tg,
     ):
         tg.create_task(produce())
         await asyncio.sleep(random.Random(seed_value).uniform(1, 4))  # noqa: S311  # seeded timing
-        async with subscribe("fanin", settings=current, backfill=True) as feed:
+        async with current.subscribe("fanin", backfill=True) as feed:
+            silent = 0
             while True:
                 try:
                     batch = await asyncio.wait_for(anext(feed), 0.5)
                 except TimeoutError:
-                    if complete.is_set():
+                    silent += 1
+                    if complete.is_set() and (
+                        submitted <= {event.id for event in delivered} or silent >= 20
+                    ):
                         break
                     continue
+                silent = 0
                 delivered.extend(batch.events)
                 await batch.ack()
 
@@ -143,10 +147,10 @@ async def consume(feed, conn, producing, expected):
         events += len(batch.events)
 
 
-async def contend(conn, dsn):
+async def contend(conn, client):
     polls = []
     captured = asyncio.Event()
-    blockers = store.backfill_blockers
+    blockers = client.store._backfill_blockers
 
     async def timed(*args):
         begin = time.monotonic()
@@ -157,16 +161,18 @@ async def contend(conn, dsn):
 
     async def register():
         # Empty types isolate the barrier measurement from another million-row backfill.
-        async with subscribe("contended", settings=Settings(dsn=dsn), types=[], backfill=True):
+        async with client.subscribe("contended", types=[], backfill=True):
             pass
 
     async with (
         asyncio.timeout(90),
-        await psycopg.AsyncConnection.connect(dsn, application_name="backfill-blocker") as holder,
+        await psycopg.AsyncConnection.connect(
+            client.settings.dsn, application_name="backfill-blocker"
+        ) as holder,
     ):
-        await store.enqueue(holder, NewTask("held", "{}", Policy()))
+        await client.store.enqueue(holder, NewTask("held", "{}"))
         began = time.monotonic()
-        store.backfill_blockers = timed
+        client.store._backfill_blockers = timed
         try:
             async with asyncio.TaskGroup() as tg:
                 creating = tg.create_task(register())
@@ -180,7 +186,7 @@ async def contend(conn, dsn):
                 held_until = time.monotonic()
                 await holder.rollback()
         finally:
-            store.backfill_blockers = blockers
+            client.store._backfill_blockers = blockers
         elapsed = time.monotonic() - began
         assert await scalar(
             conn, "SELECT backfill IS NULL FROM fronta.subscriptions WHERE name='contended'"
@@ -189,7 +195,7 @@ async def contend(conn, dsn):
         "start": began,
         "held_until": held_until,
         "seconds": elapsed,
-        "poll_interval_s": feed_module._BACKFILL_POLL_S,
+        "poll_interval_s": postgres._BACKFILL_POLL_S,
         "poll_count": len(polls),
         "poll_total_s": sum(polls),
         "poll_mean_ms": 1000 * sum(polls) / len(polls),
@@ -209,9 +215,8 @@ async def measure(conn, dsn, args, directory):
     )
     fleet = Fleet(dsn, config, directory)
     await conn.execute(
-        "INSERT INTO fronta.tasks (type, state, input, attempt, max_attempts, attempt_timeout_s, "
-        "backoff_base_s, backoff_factor, backoff_cap_s, finished_at) "
-        "SELECT 'history', 'succeeded', '{}', 1, 3, 300, 1, 2, 3600, now()-interval '1h' "
+        "INSERT INTO fronta.tasks (type, state, input, attempt, max_attempts, finished_at) "
+        "SELECT 'history', 'succeeded', '{}', 1, 3, now()-interval '1h' "
         "FROM generate_series(1, %s)",
         (args.history,),
     )
@@ -222,7 +227,8 @@ async def measure(conn, dsn, args, directory):
     )
     baseline = await event_storage(conn)
     chunks = []
-    chunk = store.backfill_chunk
+    client = Client(dsn)
+    chunk = client.store._backfill_chunk
 
     async def counted(*params):
         result = await chunk(*params)
@@ -237,18 +243,16 @@ async def measure(conn, dsn, args, directory):
         jobs = config["jobs"]
         producing = asyncio.create_task(producer_processes(dsn, config, jobs))
         await asyncio.sleep(5)
-        store.backfill_chunk = counted
+        client.store._backfill_chunk = counted
         registration = time.monotonic()
-        async with subscribe(
-            "bench", settings=Settings(dsn=dsn), backfill=True, batch_size=1000
-        ) as feed:
+        async with client, client.subscribe("bench", backfill=True, batch_size=1000) as feed:
             backfilled = time.monotonic()
             assert not producing.done(), "live load ended before backfill completed"
             after_backfill = await event_storage(conn)
             async with asyncio.timeout(600):
                 events = await consume(feed, conn, producing, args.history + jobs)
         drained = time.monotonic()
-        store.backfill_chunk = chunk
+        client.store._backfill_chunk = chunk
         producers = await producing
         await wait_done(conn, args.history + jobs, fleet.active, 30)
         await conn.execute("CREATE INDEX ON backfill_receipts (task_id)")
@@ -285,18 +289,19 @@ async def measure(conn, dsn, args, directory):
         # A second live run keeps an enqueue open for 30s while registration waits without locks.
         producing = asyncio.create_task(producer_processes(dsn, config, int(args.rate * 35)))
         await asyncio.sleep(2)
-        contention = await contend(conn, dsn)
+        async with client:
+            contention = await contend(conn, client)
         await producing
         await wait_done(conn, args.history + jobs + int(args.rate * 35), fleet.active, 120)
         bad_tasks = await scalar(
             conn,
             "SELECT count(*) FROM fronta.tasks "
-            "WHERE state<>'succeeded' OR attempt<>1 OR failures<>0",
+            "WHERE state<>'succeeded' OR attempt<>1 OR reason IS NOT NULL",
         )
         # The existing benchmark subscription deliberately keeps these live events so worker
         # publication has the same cost throughout the contention run.
     finally:
-        store.backfill_chunk = chunk
+        client.store._backfill_chunk = chunk
         if producing is not None:
             producing.cancel()
             await asyncio.gather(producing, return_exceptions=True)

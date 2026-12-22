@@ -1,7 +1,7 @@
 [project]
 name = "fronta"
-version = "0.6.1"
-description = "Distributed task queue for asyncio tasks and sandboxed processes"
+version = "0.7.0"
+description = "Background tasks for Python applications that keep their state in their own database"
 readme = "README.md"
 authors = [
     { name = "Ondrej", email = "ondrej@ilcik.com" }
@@ -26,16 +26,26 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "jsonschema[format-nongpl]>=4.20,<5",  # validate the published serialization schema of results
+    "jsonschema>=4.20,<5",               # inputs and results against the schema of the task type
+    # The formats of `jsonschema`, one package for each, in place of its extra `format-nongpl`: that
+    # one also has `rfc3987-syntax` (`iri`), whose import needs 2 s.
+    "fqdn>=1.5.1,<2",                    # hostname
+    "idna>=3.7,<4",                      # idn-hostname; 3.7: a long name cannot use up the CPU
+    "isoduration>=20.11",                # duration
+    "jsonpointer>=2.0,<4",               # json-pointer
+    "rfc3339-validator>=0.1.4,<1",       # date-time, time
+    "rfc3986-validator>=0.1.1,<1",       # uri, uri-reference
+    "uri-template>=1.2,<2",              # uri-template
     # Every floor is tested: CI runs the suite at `--resolution lowest-direct` with all extras and
     # these are the versions it installs. Ceilings exclude the next major of contracts we depend
     # on. `psycopg[binary]` gives an out-of-the-box install; an application that ships
     # `psycopg[c]` keeps it (psycopg prefers the C implementation).
     "click>=8.1.1,<9",                   # 8.1.0's decorators are untyped for mypy
     "psycopg-pool>=3.2.8,<4",             # 3.2.8: CancelledError inside connection() no longer swallowed
-    "psycopg[binary,pool]>=3.2.11,<4",  # 3.2.4 keeps notifies across notifies() restarts; 3.2.10/11 cancel + wait fixes
+    "psycopg[binary,pool]>=3.3.9,<4",  # before, a worker could not end if its database did not answer any more
     "pydantic>=2.12,<3",                 # mcp 2.2 needs 2.12; the lowest version CI tests
     "pydantic-settings>=2.5,<3",
+    "typing-extensions>=4.14.1",         # `TypeVar(default=)`; Python has it from 3.13 on. pydantic needs it too
 ]
 
 [project.urls]
@@ -45,12 +55,25 @@ Issues = "https://github.com/dreo/fronta/issues"
 Changelog = "https://github.com/dreo/fronta/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-# `fronta server` (REST + MCP + dashboard); workers and the SDK do not need it.
-server = [
+# The client, the worker and the CLI for the database need none of them. They repeat the packages of
+# `server`: deptry takes `fronta[server]` for an unused dependency.
+server = [                               # `fronta server`: REST and the dashboard
     "fastapi>=0.110,<1",                 # lifespan= and Annotated dependencies
-    "mcp>=2.2,<3",                       # 2.2: StreamableHTTP advisory fixes; streamable_http_app(max_request_body_size=)
-    "uvicorn>=0.31.1,<1",                  # timeout_graceful_shutdown=
+    "uvicorn>=0.31.1,<1",                # timeout_graceful_shutdown=
 ]
+dashboard = [                            # the same as `server`: the page has no package of its own
+    "fastapi>=0.110,<1",
+    "uvicorn>=0.31.1,<1",
+]
+mcp = [                                  # `server` with /mcp
+    "fastapi>=0.110,<1",
+    "mcp>=2.2,<3",                       # 2.2: StreamableHTTP advisory fixes; streamable_http_app(max_request_body_size=)
+    "uvicorn>=0.31.1,<1",
+]
+cloudflare = [                           # `fronta.machines.cloudflare`
+    "httpx>=0.27,<1",
+]
+bubblewrap = []                          # process tasks: `bwrap` comes from the Linux distribution
 
 [project.scripts]
 fronta = "fronta.cli:main"
@@ -61,6 +84,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "aiosqlite>=0.22.1",
     "deptry>=0.25.1",
     "httpx>=0.28.1",
     "import-linter>=2.14",
@@ -71,6 +95,7 @@ dev = [
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",
     "ruff>=0.16.5",
+    "sqlalchemy[asyncio]>=2.1.10",
     "types-jsonschema>=4.26.0.20260518",
 ]
 
@@ -100,20 +125,133 @@ platform = "linux"
 
 [tool.importlinter]
 root_package = "fronta"
+include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Layers: cli > server | worker > executors > sandbox | definitions > runtime > store > codec > model | config | errors"
+name = "Layers: cli > server | worker > delivery | executors > client : definitions : schedule : workflow > sandbox | machines > proxy | cgroup > postgres | sqlite > sqlite_runs > postgres_runs | hints | sqlite_queue | sqlite_feed > silence | sqlite_file > store | codec > model | config > errors | cleanup"
 type = "layers"
 layers = [
     "fronta.cli",
     "fronta.server | fronta.worker",
+    "fronta.delivery | fronta.executors",
+    "fronta.client : fronta.definitions : fronta.schedule : fronta.workflow",  # each names the others in its types
+    "fronta.sandbox | fronta.machines",
+    "fronta.proxy | fronta.cgroup",
+    "fronta.postgres | fronta.sqlite",
+    "fronta.sqlite_runs",
+    "fronta.postgres_runs | fronta.hints | fronta.sqlite_queue | fronta.sqlite_feed",
+    "fronta.silence | fronta.sqlite_file",
+    "fronta.store | fronta.codec | fronta.transactions | fronta.pace",
+    "fronta.model | fronta.config",
+    "fronta.errors | fronta.cleanup",
+]
+
+[[tool.importlinter.contracts]]
+name = "The client and the definitions do not know the sandbox"
+type = "forbidden"
+source_modules = ["fronta.client", "fronta.definitions", "fronta.schedule", "fronta.workflow"]
+forbidden_modules = ["fronta.sandbox"]
+
+[[tool.importlinter.contracts]]
+name = "The machines do not know the queue"
+type = "forbidden"
+source_modules = ["fronta.machines"]
+forbidden_modules = [
+    "fronta.cli",
+    "fronta.server",
+    "fronta.worker",
     "fronta.executors",
-    "fronta.sandbox | fronta.definitions | fronta.feed",
-    "fronta.runtime",
+    "fronta.client",
+    "fronta.definitions",
+    "fronta.schedule",
+    "fronta.workflow",
+    "fronta.sandbox",
+]
+
+[[tool.importlinter.contracts]]
+name = "The queue does not know the machines"
+type = "forbidden"
+source_modules = [
+    "fronta.cli",
+    "fronta.server",
+    "fronta.worker",
+    "fronta.executors",
+    "fronta.client",
+    "fronta.definitions",
+    "fronta.schedule",
+    "fronta.workflow",
+    "fronta.sandbox",
+]
+forbidden_modules = ["fronta.machines"]
+
+[[tool.importlinter.contracts]]
+name = "Only the PostgreSQL store knows the database driver"
+type = "forbidden"
+source_modules = [
+    "fronta.cli",
+    "fronta.server",
+    "fronta.worker",
+    "fronta.executors",
+    "fronta.client",
+    "fronta.definitions",
+    "fronta.schedule",
+    "fronta.delivery",
+    "fronta.workflow",
+    "fronta.sandbox",
+    "fronta.sqlite",
+    "fronta.sqlite_queue",
+    "fronta.sqlite_runs",
+    "fronta.sqlite_file",
+    "fronta.proxy",
+    "fronta.cgroup",
     "fronta.store",
-    "fronta.hints",
+    "fronta.transactions",
+    "fronta.pace",
     "fronta.codec",
-    "fronta.model | fronta.config | fronta.errors",
+    "fronta.model",
+    "fronta.config",
+    "fronta.errors",
+    "fronta.cleanup",
+]
+forbidden_modules = ["psycopg", "psycopg_pool"]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "Only the server knows the packages of the extra `server`"
+type = "forbidden"
+source_modules = [
+    "fronta.cli",
+    "fronta.worker",
+    "fronta.executors",
+    "fronta.client",
+    "fronta.definitions",
+    "fronta.schedule",
+    "fronta.sandbox",
+    "fronta.postgres",
+    "fronta.hints",
+    "fronta.silence",
+    "fronta.store",
+    "fronta.codec",
+    "fronta.model",
+    "fronta.config",
+    "fronta.errors",
+    "fronta.cleanup",
+]
+forbidden_modules = ["fastapi", "starlette", "uvicorn", "mcp"]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "The server works without the extra `mcp`"
+type = "forbidden"
+source_modules = ["fronta.server.app", "fronta.server.api", "fronta.server.service"]
+forbidden_modules = ["mcp"]
+allow_indirect_imports = true
+
+[tool.deptry.per_rule_ignores]
+# `jsonschema` imports them, each for one format, and drops the check without a word if one is missing.
+DEP002 = [
+    "fqdn", "idna", "isoduration", "jsonpointer", "rfc3339-validator", "rfc3986-validator",
+    "uri-template",
 ]
 
 [tool.pytest.ini_options]
@@ -121,4 +259,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 asyncio_default_test_loop_scope = "function"
 testpaths = ["tests"]
-markers = ["slow: randomized sustained-load checks (50 seeds on Linux, 10 elsewhere)"]
+markers = [
+    "slow: randomized sustained-load checks (50 seeds on Linux, 10 elsewhere)",
+    "postgres: about PostgreSQL itself (SQL plans, NOTIFY, sockets, locks); does not run on SQLite",
+]

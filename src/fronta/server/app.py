@@ -1,78 +1,58 @@
-"""FastAPI application: REST + MCP + dashboard, with bearer auth and a request body limit."""
+"""FastAPI application: REST, dashboard and MCP, with bearer auth and a request body limit."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import json
+import logging
+import re
+import secrets
 from importlib import resources
 from typing import TYPE_CHECKING
 
-import psycopg
 import uvicorn
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.datastructures import Headers
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from mcp.server.transport_security import TransportSecuritySettings
 
-from fronta import runtime, store
 from fronta.errors import (
     ConfigurationError,
     InvalidInput,
     NotCancellable,
     NotRequeueable,
     PayloadTooLarge,
+    RunNotFound,
     TaskNotFound,
     UnknownTaskType,
 )
-from fronta.server.api import bearer_ok, router
-from fronta.server.mcp import make_mcp
-from fronta.server.service import Service
+from fronta.server.api import router
+from fronta.server.service import UNAVAILABLE, Service, first_line
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-    from fronta.config import Settings
+    from fronta.client import Client
+
+log = logging.getLogger(__name__)
 
 BODY_LIMIT_MARGIN = 64 * 1024
 """Bytes allowed on top of the payload cap for the JSON envelope around the input."""
 
-_LOOPBACK_HOSTS = ("127.0.0.1:*", "localhost:*", "[::1]:*")
-_LOOPBACK_ORIGINS = ("http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*")
-
-
-def transport_security(settings: Settings) -> TransportSecuritySettings | None:
-    """DNS-rebinding protection for the MCP endpoint: loopback plus the configured public names.
-
-    With nothing configured the MCP SDK's own defaults apply: loopback hosts only on a loopback
-    bind, no check on other binds. `FRONTA_SERVER_ALLOWED_HOSTS` / `_ORIGINS` add the names a
-    reverse proxy forwards (a bare host also matches any port) while keeping the check enabled.
-    """
-    hosts = settings.allowed_hosts()
-    origins = settings.allowed_origins()
-    if not hosts and not origins:
-        return None
-    allowed_hosts = list(_LOOPBACK_HOSTS)
-    for host in hosts:
-        allowed_hosts.append(host)
-        if not host.endswith(":*") and ":" not in host.rsplit("]", 1)[-1]:
-            allowed_hosts.append(f"{host}:*")
-    return TransportSecuritySettings(
-        enable_dns_rebinding_protection=True,
-        allowed_hosts=allowed_hosts,
-        allowed_origins=[*_LOOPBACK_ORIGINS, *origins],
-    )
-
+NO_MCP = "no MCP endpoint here: the server needs pip install 'fronta[mcp]'"
 
 _STATUS_BY_ERROR: dict[type[Exception], int] = {
     UnknownTaskType: 404,
     TaskNotFound: 404,
+    RunNotFound: 404,
     NotCancellable: 409,
     NotRequeueable: 409,
+    TimeoutError: 503,  # a run that others have open
     PayloadTooLarge: 413,
     InvalidInput: 422,
 }
@@ -124,19 +104,23 @@ class BodyLimit:
                 raise
 
 
-class BearerGate:
-    """Bearer check for a mounted ASGI app (the MCP endpoint)."""
+def _is_public(path: str) -> bool:
+    """The page and its files tell nothing about the system."""
+    return path == "/" or path.startswith("/static/")
 
-    def __init__(self, app: ASGIApp, token: str | None) -> None:
+
+class BearerGate:
+    """Only public paths answer without the token. A new route is behind it without its own work."""
+
+    def __init__(self, app: ASGIApp, token: str) -> None:
         self.app = app
-        self.token = token
+        self.token = token.encode()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http":
-            headers = dict(scope.get("headers", []))
-            authorization = headers.get(b"authorization")
-            value = None if authorization is None else authorization.decode("latin-1")
-            if not bearer_ok(value, self.token):
+        if scope["type"] == "http" and not _is_public(scope["path"]):
+            scheme, _, value = Headers(scope=scope).get("authorization", "").partition(" ")
+            valid = secrets.compare_digest(value.strip().encode(), self.token)
+            if scheme.lower() != "bearer" or not valid:
                 await _reply(
                     send,
                     401,
@@ -145,6 +129,31 @@ class BearerGate:
                 )
                 return
         await self.app(scope, receive, send)
+
+
+_PROTECTION = [
+    (b"x-content-type-options", b"nosniff"),
+    (b"referrer-policy", b"no-referrer"),
+    # In a frame, another page could get a click of the operator on "Cancel".
+    (b"x-frame-options", b"DENY"),
+    (b"content-security-policy", b"frame-ancestors 'none'"),
+]
+
+
+class ProtectiveHeaders:
+    """Headers that tell a browser what it must not do with an answer."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def guarded_send(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                cache = [] if _is_public(scope["path"]) else [(b"cache-control", b"no-store")]
+                message["headers"] = [*message.get("headers", []), *_PROTECTION, *cache]
+            await send(message)
+
+        await self.app(scope, receive, guarded_send)
 
 
 async def _reply(
@@ -161,32 +170,49 @@ async def _reply(
     await send({"type": "http.response.body", "body": body.body})
 
 
-def create_app(settings: Settings) -> FastAPI:
+def create_app(client: Client) -> FastAPI:
+    """The ASGI application. It opens and closes the client with its own lifespan."""
+    settings = client.settings
     if settings.server_token is None:
         # Never open, not even on loopback: a page in a browser on the same host could enqueue
         # or cancel tasks with a cross-origin request; a bearer header cannot be forged that way.
         msg = "FRONTA_SERVER_TOKEN is required: the server does not run without authentication"
         raise ConfigurationError(msg)
-    service = Service(settings)
-    mcp = make_mcp(service)
+    if not re.fullmatch(r"[!-~]+", settings.server_token):
+        msg = (
+            "FRONTA_SERVER_TOKEN must be printable ASCII without spaces: no client can send others"
+        )
+        raise ConfigurationError(msg)
+    service = Service(client)
+    body_limit = settings.payload_cap + settings.progress_cap + BODY_LIMIT_MARGIN
+    try:
+        from fronta.server.mcp import make_mcp  # noqa: PLC0415  # the extra `mcp`
+    except ModuleNotFoundError as exc:
+        if (exc.name or "").partition(".")[0] != "mcp":
+            raise
+        mcp = None
+    else:
+        mcp, mcp_app = make_mcp(service, body_limit)
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await service.start()
         try:
-            async with mcp.session_manager.run():
+            async with contextlib.nullcontext() if mcp is None else mcp.session_manager.run():
                 yield
         finally:
             await service.stop()
 
-    app = FastAPI(title="Fronta", version="1", lifespan=lifespan, docs_url="/api/docs")
-    app.state.settings = settings
+    # Not its pages: they are public and load scripts of other hosts into the origin of the token.
+    app = FastAPI(title="Fronta", version="1", lifespan=lifespan, openapi_url=None)
     app.state.service = service
     app.include_router(router)
 
     for error, status in _STATUS_BY_ERROR.items():
         app.add_exception_handler(error, _handler(status))
     app.add_exception_handler(RequestValidationError, _request_validation)
+    for error in client.store.TEMPORARY_ERRORS:
+        app.add_exception_handler(error, _unavailable)
 
     package = resources.files("fronta.server")
     page = (package / "static" / "index.html").read_text(encoding="utf-8")
@@ -196,18 +222,20 @@ def create_app(settings: Settings) -> FastAPI:
     async def dashboard() -> HTMLResponse:
         return HTMLResponse(page)
 
-    # The MCP app answers exactly `/mcp` (a `Mount("/mcp")` would redirect to `/mcp/`, which
-    # MCP clients do not follow), so it is the root fall-through behind the bearer gate.
-    mcp_app = mcp.streamable_http_app(
-        streamable_http_path="/mcp",
-        max_request_body_size=settings.payload_cap + settings.progress_cap + BODY_LIMIT_MARGIN,
-        transport_security=transport_security(settings),
-        host=settings.server_host,
-    )
-    app.mount("/", BearerGate(mcp_app, settings.server_token), name="mcp")
-    app.add_middleware(
-        BodyLimit, limit=settings.payload_cap + settings.progress_cap + BODY_LIMIT_MARGIN
-    )
+    if mcp is None:
+
+        @app.api_route("/mcp", methods=["GET", "POST", "DELETE"], include_in_schema=False)
+        async def no_mcp() -> None:
+            raise HTTPException(404, NO_MCP)
+
+        log.info(NO_MCP)
+    else:
+        # The MCP app answers exactly `/mcp` (a `Mount("/mcp")` would redirect to `/mcp/`, which
+        # MCP clients do not follow), so it is the root fall-through.
+        app.mount("/", mcp_app, name="mcp")
+    app.add_middleware(BearerGate, token=settings.server_token)
+    app.add_middleware(BodyLimit, limit=body_limit)
+    app.add_middleware(ProtectiveHeaders)
     return app
 
 
@@ -228,24 +256,31 @@ def _handler(status: int) -> Callable[[Request, Exception], Awaitable[Response]]
     return handle
 
 
+async def _unavailable(request: Request, exc: Exception) -> Response:
+    log.warning(
+        "%s %s: no answer from the database: %s",
+        request.method,
+        request.url.path,
+        first_line(exc),
+    )
+    response = _json({"detail": UNAVAILABLE}, 503)
+    response.headers["Retry-After"] = "5"
+    return response
+
+
 async def _request_validation(_: Request, exc: Exception) -> Response:
     errors = exc.errors() if isinstance(exc, RequestValidationError) else [str(exc)]
     return _json({"detail": jsonable_encoder(errors)}, 422)
 
 
-def serve(settings: Settings) -> None:
+def serve(client: Client) -> None:
     """Run the server with uvicorn until SIGTERM/SIGINT."""
-    app = create_app(settings)
+    settings = client.settings
+    app = create_app(client)
 
     async def preflight() -> None:
-        async with (
-            asyncio.timeout(settings.connect_timeout_s),
-            await psycopg.AsyncConnection.connect(
-                runtime.dsn_of(settings),
-                **runtime.connection_kwargs(settings, "fronta-server-preflight"),
-            ) as conn,
-        ):
-            await store.check_schema(conn)
+        await app.state.service.start()
+        await app.state.service.stop()
 
     asyncio.run(preflight())  # surface actionable CLI errors before uvicorn owns startup
     uvicorn.run(

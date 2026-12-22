@@ -14,11 +14,14 @@ from jsonschema.exceptions import ValidationError as SchemaValidationError
 from pydantic import BaseModel, ValidationError
 
 from fronta import codec
+from fronta.cleanup import in_own_thread
 from fronta.definitions import dump_input, load_input
 from fronta.errors import InputValidationError, ResultSerializationError, SandboxError
 from fronta.sandbox import SandboxProcess, command_env
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from fronta.definitions import Context, ProcessTaskDefinition, TaskDefinition
     from fronta.model import TaskRow
 
@@ -41,11 +44,15 @@ class Execution(Protocol):
 
 
 class ProcessFailed(Exception):
-    """A process attempt ended with a non-zero exit code; `metadata` is the error object."""
+    """A process attempt ended with a non-zero exit code; `metadata` is the error object.
 
-    def __init__(self, metadata: dict[str, Any]) -> None:
+    `problems` says in words what the sandbox refused or stopped; empty: nothing.
+    """
+
+    def __init__(self, metadata: dict[str, Any], problems: str = "") -> None:
         super().__init__(f"exit code {metadata.get('exit_code')}")
         self.metadata = metadata
+        self.problems = problems
 
 
 def validate_input(definition: TaskDefinition[Any, Any], row: TaskRow) -> BaseModel:
@@ -129,6 +136,7 @@ class ProcessExecution:
         result_cap: int,
         error_cap: int,
         kill_timeout_s: float,
+        cgroups: Path | None = None,
     ) -> None:
         self.definition = definition
         self.row = row
@@ -137,6 +145,7 @@ class ProcessExecution:
         self.result_cap = result_cap
         self.error_cap = error_cap
         self.kill_timeout_s = kill_timeout_s
+        self.cgroups = cgroups
         self.sandbox_id = uuid4().hex
         self._proc: SandboxProcess | None = None
         self._stopped = False
@@ -162,32 +171,36 @@ class ProcessExecution:
                     },
                 ),
                 kill_timeout_s=self.kill_timeout_s,
+                cgroups=self.cgroups,
             )
         except SandboxError as exc:
             raise ProcessFailed({"type": "SandboxError", "message": str(exc)}) from exc
         finally:
             self._spawning = False
             self._spawned.set()
-        if self._stopped:  # stop() arrived while spawning
-            await self.stop()
-        result = await self._proc.run(stdin, self.definition.sandbox.max_output_bytes)
+        if self._stopped:  # while the sandbox was prepared: the program never runs
+            # A controller that was cancelled twice does not come back to kill the sandbox.
+            await self._proc.kill(self.kill_timeout_s)
+            raise ProcessFailed({"type": "SandboxError", "message": "stopped before the start"})
+        result = await self._proc.run(stdin, self.definition.sandbox.max_output)
+        problems = "; ".join(("", *result.problems))
         if result.exit_code != 0:
             metadata: dict[str, Any] = {
                 "type": "ProcessFailed",
-                "message": f"exit code {result.exit_code}",
+                "message": f"exit code {result.exit_code}{problems}",
                 **result.to_json(),
             }
-            raise ProcessFailed(
-                codec.truncate(metadata, self.error_cap, keep_tail=("stdout", "stderr"))
-            )
+            metadata = codec.truncate(metadata, self.error_cap, keep_tail=("stdout", "stderr"))
+            raise ProcessFailed(metadata, problems)
+        if problems:  # the program ended well without it
+            log.warning("sandbox of task %s: %s", self.row.id, problems.removeprefix("; "))
         return encode_result(self.definition, result.to_json(), self.result_cap)
 
     async def stop(self) -> None:
         """SIGTERM the sandbox's processes from a thread, within the kill timeout.
 
-        The discovery walks `/proc`, whose cost grows with the host's process count, so it must
-        not run on the event loop. A signal the thread delivers after the bound is harmless
-        (pidfd plus marker recheck), and the hard kill remains the backstop.
+        A signal the thread delivers after the bound is harmless (pidfd plus marker recheck), and
+        the hard kill remains the backstop.
         """
         self._stopped = True
         proc = self._proc
@@ -195,7 +208,7 @@ class ProcessExecution:
             return
         try:
             async with asyncio.timeout(self.kill_timeout_s):
-                await asyncio.to_thread(proc.terminate)
+                await in_own_thread(proc.terminate)
         except TimeoutError:
             log.warning("graceful stop of sandbox %s is slow; the kill backstops", proc.sandbox_id)
         except OSError as exc:  # best effort: /proc or pidfd trouble
@@ -207,6 +220,7 @@ class ProcessExecution:
         A spawn still in flight is waited for (its cancellation cleanup kills what it started);
         this never returns without awaiting, so a caller may loop on it.
         """
+        self._stopped = True
         if self._spawning:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._spawned.wait(), timeout_s)

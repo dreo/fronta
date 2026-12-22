@@ -22,7 +22,8 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
-from fronta import Settings, Worker, runtime, store, task
+from fronta import Client, Settings, Worker, task
+from fronta.model import Hint, NewLimit
 from tests.conftest import running_all, wait_until
 from tests.stress.__main__ import db_snapshot, rows, scalar, seed, source_fingerprint
 from tests.stress.backfill import measure as backfill
@@ -33,10 +34,11 @@ from tests.stress.worker import Input
 
 async def renewals(conn, dsn, duration):
     batches, reaped = [], []
-    heartbeat, reap = store.heartbeat, store.reap
+    client = Client(settings=Settings(dsn=dsn, concurrency=2000, grace_s=0))
+    renew, reap = client.store.renew, client.store.reap
 
     async def beat(c, pairs, lease_s):
-        result = await heartbeat(c, pairs, lease_s)
+        result = await renew(c, pairs, lease_s)
         batches.append(
             {"time": time.monotonic(), "requested": len(pairs), "confirmed": len(result)}
         )
@@ -52,36 +54,33 @@ async def renewals(conn, dsn, duration):
         await asyncio.sleep(60)
         return inp.n
 
-    await store.publish_task_type(conn, sleeper.spec)
+    await client.store.publish_types(conn, [sleeper.spec])
     await seed(conn, {}, 2000 * (int(duration / 60) + 2), task_type="renewals")
-    settings = Settings(dsn=dsn, concurrency=2000, grace_s=0)
-    worker = Worker([sleeper], settings=settings)
+    worker = Worker(client, [sleeper])
     samples = []
-    store.heartbeat, store.reap = beat, reaper
-    try:
-        async with running_all([worker]):
+    client.store.renew, client.store.reap = beat, reaper
+    async with running_all([worker]):
 
-            async def full():
-                return len(worker.attempts) == 2000
+        async def full():
+            return len(worker.attempts) == 2000
 
-            await wait_until(full, timeout=30)
-            started = time.monotonic()
-            while time.monotonic() - started < duration:
-                await asyncio.sleep(min(10, duration - (time.monotonic() - started)))
-                expired = await scalar(
-                    conn,
-                    "SELECT count(*) FROM fronta.tasks WHERE state='running' AND lease_until<now()",
-                )
-                samples.append({"seconds": time.monotonic() - started, "expired": expired})
-                assert expired == 0
-                assert not reaped
-                print(f"renewals: {samples[-1]}", flush=True)
-    finally:
-        store.heartbeat, store.reap = heartbeat, reap
+        await wait_until(full, timeout=30)
+        started = time.monotonic()
+        while time.monotonic() - started < duration:
+            await asyncio.sleep(min(10, duration - (time.monotonic() - started)))
+            expired = await scalar(
+                conn,
+                "SELECT count(*) FROM fronta.tasks WHERE state='running' AND lease_until<now()",
+            )
+            samples.append({"seconds": time.monotonic() - started, "expired": expired})
+            assert expired == 0
+            assert not reaped
+            print(f"renewals: {samples[-1]}", flush=True)
     assert batches
     assert max(b["requested"] for b in batches) == 1000
     assert not reaped
-    assert await scalar(conn, "SELECT max(failures) FROM fronta.tasks") == 0
+    # The end of the run stops the tasks that still run; nothing else may stop one.
+    assert await scalar(conn, "SELECT count(*) FROM fronta.tasks WHERE reason <> 'shutdown'") == 0
     return {"duration_s": duration, "batches": batches, "samples": samples, "reaped": reaped}
 
 
@@ -90,23 +89,22 @@ async def contention(conn, dsn, duration):
     definitions = []
     for name in ("contention_a", "contention_b", "contention_c"):
 
-        @task(name, input=Input, max_concurrency=8, max_concurrency_per_key=2)
+        @task(name, input=Input, limit=name)
         async def handler(ctx, _inp):
             row = ctx._attempt.row
-            keys = (row.type, (row.type, row.concurrency_key))
+            keys = (row.type, (row.type, row.limit_key))
             for key in keys:
                 active[key] += 1
                 peaks[key] = max(peaks[key], active[key])
             try:
                 assert active[row.type] <= 8
-                assert active[row.type, row.concurrency_key] <= 2
+                assert active[row.type, row.limit_key] <= 2
                 await asyncio.sleep(0.01)
             finally:
                 for key in keys:
                     active[key] -= 1
 
         definitions.append(handler)
-        await store.publish_task_type(conn, handler.spec)
     await conn.execute(
         sql.SQL("ALTER DATABASE {} SET deadlock_timeout='100ms'").format(
             sql.Identifier(conn.info.dbname)
@@ -114,18 +112,22 @@ async def contention(conn, dsn, duration):
     )
     settings = Settings(dsn=dsn, concurrency=16, pool_size=2, grace_s=0)
     config = {"types": [d.name for d in definitions], "keys": 16}
-    fleet = [Worker(definitions, settings=settings) for _ in range(20)]
+    fleet = [Worker(Client(settings=settings), definitions) for _ in range(20)]
+    client = Client(dsn)
+    await client.store.publish_types(conn, [d.spec for d in definitions])
+    for name in config["types"]:
+        await client.store.set_limit(conn, NewLimit(name, running=8, running_per_key=2))
     await seed(conn, config, 10000)
     before = await db_snapshot(conn)
     samples, submitted = [], 10000
-    async with running_all(fleet):
+    async with client, running_all(fleet):
         started = last_sample = time.monotonic()
         while time.monotonic() - started < duration:
             queued = await scalar(conn, "SELECT count(*) FROM fronta.tasks WHERE state='queued'")
             if queued < 5000:
                 await seed(conn, config, 10000)
                 submitted += 10000
-                runtime.hints(settings).wake(config["types"])
+                client.store.wake(Hint("task", name) for name in config["types"])
             if time.monotonic() - last_sample >= min(30, duration):
                 snapshot = await db_snapshot(conn)
                 assert snapshot["database"]["deadlocks"] == before["database"]["deadlocks"]
@@ -138,7 +140,7 @@ async def contention(conn, dsn, duration):
             await asyncio.sleep(1)
     after = await db_snapshot(conn)
     assert after["database"]["deadlocks"] == before["database"]["deadlocks"]
-    assert await scalar(conn, "SELECT max(failures) FROM fronta.tasks") == 0
+    assert await scalar(conn, "SELECT count(*) FROM fronta.tasks WHERE reason <> 'shutdown'") == 0
     assert not any(active.values())
     assert all(peaks[d.name] == 8 for d in definitions)
     return {
@@ -170,7 +172,7 @@ async def main(args):
         await admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
         try:
             async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as conn:
-                await store.init_schema(conn)
+                await Client(dsn).init()
                 report["postgres"] = await scalar(conn, "SELECT version()")
                 if args.phase == "backfill":
                     report["durability"] = await rows(
@@ -194,7 +196,6 @@ async def main(args):
             report.update(passed=False, error=f"{type(exc).__name__}: {exc}")
             raise
         finally:
-            await runtime.close_pool()
             await admin.execute(
                 sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name))
             )
@@ -218,7 +219,7 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=float)
     parser.add_argument("--repetitions", type=int, default=30)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--matrix", type=Path, default=Path("benchmarks/matrix.json"))
+    parser.add_argument("--matrix", type=Path, default=Path(__file__).with_name("matrix.json"))
     parser.add_argument("--history", type=int, default=1_000_000)
     parser.add_argument("--rate", type=int, default=3000)
     args = parser.parse_args()

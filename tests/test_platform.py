@@ -67,6 +67,6 @@ def test_a_missing_worker_pid_is_dead(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS platform contract")
-async def test_worker_with_process_tasks_refuses_to_start_on_macos(settings) -> None:
+async def test_worker_with_process_tasks_refuses_to_start_on_macos(client) -> None:
     with pytest.raises(SandboxError, match=r"process tasks need Linux.*darwin"):
-        await Worker([echo_proc], settings=settings).run()
+        await Worker(client, [echo_proc]).run()

@@ -3,83 +3,44 @@
 import asyncio
 import contextlib
 import re
-from importlib import resources
-from uuid import UUID
 
 import psycopg
 import pytest
 from click.testing import CliRunner
 from psycopg import sql
 
-from fronta import ConfigurationError, Settings, Worker, store, subscribe
+from fronta import Client, ConfigurationError, Worker, postgres
 from fronta.cli import main
-from fronta.model import NewTask, Policy
+from fronta.model import NewTask
 from fronta.server.service import Service
-from tests.conftest import wait_until
+from tests.conftest import CLAIM_TOKEN, wait_until
 from tests.workers import sleep_task
 
 
+@pytest.mark.postgres
 async def test_init_is_idempotent(conn):
-    await store.init_schema(conn)
-    await store.init_schema(conn)
+    await postgres.init_schema(conn)
+    await postgres.init_schema(conn)
     cur = await conn.execute(
         "SELECT table_name FROM information_schema.tables WHERE table_schema = 'fronta' ORDER BY 1"
     )
     assert [r[0] for r in await cur.fetchall()] == [
         "events",
+        "limits",
         "meta",
+        "pauses",
+        "pending_cancels",
+        "run_events",
+        "runs",
         "subscriptions",
         "task_types",
         "tasks",
     ]
-    assert await (
-        await conn.execute(
-            "SELECT data_type, is_nullable FROM information_schema.columns "
-            "WHERE table_schema='fronta' AND table_name='subscriptions' AND column_name='backfill'"
-        )
-    ).fetchall() == [("jsonb", "YES")]
-    assert await (
-        await conn.execute(
-            "SELECT data_type, is_nullable FROM information_schema.columns "
-            "WHERE table_schema='fronta' AND table_name='subscriptions' "
-            "AND column_name='generation'"
-        )
-    ).fetchall() == [("uuid", "NO")]
 
 
-async def test_db_init_upgrades_a_version_1_schema_in_place(conn, dsn):
-    await conn.execute(
-        "ALTER TABLE fronta.subscriptions DROP COLUMN backfill, DROP COLUMN generation"
-    )
-    await conn.execute("INSERT INTO fronta.subscriptions (name) VALUES ('existing'), ('other')")
-    await conn.execute("UPDATE fronta.meta SET value='1' WHERE key='schema_version'")
-    try:
-        with pytest.raises(ConfigurationError, match=r"version 1 is behind.*fronta db init"):
-            async with subscribe("existing", settings=Settings(dsn=dsn)):
-                pass
-        generations = None
-        for _ in range(2):
-            result = await asyncio.to_thread(CliRunner().invoke, main, ["db", "init", "--dsn", dsn])
-            assert result.exit_code == 0, result.output
-            assert "ready" in result.output
-            rows = await (
-                await conn.execute(
-                    "SELECT name, generation, backfill FROM fronta.subscriptions ORDER BY name"
-                )
-            ).fetchall()
-            assert all(isinstance(row[1], UUID) and row[2] is None for row in rows)
-            assert len({row[1] for row in rows}) == 2
-            if generations is not None:
-                assert rows == generations
-            generations = rows
-        await store.check_schema(conn)
-        await store.stats(conn)
-    finally:
-        await store.init_schema(conn)
-
-
+@pytest.mark.postgres
 @pytest.mark.parametrize("first_table", ["task_types", "events"])
-async def test_init_allows_an_active_writer_to_finish_before_migrating(conn, dsn, first_table):
+async def test_init_waits_for_an_active_writer(client, conn, dsn, first_table):
     async with (
         await psycopg.AsyncConnection.connect(dsn, autocommit=True) as writer,
         await psycopg.AsyncConnection.connect(dsn, autocommit=True) as migration,
@@ -90,7 +51,7 @@ async def test_init_allows_an_active_writer_to_finish_before_migrating(conn, dsn
                 await writer.execute(
                     sql.SQL("SELECT * FROM fronta.{} LIMIT 0").format(sql.Identifier(first_table))
                 )
-                applying = asyncio.create_task(store.init_schema(migration))
+                applying = asyncio.create_task(postgres.init_schema(migration))
 
                 async def migration_is_waiting():
                     row = await (
@@ -106,7 +67,7 @@ async def test_init_allows_an_active_writer_to_finish_before_migrating(conn, dsn
                 await writer.execute("SET LOCAL lock_timeout='1s'")
                 await writer.execute("UPDATE fronta.tasks SET state=state WHERE false")
             await asyncio.wait_for(applying, 5)
-            await store.check_schema(conn)
+            await client.store.check_schema(conn)
         finally:
             if applying:
                 applying.cancel()
@@ -121,63 +82,23 @@ def test_db_init_reports_connection_errors():
     assert "database error" in result.output
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize(
     ("column", "value"),
     [
         ("type", "x" * 256),
         ("key", ""),
         ("key", "k" * 1025),
-        ("concurrency_key", "c" * 1025),
+        ("limit_key", "c" * 1025),
+        ("max_attempts", 0),
     ],
 )
-async def test_oversized_names_and_keys_are_rejected_by_constraints(conn, column, value):
-    row = {
-        "type": "t",
-        "key": None,
-        "concurrency_key": None,
-        "max_attempts": 1,
-        "attempt_timeout_s": 1.0,
-        "backoff_base_s": 1.0,
-        "backoff_factor": 2.0,
-        "backoff_cap_s": 10.0,
-    }
-    row[column] = value
+async def test_out_of_range_values_are_rejected_by_constraints(conn, column, value):
+    row = {"type": "t", "key": None, "limit_key": None, "max_attempts": 1, column: value}
     with pytest.raises(psycopg.errors.CheckViolation):
         await conn.execute(
-            "INSERT INTO fronta.tasks (type, state, key, concurrency_key, input, max_attempts,"
-            " attempt_timeout_s, backoff_base_s, backoff_factor, backoff_cap_s)"
-            " VALUES (%(type)s, 'queued', %(key)s, %(concurrency_key)s, '{}', %(max_attempts)s,"
-            " %(attempt_timeout_s)s, %(backoff_base_s)s, %(backoff_factor)s, %(backoff_cap_s)s)",
-            row,
-        )
-
-
-@pytest.mark.parametrize(
-    "policy",
-    [
-        {"max_attempts": 0},
-        {"attempt_timeout_s": 0},
-        {"attempt_timeout_s": 31 * 86400},
-        {"backoff_factor": 11},
-        {"backoff_base_s": 20.0, "backoff_cap_s": 10.0},
-        {"backoff_cap_s": 31 * 86400},
-    ],
-)
-async def test_pathological_policy_numbers_are_rejected_by_constraints(conn, policy):
-    row = {
-        "max_attempts": 1,
-        "attempt_timeout_s": 1.0,
-        "backoff_base_s": 1.0,
-        "backoff_factor": 2.0,
-        "backoff_cap_s": 10.0,
-    }
-    row.update(policy)
-    with pytest.raises(psycopg.errors.CheckViolation):
-        await conn.execute(
-            "INSERT INTO fronta.tasks (type, state, input, max_attempts, attempt_timeout_s,"
-            " backoff_base_s, backoff_factor, backoff_cap_s) VALUES ('t', 'queued', '{}',"
-            " %(max_attempts)s, %(attempt_timeout_s)s, %(backoff_base_s)s, %(backoff_factor)s,"
-            " %(backoff_cap_s)s)",
+            "INSERT INTO fronta.tasks (type, state, key, limit_key, input, max_attempts)"
+            " VALUES (%(type)s, 'queued', %(key)s, %(limit_key)s, '{}', %(max_attempts)s)",
             row,
         )
 
@@ -191,7 +112,8 @@ async def _index_design(conn):
     return names, (await cur.fetchone())[0] or []
 
 
-async def test_init_applies_and_upgrades_the_measured_index_design(conn):
+@pytest.mark.postgres
+async def test_init_applies_the_measured_index_design(conn):
     names, options = await _index_design(conn)
     assert "tasks_key_idx" in names  # historical key filtering (measured: 24 ms -> 0.3 ms)
     assert "tasks_type_queue_idx" in names  # direct claim order for a single accepted type
@@ -200,32 +122,21 @@ async def test_init_applies_and_upgrades_the_measured_index_design(conn):
     assert (
         await (await conn.execute("SELECT to_regclass('fronta.events_created_at_idx')")).fetchone()
     )[0]
-    # An older schema is brought in place by a rerun, without a table rewrite.
-    await conn.execute(
-        "CREATE INDEX tasks_lease_idx ON fronta.tasks (lease_until) WHERE state = 'running'"
-    )
-    await conn.execute("DROP INDEX fronta.tasks_key_idx")
-    await conn.execute("DROP INDEX fronta.tasks_type_queue_idx")
-    await conn.execute("DROP INDEX fronta.events_created_at_idx")
-    await conn.execute("ALTER TABLE fronta.tasks RESET (fillfactor)")
-    await store.init_schema(conn)
-    assert await _index_design(conn) == (names, options)
-    assert (
-        await (await conn.execute("SELECT to_regclass('fronta.events_created_at_idx')")).fetchone()
-    )[0]
 
 
-async def test_heartbeats_are_heap_only_updates(conn):
-    await store.publish_task_type(conn, sleep_task.spec)
-    await store.enqueue(conn, NewTask("sleep", "{}", Policy()))
-    row = (
-        await store.claim(conn, types=["sleep"], worker="w", lease_s=30, deadline_s=5, count=1)
-        or [None]
-    )[0]
-    assert row is not None
+@pytest.mark.postgres
+async def test_heartbeats_are_heap_only_updates(client, conn):
+    await client.store.publish_types(conn, [sleep_task.spec])
+    await client.store.enqueue(conn, NewTask("sleep", "{}"))
+    [row] = (
+        await client.store.claim(
+            conn, types=["sleep"], worker="w", lease_s=30, count=1, token=CLAIM_TOKEN
+        )
+    ).tasks
     await conn.execute("SELECT pg_stat_reset()")
+    lease = (row.id, CLAIM_TOKEN)
     for _ in range(50):
-        assert await store.heartbeat(conn, [(row.id, row.token)], 30) == {row.token: None}
+        assert await client.store.renew(conn, [lease], 30) == {lease: False}
     await conn.execute("SELECT pg_stat_force_next_flush()")
 
     async def counted():
@@ -238,73 +149,51 @@ async def test_heartbeats_are_heap_only_updates(conn):
     await wait_until(counted, timeout=5)
 
 
-def test_composed_function_embeds_canonical_candidate_verbatim():
-
-    candidate = resources.files("fronta").joinpath("claim_candidate.sql").read_text()
-    names = {
-        "types": "p_types",
-        "skip": "v_skip",
-        "skip_keys": "v_skip_keys",
-        "skip_types": "v_skip_types",
-        "skip_key_types": "v_skip_key_types",
-        "count": "(v_cap - cardinality(v_ids))",
-    }
-    substituted = re.sub(r"%\((\w+)\)s", lambda m: names[m[1]], candidate)
-    assert substituted in store.schema_sql()
-    assert "{candidate}" not in store.schema_sql()
-
-
-async def test_init_drops_the_claim_functions_of_earlier_releases(conn):
-    for name in ("claim_v1", "claim_tasks"):
-        await conn.execute(
-            sql.SQL(
-                "CREATE FUNCTION fronta.{}(text[], int) RETURNS int LANGUAGE sql AS 'SELECT 1'"
-            ).format(sql.Identifier(name))
-        )
-    await store.init_schema(conn)
-    functions = await (
-        await conn.execute(
-            "SELECT proname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace "
-            "WHERE n.nspname='fronta'"
-        )
-    ).fetchall()
-    assert functions == [("claim",)]
-
-
-async def test_worker_and_server_refuse_an_old_schema_before_publishing(conn, settings):
-
-    previous = store.SCHEMA_VERSION - 1
-    await conn.execute(
-        "UPDATE fronta.meta SET value=%s WHERE key='schema_version'", (str(previous),)
-    )
-    service = Service(settings)
+@contextlib.asynccontextmanager
+async def schema_version(conn, value):
+    """Make the database look like another release made it."""
+    update = "UPDATE fronta.meta SET value = %s WHERE key = 'schema_version'"
+    await conn.execute(update, (str(value),))
     try:
-        for start in (Worker([sleep_task], settings=settings).run, service.start):
-            with pytest.raises(
-                ConfigurationError,
-                match=rf"version {previous}.*version {store.SCHEMA_VERSION}.*fronta db init",
-            ):
-                await start()
-        assert await store.get_task_types(conn) == []
-        assert service._pool is None
+        yield
     finally:
-        await store.init_schema(conn)
+        await conn.execute(update, (str(postgres.SCHEMA_VERSION),))
+
+
+@pytest.mark.parametrize("other", [postgres.SCHEMA_VERSION - 1, postgres.SCHEMA_VERSION + 1])
+async def test_another_schema_version_is_refused_everywhere_and_stays(
+    client, conn, dsn, settings, other
+):
+    message = rf"version {other}, this release needs version {postgres.SCHEMA_VERSION}"
+    own = Client(settings=settings)
+    async with schema_version(conn, other):
+        for start in (Worker(own, [sleep_task]).run, Service(own).start):
+            with pytest.raises(ConfigurationError, match=message):
+                await start()
+        assert await client.store.get_task_types(conn) == []
+        with pytest.raises(RuntimeError, match="not open"):
+            await own.stats()  # neither keeps the client open
+        result = await asyncio.to_thread(CliRunner().invoke, main, ["db", "init", "--dsn", dsn])
+        assert result.exit_code == 1
+        assert re.search(message, result.output)
+        row = await (
+            await conn.execute("SELECT value FROM fronta.meta WHERE key='schema_version'")
+        ).fetchone()
+        assert row[0] == str(other)
 
 
 async def test_server_cli_reports_old_schema_without_uvicorn_traceback(conn, dsn, monkeypatch):
     monkeypatch.setenv("FRONTA_DSN", dsn)
     monkeypatch.setenv("FRONTA_SERVER_TOKEN", "test-token")
-    await conn.execute("UPDATE fronta.meta SET value='0' WHERE key='schema_version'")
-    try:
+    async with schema_version(conn, 0):
         result = await asyncio.to_thread(CliRunner().invoke, main, ["server"])
-        assert result.exit_code == 1
-        assert "fronta db init" in result.output
-        assert "Traceback" not in result.output
-    finally:
-        await store.init_schema(conn)
+    assert result.exit_code == 1
+    assert "fronta db init" in result.output
+    assert "Traceback" not in result.output
 
 
-async def test_db_sql_applies_the_same_catalog_as_init(conn):
+@pytest.mark.postgres
+async def test_db_sql_applies_the_same_catalog_as_init(client, conn):
     result = CliRunner().invoke(main, ["db", "sql"])
     assert result.exit_code == 0
 
@@ -322,28 +211,11 @@ async def test_db_sql_applies_the_same_catalog_as_init(conn):
     await conn.execute("DROP SCHEMA fronta CASCADE")
     await conn.execute(result.output)
     assert await catalog() == expected
-    await store.check_schema(conn)
+    await client.store.check_schema(conn)
 
 
-async def test_a_newer_schema_is_refused_by_init_and_by_clients(conn, dsn, settings):
-    newer = store.SCHEMA_VERSION + 1
-    await conn.execute("UPDATE fronta.meta SET value=%s WHERE key='schema_version'", (str(newer),))
-    try:
-        result = await asyncio.to_thread(CliRunner().invoke, main, ["db", "init", "--dsn", dsn])
-        assert result.exit_code == 1
-        assert f"version {newer} is newer" in result.output
-        with pytest.raises(ConfigurationError, match=rf"version {newer} is newer"):
-            await Worker([sleep_task], settings=settings).run()
-        row = await (
-            await conn.execute("SELECT value FROM fronta.meta WHERE key='schema_version'")
-        ).fetchone()
-        assert row[0] == str(newer)
-    finally:
-        await conn.execute("DELETE FROM fronta.meta WHERE key='schema_version'")
-        await store.init_schema(conn)
-
-
-async def test_concurrent_inits_behind_a_busy_writer_all_finish(conn, dsn):
+@pytest.mark.postgres
+async def test_concurrent_inits_behind_a_busy_writer_all_finish(client, conn, dsn):
     """The version check must not hold a lock that defeats another init's lock attempts."""
     async with contextlib.AsyncExitStack() as stack:
         writer, *inits = [
@@ -354,9 +226,9 @@ async def test_concurrent_inits_behind_a_busy_writer_all_finish(conn, dsn):
         ]
         async with writer.transaction():
             await writer.execute("SELECT * FROM fronta.tasks LIMIT 0")
-            applying = [asyncio.create_task(store.init_schema(c)) for c in inits]
+            applying = [asyncio.create_task(postgres.init_schema(c)) for c in inits]
             await asyncio.sleep(0.3)  # every init is now waiting for the writer
             assert not any(t.done() for t in applying)
         async with asyncio.timeout(10):
             await asyncio.gather(*applying)
-    await store.check_schema(conn)
+    await client.store.check_schema(conn)

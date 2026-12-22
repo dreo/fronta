@@ -10,7 +10,7 @@ import resource
 import sys
 import time
 
-from fronta import Settings, runtime
+from fronta import Client, Settings
 from tests.stress.worker import Input, definition, payload_text
 
 
@@ -22,11 +22,8 @@ async def main():
     config = json.loads(os.environ["FRONTA_STRESS_CONFIG"])
     jobs = int(sys.argv[1])
     clients = config.get("clients", 8)
-    settings = Settings(
-        dsn=os.environ["FRONTA_DSN"],
-        pool_size=clients,
-    )
-    await runtime.open_pool(settings)
+    client = Client(settings=Settings(dsn=os.environ["FRONTA_DSN"], pool_size=clients))
+    await client.open()
     tasks = [definition(config, name) for name in config.get("types", ["stress"])]
     work = iter(range(jobs))
     started = time.monotonic()
@@ -37,9 +34,11 @@ async def main():
         for i in work:
             if rate := config.get("rate_s"):
                 await asyncio.sleep(max(0, started + i / rate - time.monotonic()))
-            task_id = await tasks[i % len(tasks)].enqueue(
+            task_id = await client.enqueue(
+                tasks[i % len(tasks)],
                 Input(n=i, payload=payload),
-                concurrency_key=f"k{i % config['keys']}" if config.get("keys") else None,
+                retries=config.get("retries", 0),
+                limit_key=f"k{i % config['keys']}" if config.get("keys") else None,
             )
             if config.get("identity"):
                 identity["count"] += 1
@@ -49,7 +48,7 @@ async def main():
     try:
         await asyncio.gather(*(produce() for _ in range(clients)))
     finally:
-        await runtime.close_pool()
+        await client.close()
     usage = resource.getrusage(resource.RUSAGE_SELF)
     print(  # noqa: T201  # machine-readable subprocess result
         json.dumps(

@@ -17,8 +17,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import BaseModel
 
-from fronta import State, Worker, store, subscribe, task
-from fronta import feed as feed_module
+from fronta import State, Worker, postgres, task
 from tests.conftest import REPO, free_port, fronta_cli, wait_until, worker_env
 from tests.workers import In, sleep_task
 
@@ -33,8 +32,9 @@ LINUX = sys.platform == "linux"
 def stack(dsn, settings) -> Iterator[str]:
     """`fronta db init`, a worker and a server as real subprocesses; yields the server URL."""
     env = worker_env(settings, FRONTA_SERVER_TOKEN=TOKEN, FRONTA_DSN=dsn)
-    with psycopg.connect(dsn, autocommit=True) as conn:
-        conn.execute("DROP SCHEMA fronta CASCADE")
+    if not dsn.startswith("sqlite:"):  # there it would be the file of the open client
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("DROP SCHEMA fronta CASCADE")
     init = subprocess.run(  # noqa: S603  # our own CLI, fixed argv
         [fronta_cli(), "db", "init"], env=env, capture_output=True, text=True, check=False
     )
@@ -75,8 +75,7 @@ def stack(dsn, settings) -> Iterator[str]:
             assert worker.returncode == 0, worker.stderr.read().decode()
 
 
-@pytest.mark.usefixtures("sdk")
-async def test_end_to_end(stack):
+async def test_end_to_end(client, stack):
     headers = {"Authorization": f"Bearer {TOKEN}"}
     async with httpx.AsyncClient(base_url=stack, headers=headers, timeout=10) as api:
         # The worker published its definitions.
@@ -85,8 +84,8 @@ async def test_end_to_end(stack):
             expected_types.add("echo_proc")
         await wait_until(lambda: _has_types(api, expected_types), timeout=30)
 
-        # Enqueue via the SDK (process-global pool from FRONTA_DSN), REST and MCP.
-        sdk_id = await sleep_task.enqueue(In(n=1, sleep_s=0.2))
+        # Enqueue via the SDK (an application process), REST and MCP.
+        sdk_id = await client.enqueue(sleep_task, In(n=1, sleep_s=0.2))
         rest = await api.post("/api/v1/tasks", json={"type": "state", "input": {"n": 2}})
         assert rest.status_code == 201
         rest_id = rest.json()["id"]
@@ -217,7 +216,7 @@ class Listing(BaseModel):
 
 
 @contextlib.asynccontextmanager
-async def fan_in_workflow(conn, settings, run_worker, children):
+async def fan_in_workflow(client, conn, settings, run_worker, children):
     await conn.execute(
         "CREATE TABLE listing_jobs (listing_id bigint PRIMARY KEY, "
         "remaining int CHECK (remaining>=0));"
@@ -245,11 +244,11 @@ async def fan_in_workflow(conn, settings, run_worker, children):
                 "INSERT INTO listing_jobs VALUES (%s, %s)", (inp.listing_id, inp.children)
             )
             for _ in range(inp.children):
-                await subtask.enqueue(inp, conn=caller)
+                await client.bind(caller).enqueue(subtask, inp)
 
     try:
-        async with run_worker(Worker([listing, subtask, finalize], settings=settings)):
-            await listing.enqueue(Listing(children=children), conn=conn)
+        async with run_worker(Worker(client, [listing, subtask, finalize])):
+            await client.enqueue(listing, Listing(children=children))
 
             async def children_finished():
                 return (
@@ -267,14 +266,14 @@ async def fan_in_workflow(conn, settings, run_worker, children):
         await conn.execute("DROP TABLE listing_parts, listing_done, listing_jobs")
 
 
-async def react_to_children(settings, finalize, *, backfill=None):
-    async with subscribe(
-        "fanin", settings=settings, types=["subtask"], states=[State.SUCCEEDED], backfill=backfill
+async def react_to_children(client, finalize, *, backfill=None):
+    async with client.subscribe(
+        "fanin", types=["subtask"], states=[State.SUCCEEDED], backfill=backfill
     ) as feed:
         async for batch in feed:
             finished = False
             for event in batch.events:
-                row = await store.get_task(batch.conn, event.id)
+                row = await client.get_task(event.id)
                 listing_id = row.input["listing_id"]
                 inserted = await (
                     await batch.conn.execute(
@@ -293,7 +292,7 @@ async def react_to_children(settings, finalize, *, backfill=None):
                     )
                 ).fetchone()
                 if remaining[0] == 0:
-                    await finalize.enqueue(Listing(listing_id=listing_id), conn=batch.conn)
+                    await batch.enqueue(finalize, Listing(listing_id=listing_id))
                     finished = True
             await batch.ack()
             if finished:
@@ -316,12 +315,15 @@ async def assert_finalized_once(conn, children):
     ] == children
 
 
+@pytest.mark.postgres
 @pytest.mark.parametrize("backfill", [None, True])
-async def test_fan_in_completes_when_consumer_starts_late(conn, settings, run_worker, backfill):
-    async with fan_in_workflow(conn, settings, run_worker, 8) as finalize:
+async def test_fan_in_completes_when_consumer_starts_late(
+    client, conn, settings, run_worker, backfill
+):
+    async with fan_in_workflow(client, conn, settings, run_worker, 8) as finalize:
         if backfill is None:
             with pytest.raises(TimeoutError):
-                await asyncio.wait_for(react_to_children(settings, finalize), 5)
+                await asyncio.wait_for(react_to_children(client, finalize), 5)
             assert (await (await conn.execute("SELECT count(*) FROM listing_done")).fetchone())[
                 0
             ] == 0
@@ -330,16 +332,17 @@ async def test_fan_in_completes_when_consumer_starts_late(conn, settings, run_wo
             ]
             assert await (await conn.execute("SELECT task_id FROM fronta.events")).fetchall() == []
         else:
-            await asyncio.wait_for(react_to_children(settings, finalize, backfill=True), 10)
+            await asyncio.wait_for(react_to_children(client, finalize, backfill=True), 10)
             await assert_finalized_once(conn, 8)
 
 
+@pytest.mark.postgres
 async def test_fan_in_survives_consumer_restart_mid_backfill(
-    conn, settings, run_worker, monkeypatch
+    client, conn, settings, run_worker, monkeypatch
 ):
-    async with fan_in_workflow(conn, settings, run_worker, 40) as finalize:
-        monkeypatch.setattr(feed_module, "_BACKFILL_CHUNK", 5)
-        original, chunks = store.backfill_chunk, 0
+    async with fan_in_workflow(client, conn, settings, run_worker, 40) as finalize:
+        monkeypatch.setattr(postgres, "_BACKFILL_CHUNK", 5)
+        original, chunks = client.store._backfill_chunk, 0
 
         async def crash(c, *args):
             nonlocal chunks
@@ -350,9 +353,9 @@ async def test_fan_in_survives_consumer_restart_mid_backfill(
             return result
 
         with monkeypatch.context() as patch:
-            patch.setattr(store, "backfill_chunk", crash)
+            patch.setattr(client.store, "_backfill_chunk", crash)
             with pytest.raises(psycopg.OperationalError):
-                await react_to_children(settings, finalize, backfill=True)
+                await react_to_children(client, finalize, backfill=True)
         assert (await (await conn.execute("SELECT count(*) FROM fronta.events")).fetchone())[
             0
         ] == 10
@@ -361,7 +364,7 @@ async def test_fan_in_survives_consumer_restart_mid_backfill(
                 await conn.execute("SELECT backfill FROM fronta.subscriptions WHERE name='fanin'")
             ).fetchone()
         )[0] is not None
-        await asyncio.wait_for(react_to_children(settings, finalize), 10)
+        await asyncio.wait_for(react_to_children(client, finalize), 10)
         await assert_finalized_once(conn, 40)
         assert await (
             await conn.execute("SELECT backfill FROM fronta.subscriptions WHERE name='fanin'")

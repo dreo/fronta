@@ -1,155 +1,178 @@
-"""Operations shared by REST and MCP over the store; raises domain errors the transports map."""
+"""What REST and MCP add to the client: enqueue by name, checked against the published schema."""
 
 from __future__ import annotations
 
 import asyncio
-from dataclasses import asdict
+from dataclasses import asdict, replace
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-import psycopg
 from jsonschema import Draft202012Validator
 
-from fronta import codec, runtime, store
-from fronta.definitions import encode_metadata
-from fronta.errors import (
-    InvalidInput,
-    NotCancellable,
-    PayloadTooLarge,
-    TaskNotFound,
-    UnknownTaskType,
-)
-from fronta.model import JSON, NewTask, State, TaskFilter
+from fronta import codec
+from fronta.client import encode_metadata
+from fronta.errors import InvalidInput, PayloadTooLarge, UnknownTaskType
+from fronta.model import JSON, NewTask, period
+
+UNAVAILABLE = "the database does not answer in time: try again"
 
 _VALIDATOR_CACHE_SIZE = 128
 """Compiled schema validators kept per fingerprint (a republish changes the fingerprint)."""
 
 if TYPE_CHECKING:
-    from datetime import datetime
-
-    from psycopg_pool import AsyncConnectionPool
-
-    from fronta.config import Settings
-    from fronta.model import TaskRow, TaskSummary, TaskTypeRow
+    from fronta.client import Client
+    from fronta.model import LimitRow, RunRow, State, TaskTypeRow
 
 
-def task_to_dict(row: TaskRow) -> dict[str, Any]:
-    data = asdict(row)
-    data["state"] = row.state.value
-    data["token"] = None  # never expose the execution token
-    return data
+def _limit_to_dict(row: LimitRow) -> dict[str, Any]:
+    return {**asdict(row), "per": row.per.total_seconds()}
 
 
-def summary_to_dict(row: TaskSummary) -> dict[str, Any]:
-    data = asdict(row)
-    data["state"] = row.state.value
-    return data
+def _run_summary(run: RunRow) -> dict[str, Any]:
+    """Without the two values that can be large: the state and the traceback."""
+    error = run.error and {k: v for k, v in run.error.items() if k != "traceback"}
+    row = {**asdict(run), "error": error}
+    del row["state"]
+    return row
 
 
-def task_type_to_dict(row: TaskTypeRow) -> dict[str, Any]:
-    return {
-        "name": row.name,
-        "executor": row.executor.value,
-        "input_schema": row.input_schema,
-        "output_schema": row.output_schema,
-        "policy": row.policy.to_json(),
-        "fingerprint": row.fingerprint,
-        "updated_at": row.updated_at,
-        "paused": row.paused,
-    }
+def _listing(items: list[dict[str, Any]], page: int) -> dict[str, Any]:
+    return {"items": items, "next": items[-1]["id"] if len(items) == page else None}
+
+
+def first_line(exc: Exception) -> str:
+    """Errors of a database have hints and a position in more lines."""
+    return f"{type(exc).__name__}: {str(exc).partition(chr(10))[0]}"
+
+
+def parse_run_at(value: str | None) -> datetime | None:
+    """Only ISO 8601 text: a number could mean seconds or milliseconds."""
+    if value is None:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError as exc:
+        msg = f"run_at must be an ISO 8601 timestamp, got {value!r}"
+        raise InvalidInput(msg) from exc
 
 
 class Service:
-    """The control plane shared by REST and MCP. `start()` opens the pool, `stop()` closes it."""
+    """The control plane shared by REST and MCP. `start()` opens the client, `stop()` closes it."""
 
-    def __init__(self, settings: Settings) -> None:
-        self.settings = settings
-        self._pool: AsyncConnectionPool[Any] | None = None
+    def __init__(self, client: Client) -> None:
+        self.client = client
+        self.settings = client.settings
         self._validators: dict[str, Draft202012Validator] = {}
 
     async def start(self) -> None:
-        pool = runtime.make_pool(self.settings, application_name="fronta-server")
-        await runtime.open_ready(pool, self.settings.connect_timeout_s)
+        await self.client.open()
         try:
-            async with asyncio.timeout(self.settings.connect_timeout_s), pool.connection() as conn:
-                await store.check_schema(conn)
+            async with (
+                asyncio.timeout(self.settings.connect_timeout_s),
+                self.client.store.short() as tx,
+            ):
+                await self.client.store.check_schema(tx)
         except BaseException:
-            await pool.close()
+            await self.client.close()
             raise
-        self._pool = pool
 
     async def stop(self) -> None:
-        if self._pool is not None:
-            await runtime.close_hints()
-            await self._pool.close()
-            self._pool = None
+        await self.client.close()
 
-    @property
-    def pool(self) -> AsyncConnectionPool[Any]:
-        if self._pool is None:
-            msg = "service is not started"
-            raise RuntimeError(msg)
-        return self._pool
+    async def list_task_types(self) -> list[dict[str, Any]]:
+        async with self.client.store.short() as tx:
+            return [asdict(row) for row in await self.client.store.get_task_types(tx)]
 
-    async def list_task_types(self) -> list[TaskTypeRow]:
-        async with self.pool.connection() as conn:
-            return await store.get_task_types(conn)
+    async def set_paused(
+        self, *, task: str | None, tag: str | None, paused: bool
+    ) -> dict[str, list[str]]:
+        """Answers with all paused types: after a resume, another pause can still hold a type."""
+        if (task is None) == (tag is None):
+            msg = "give exactly one of `task` and `tag`"
+            raise InvalidInput(msg)
+        store = self.client.store
+        async with store.short() as tx:
+            types, pauses = await store.get_task_types(tx), await store.pauses(tx)
+        # A wrong name is an error here: nobody reads the warning in the log.
+        if not any(task == t.name or tag in t.tags for t in types) and not any(
+            (task, tag) == (p.task, p.tag) for p in pauses
+        ):
+            what = f"task type {task!r}" if tag is None else f"task type with the tag {tag!r}"
+            msg = f"no worker has published a {what}"
+            raise UnknownTaskType(msg)
+        await (self.client.pause if paused else self.client.resume)(task=task, tag=tag)
+        async with store.short() as tx:
+            types = await store.get_task_types(tx)
+        return {"paused_types": [t.name for t in types if t.paused]}
+
+    async def limits(self) -> list[dict[str, Any]]:
+        return [_limit_to_dict(row) for row in await self.client.limits()]
+
+    async def set_limit(  # noqa: PLR0913  # the operation's parameters, as specified
+        self,
+        name: str,
+        *,
+        rate: float | None = None,
+        per: float = 1.0,
+        burst: int | None = None,
+        running: int | None = None,
+        running_per_key: int | None = None,
+    ) -> dict[str, Any]:
+        """Answers with the limit as it is now, for example with the default burst."""
+        await self.client.set_limit(
+            name,
+            rate=rate,
+            per=period(per),
+            burst=burst,
+            running=running,
+            running_per_key=running_per_key,
+        )
+        return next(row for row in await self.limits() if row["name"] == name)
+
+    async def stats(self) -> dict[str, Any]:
+        return asdict(await self.client.stats())
+
+    async def _task_type(self, name: str) -> TaskTypeRow:
+        async with self.client.store.short() as tx:
+            row = await self.client.store.get_task_type(tx, name)
+        if row is None:
+            msg = f"unknown task type {name!r}"
+            raise UnknownTaskType(msg)
+        return row
 
     async def enqueue(  # noqa: PLR0913  # the operation's parameters, as specified
         self,
         task_type: str,
         input: dict[str, Any],
         *,
+        retries: int | None = None,
         priority: int = 0,
         run_at: datetime | None = None,
         key: str | None = None,
-        concurrency_key: str | None = None,
+        limit_key: str | None = None,
         metadata: JSON = None,
     ) -> int:
-        store.check_name(task_type)
-        store.check_key(key, "key")
-        store.check_key(concurrency_key, "concurrency_key")
-        store.check_priority(priority)
-        if run_at is not None and run_at.tzinfo is None:
-            msg = "run_at must carry a timezone"
-            raise InvalidInput(msg)
         try:
             encoded = codec.encode_capped(input, self.settings.payload_cap, "payload")
         except codec.OverCap as exc:
             raise PayloadTooLarge(str(exc)) from exc
         except codec.Unstorable as exc:
             raise InvalidInput(str(exc)) from exc
-        metadata_json = encode_metadata(metadata, self.settings.progress_cap)
-        async with self.pool.connection() as conn:
-            row = await store.get_task_type(conn, task_type)
-            if row is None:
-                msg = f"unknown task type {task_type!r}"
-                raise UnknownTaskType(msg)
-            self._validate(row, input)
-            new_task = NewTask(
-                type=task_type,
-                input_json=encoded,
-                policy=row.policy,
-                priority=priority,
-                run_at=run_at,
-                key=key,
-                concurrency_key=concurrency_key,
-                metadata_json=metadata_json,
-            )
-            try:
-                task_id = await store.enqueue(
-                    conn, new_task, deadline_s=self.settings.statement_timeout_s
-                )
-                hints = runtime.hints(self.settings)
-                hints.wake([task_type])
-                hints.feed(["queued"])
-                return task_id
-            except InvalidInput:
-                raise
-            except psycopg.DataError as exc:
-                # Backstop for a value the database refuses (range, text encoding): user input,
-                # not an outage. Connection and programming errors keep surfacing as 500.
-                msg = f"invalid input: {exc}"
-                raise InvalidInput(msg) from exc
+        new = NewTask(
+            type=task_type,
+            input_json=encoded,
+            retries=0 if retries is None else retries,
+            priority=priority,
+            run_at=run_at,
+            key=key,
+            limit_key=limit_key,
+            metadata_json=encode_metadata(metadata, self.settings.progress_cap),
+        )
+        published = await self._task_type(task_type)
+        self._validate(published, input)
+        if retries is None:
+            new = replace(new, retries=published.retries)
+        return await self.client._enqueue(new)
 
     def _validate(self, row: TaskTypeRow, input: dict[str, Any]) -> None:
         validator = self._validators.get(row.fingerprint)
@@ -171,57 +194,33 @@ class Service:
             msg = f"input does not match the schema of {row.name!r}: {details}"
             raise InvalidInput(msg)
 
-    async def get_task(self, task_id: int) -> TaskRow:
-        async with self.pool.connection() as conn:
-            row = await store.get_task(conn, task_id)
-        if row is None:
-            msg = f"no task {task_id}"
-            raise TaskNotFound(msg)
-        return row
+    async def list_tasks(  # noqa: PLR0913  # the operation's parameters, as specified
+        self,
+        *,
+        type: str | None,
+        state: State | None,
+        key: str | None,
+        run_id: int | None,
+        before: int | None,
+        limit: int | None,
+    ) -> dict[str, Any]:
+        page = self._page(limit)
+        items = await self.client.list_tasks(
+            type=type, state=state, key=key, run_id=run_id, before=before, limit=page
+        )
+        return _listing([asdict(row) for row in items], page)
 
-    async def list_tasks(self, flt: TaskFilter) -> dict[str, Any]:
-        limit = min(max(flt.limit, 1), self.settings.list_page_max)
-        async with self.pool.connection() as conn:
-            items = await store.list_tasks(
-                conn, TaskFilter(flt.type, flt.state, flt.key, flt.before, limit)
-            )
-        return {
-            "items": [summary_to_dict(row) for row in items],
-            "next": items[-1].id if len(items) == limit else None,
-        }
+    async def list_runs(
+        self, workflow: str | None, key: str | None, before: int | None, limit: int | None
+    ) -> dict[str, Any]:
+        page = self._page(limit)
+        runs = await self.client.list_runs(workflow=workflow, id=key, before=before, limit=page)
+        return _listing([_run_summary(run) for run in runs], page)
 
-    async def cancel(self, task_id: int) -> State:
-        async with self.pool.connection() as conn:
-            state = await store.request_cancel(conn, task_id)
-            if state is not None:
-                if state is State.RUNNING:
-                    runtime.hints(self.settings).cancel([task_id])
-                else:
-                    runtime.hints(self.settings).feed(["cancelled"])
-                return state
-            row = await store.get_task(conn, task_id)
-        if row is None:
-            msg = f"no task {task_id}"
-            raise TaskNotFound(msg)
-        msg = f"task {task_id} is {row.state.value}"
-        raise NotCancellable(msg)
+    async def get_run(self, run_id: int) -> dict[str, Any]:
+        detail = await self.client._get_run(run_id)
+        return {**asdict(detail.run), "events": detail.events, "tasks": detail.tasks}
 
-    async def pause(self, task_type: str) -> None:
-        async with self.pool.connection() as conn:
-            await store.set_paused(conn, task_type, True)
-
-    async def resume(self, task_type: str) -> None:
-        async with self.pool.connection() as conn:
-            await store.set_paused(conn, task_type, False)
-        runtime.hints(self.settings).wake([task_type])
-
-    async def requeue(self, task_id: int) -> None:
-        async with self.pool.connection() as conn:
-            task_type = await store.requeue(conn, task_id)
-        hints = runtime.hints(self.settings)
-        hints.wake([task_type])
-        hints.feed(["queued"])
-
-    async def stats(self) -> dict[str, Any]:
-        async with self.pool.connection() as conn:
-            return await store.stats(conn)
+    def _page(self, limit: int | None) -> int:
+        page = self.settings.list_page_size if limit is None else limit
+        return min(max(page, 1), self.settings.list_page_max)

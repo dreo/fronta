@@ -11,252 +11,360 @@
 888        888   T88b  "Y88888P"  888    Y888     888  d88P     888
 ```
 
-Fronta is an **asyncio task queue for Python backed by PostgreSQL**: use it for background jobs
-and sandboxed tools alongside a Postgres application; choose a more mature queue or workflow
-platform when you need API stability or built-in orchestration.
+Fronta is the job layer for Python applications that own their state.
 
-**Alpha.** APIs and database schemas can change before 1.0; upgrades require stopping old
-workers and clients. The alternatives below have longer production histories.
+Your tables hold the orders, documents or chats, and your code decides what happens next. Fronta stores the background
+tasks next to them, in the same PostgreSQL database or SQLite file, and runs them. It needs no broker and no other
+service.
 
-[Quick start](#quick-start) · [Comparison](#compare-the-options) · [Performance](#performance) ·
-[Reference](REFERENCE.md)
+**Alpha.** Fronta has one maintainer. A release can change the API and the tables without a migration.
 
-## What it does
+- **Commit an order and its task together.** Use your own connection. If you roll back, the database stores neither.
+- **Set limits across all workers.** For example, start 50 tasks per second and run up to 3 at once per customer.
+  When one customer reaches the limit, other customers can still start work.
+- **Test without a server or a mock.** PostgreSQL and SQLite support the same features.
+  A small application can use SQLite in production on one machine.
+- **Write plain `async def` functions.** Each attempt starts at the first line. Fronta never replays steps.
+  Your code need not be deterministic.
+- **Run your own code, programs that you do not trust, and agents** with one library.
 
-- **PostgreSQL only.** The SDK and workers connect directly to PostgreSQL. No broker required.
-- **Asyncio tasks or processes.** Run Python libraries in `async def` tasks, or arbitrary
-  executables wrapped with `bubblewrap` on Linux.
-- **Transactional enqueue.** Commit tasks and application writes in the same transaction.
-- **Task controls.** Retries with backoff, timeouts, delayed runs, priorities, active-task
-  deduplication and per-type/per-key concurrency limits.
-- **Event feed.** Live task-state events with durable subscriptions and backfill. Acknowledge
-  events and enqueue follow-up tasks in one transaction. Workflow logic is your code.
-- **SQL and APIs.** Query state, progress, results and errors with SQL. Optional REST/MCP server
-  and dashboard.
+The package includes cron schedules, workflows and a [dashboard with REST and MCP](#dashboard-and-api).
 
-**Limits:** tasks can run more than once; external effects must tolerate retries. No built-in
-cron, rate limiting, workflow replay or task-output streaming. Queue traffic uses your database's
-capacity. [Details](REFERENCE.md).
+## Three ways to run work
 
-## Compare the options
+One application can use all three.
 
-Self-hosted setups, checked September 2026. Every option also needs workers; the service column
-lists the infrastructure around them. PostgreSQL-only storage is not unique to Fronta.
+| | [Function](#a-first-task) | [Process task](#a-program-in-a-sandbox) | [Machine](#a-machine-for-each-chat) (experimental) |
+|---|---|---|---|
+| For | Your own code | A script or program that you do not trust | An agent that works with a shell |
+| Runs in | The worker | A `bwrap` sandbox on Linux, next to the worker | Docker, or a virtual machine at Cloudflare |
+| Starts | In a running worker | Clean, for each task | Once for each chat; its commands build on each other |
+| Files | Those of the worker | Gone at the end | `/work` stays, also for months |
 
-| Option | Services | Python and tools | Workflows and live data | Maturity / best fit |
-|---|---|---|---|---|
-| **Fronta** | PostgreSQL; optional API server | Native asyncio handlers; Linux sandboxed executables | Transactional task-state feed and backfill; application owns orchestration | **Alpha**; Python/Postgres apps that want a queue and own their workflow logic |
-| [Celery][celery] | Broker, commonly RabbitMQ or Redis; optional result backend | Python [process, thread or greenlet pools][celery-pools]; no standard asyncio pool | [Chains, groups and chords][celery-canvas]; periodic jobs and monitoring events | **Mature**; broad Python ecosystem, routing and worker-pool choices |
-| [Hatchet][hatchet] | PostgreSQL + engine/API; [RabbitMQ optional, embedded mode available][hatchet-embedded] | Async/sync Python and other language SDKs | Durable workflows, DAGs, cron and [output streams][hatchet-streams] | **Established workflow platform**; orchestration supplied by the engine |
-| [Windmill][windmill] | [PostgreSQL + server][windmill-hosting] | Multi-language scripts, including Python; configurable [nsjail sandbox][windmill-sandbox] | Flows, schedules, approvals and internal apps | **Established automation platform**; scripts, workflows and operator UIs together |
-| [Procrastinate][procrastinate] | PostgreSQL | Sync and native async Python tasks | [Periodic jobs, locks and Django integration][procrastinate-features] | **Established queue**; a close alternative for Python/Postgres jobs |
+## How Fronta compares
 
-For long-lived workflows with replay and signals, also consider [Temporal][temporal].
+| Feature | Fronta | [PgQueuer][pgq] | [Procrastinate][pro] | [DBOS][dbos] | [Celery][celery] |
+|---|---|---|---|---|---|
+| Status | Alpha | Stable | Stable | Stable | Stable |
+| Extra service | None | None | None | Conductor for automatic recovery | RabbitMQ or Redis |
+| Task commits with your data | Yes | Yes | Yes | Synchronous SQLAlchemy | No |
+| Shared limit on starts per second | Yes | No | No | Yes | Per worker instead |
+| Tasks at once per customer | Any number | Per task type instead | One (`lock`) | Any number via partitions | No |
+| SQLite | Tests and small deployments | No | No | Yes | No |
+| Code | Functions | Functions | Functions | Deterministic workflows with steps | Functions |
+| After the death of a worker | Again within 20 s, with a retry left | Again within about 30 s | With a periodic task of yours | With Conductor or a restart | With `acks_late` |
+| Resumes a workflow by replay after a crash | No | No | No | Yes | No |
+| Dashboard | Included | Included | Django admin | Conductor | Flower |
+| Sandboxed programs and agent machines | Yes | No | No | No | No |
 
-## Performance
+PgQueuer and Procrastinate support in-memory tests. PgQueuer runs these tests in one process.
+DBOS 3.9.0 needs a synchronous SQLAlchemy connection to its database for a shared transaction.
+DBOS recommends PostgreSQL for production. Conductor is separate. For Celery 5.7.0, install Flower separately.
 
-Fronta batches database operations and runs async handlers concurrently. The checked-in
-**0.5.0 benchmarks** report these three-run medians with durable commits, macOS clients and
-PostgreSQL 18 in Docker, using eight workers unless noted:
+The authors of Fronta killed a worker in the middle of a task (`kill -9`, default settings).
+With Fronta 0.7.0, the task started again after 14 s (median of 5), and with PgQueuer 2.4.0 after 26 s.
+Procrastinate needs a periodic task for this. [Script](benchmarks/compare.py) · [Results](benchmarks/COMPARISON.md)
 
-| Workload | Tasks/s | What is timed |
-|---|---:|---|
-| No-op tasks, default settings | 7,244 | Drain a preloaded backlog |
-| No-op tasks, concurrency 256 per worker | 32,887 | Drain a preloaded backlog |
-| Live producers + acknowledged completion feed | 3,063 | Enqueue, execute and consume completions |
-| 512 KiB inputs, four workers | 242 | Drain a preloaded backlog |
+- For a stable PostgreSQL queue, consider PgQueuer or Procrastinate.
+- To resume a function after a crash, consider DBOS, [Temporal][temporal] or [Hatchet][hatchet].
+  Temporal and Hatchet need their own servers.
+- To manage long programs such as crawlers on one host, consider systemd.
 
-These measure queue overhead, not real application or sandbox throughput. A separate ten-minute
-Linux run (i5-13500T, NVMe) completed 1.8 million tasks at **2,994.5/s including final drain**. The
-[reports](benchmarks/RESULTS.md) include hardware, settings, missed throughput targets and
-slowdowns under long transactions; [reproduce the workloads](benchmarks/README.md).
+## Fronta on PostgreSQL and SQLite
 
-**We have not benchmarked Fronta against these alternatives under the same conditions.**
-[Windmill's cross-engine benchmarks][workflow-benchmarks] use other workloads and omit Fronta.
-Compare the same handler, durability, concurrency and hardware before choosing on speed.
+Use PostgreSQL to run workers on several machines. With [SQLite](REFERENCE.md#sqlite), keep the file on a
+local disk. Several worker processes can use it. SQLite allows one writer at a time. Keep transactions short.
 
-## Quick start
+The authors of Fronta ran tasks that do no work on one quiet computer (i5-13500T, PostgreSQL 18).
+[Script](benchmarks/bench.py) · [Results and method](benchmarks/RESULTS.md)
 
-Requires **Python 3.12+** and **PostgreSQL 16+** (18 recommended). Python workers run on Linux
-and macOS; sandboxed process tasks require Linux. Windows is not supported.
+| Measure | PostgreSQL | SQLite |
+|---|---|---|
+| Enqueue to start, median | 11 to 13 ms | 21 to 33 ms |
+| Tasks per second, 16 workers with concurrency 64 | 46,500 | 2,100 |
+| Enqueues per second with `enqueue_many` | 50,800 | 47,500 |
 
-Install the package (`pip install fronta` also works), then initialize the database schema:
+On PostgreSQL, 16 workers ran 41,700 tasks per second with 1,000,000 finished tasks and 100,000 waiting.
+With a limit for each of 100 keys, 4 workers ran 6,200 tasks per second. Without the limit, they ran 19,000.
+An idle worker used 0.5% of a CPU core.
 
-```bash
-uv add fronta
-export FRONTA_DSN=postgresql://user:pass@localhost/app
-uv run fronta db init   # creates the fronta schema; safe to repeat
-```
+## A first task
 
-The database must exist and the role must be able to create the schema. Define a task and its
-worker:
+Use Python 3.12 or later on Linux or macOS. Install Fronta with `pip install fronta`.
+Save this file as `words.py` and run `python words.py`. It prints `{'words': 2}`.
 
 ```python
-# tasks.py
+# words.py
+import asyncio
+
 import fronta
 from pydantic import BaseModel
+
+client = fronta.Client("sqlite:///words.db")  # a file in the current directory
 
 
 class Text(BaseModel):
     text: str
 
 
-@fronta.task("word_count", input=Text, max_attempts=5, attempt_timeout=30)
+@fronta.task("word_count", input=Text)
 async def word_count(ctx: fronta.Context, job: Text) -> dict[str, int]:
-    await ctx.progress({"stage": "counting"})
     return {"words": len(job.text.split())}
 
 
-worker = fronta.Worker([word_count])
-```
-
-Run `uv run fronta worker tasks:worker` in one terminal. In another, with the same `FRONTA_DSN`,
-run `uv run python enqueue.py`:
-
-```python
-# enqueue.py
-import asyncio
-
-import fronta
-from tasks import Text, word_count
+worker = fronta.Worker(client, [word_count])
 
 
 async def main() -> None:
-    await fronta.open_pool()
-    try:
-        task_id = await word_count.enqueue(Text(text="hello world"), key="example", priority=5)
-        print(task_id)
-    finally:
-        await fronta.close_pool()
+    async with client:
+        await client.init()  # creates the tables; you can repeat it
+        task_id = await client.enqueue(word_count, Text(text="hello world"))
+        await worker.run(until_idle=True)  # for examples and tests: ends when no task is left
+        print((await client.get_task(task_id)).result)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+A task takes a Pydantic model and returns JSON. `ctx` gives you `task_id`, `attempt` (starts at 1) and `log`.
+Use `ctx.client` for SQL and new tasks. Call `await ctx.progress({"page": 3})` to report progress while the task runs.
+
+## The same on PostgreSQL
+
+Replace the client line in `words.py`. The client now reads `FRONTA_DSN`.
+
+```python
+client = fronta.Client()
+```
+
+In production, run workers as separate processes.
+
+```bash
+export FRONTA_DSN=postgresql://user:password@localhost/app  # PostgreSQL 16 or later, or sqlite:///words.db
+fronta db init              # once for each database, in place of client.init()
+fronta worker words:worker  # in a second terminal; as many as you want
+fronta stats                # what runs, what waits and why
+```
+
+Open the client when your application starts (`async with client:`). Use it to enqueue tasks.
+`await client.get_task(task_id)` returns the state, progress, result and error.
+
+## Your tables hold the state
+
+Insert a document and enqueue its task in one transaction. In `tx.conn`, use `%s` on PostgreSQL and `?` on SQLite.
+
+```python
+async with client.transaction() as tx:
+    await tx.conn.execute("INSERT INTO documents (body) VALUES (%s)", ("hello world",))
+    await tx.enqueue(word_count, Text(text="hello world"))
+```
+
+To use an existing transaction, call `await client.bind(conn).enqueue(...)` and commit it yourself.
+Pass a `psycopg.AsyncConnection`, a `sqlite3` or `aiosqlite` connection, or the driver connection of a
+SQLAlchemy session. See [Transactions](REFERENCE.md#transactions).
+
+- For a short task, pass a row ID. Read the row, do the work and commit the result with the next tasks.
+- To wait for approval, store the pending decision in a row. Enqueue the next task when the answer comes.
+  You can deploy new code while you wait. See [the shop example](examples/shop/shop.py).
+- For an agent, store the chat and messages in your tables. Your API runs each turn and streams the answer.
+  A task can run a slow tool and add a message when it finishes.
+
+## Test your application
+
+Use `sqlite://` for a temporary database that belongs to the client.
+
+```python
+# test_words.py (with pytest-asyncio and asyncio_mode = "auto")
+import fronta
+
+from words import Text, word_count
+
+
+async def test_word_count() -> None:
+    async with fronta.Client("sqlite://") as client:
+        await client.init()
+        task_id = await client.enqueue(word_count, Text(text="hello world"))
+        await fronta.Worker(client, [word_count]).run(until_idle=True)
+        assert (await client.get_task(task_id)).result == {"words": 2}
+```
+
+Set `FRONTA_BACKOFF_S=0` to skip the wait between retries in tests. See [Tests](REFERENCE.md#test-your-application).
+
+## Retries, limits and schedules
+
+```python
+class Page(BaseModel):
+    url: str
+
+
+@fronta.task("fetch", input=Page, limit="website", tags=["external"])
+async def fetch(ctx: fronta.Context, page: Page) -> None: ...
+
+
+await client.set_limit("website", rate=50, running_per_key=3)  # once, in a deployment script
+await client.enqueue(fetch, Page(url="https://example.com"), retries=4, limit_key="customer-7")
+```
+
+**Make each task safe to repeat.** Set retries on a call or with `@fronta.task(..., retries=4)`.
+Fronta allows up to `1 + retries` attempts. The delay grows with each retry after an error.
+With the default of 0 retries, the task fails if it raises an error or its worker dies.
+If a shutdown interrupts a task, that attempt does not count. Another worker starts the task again.
+Raise `fronta.NonRetryableError` to prevent a retry. Check [`task.reason`](REFERENCE.md#retries-and-reasons)
+after a failure. `await client.requeue(task_id)` gives the task one more start.
+
+**Tasks wait until you set their named limit.** Change limits in the database at run time.
+Here `rate` allows 50 starts per second. After a quiet period, up to 5 can start together (`burst=`).
+`running_per_key` allows 3 tasks at once per customer. Use `running` to cap the total across all workers.
+Each update replaces all values. This also applies to `fronta limit set website --rate 20 --running-per-key 3`.
+
+Pause by tag with `fronta pause --tag external` or by task with `await client.pause(task="fetch")`.
+Workers stop taking matching tasks until `resume`.
+
+Workers run cron schedules from the database. You can set a time zone and jitter. No scheduler process is necessary.
+Repeat this call at each deployment. A change takes effect at once.
+
+```python
+await client.set_schedule("front-page", "0 3 * * mon-fri", fetch, Page(url="https://example.com"))
+```
+
+Each [schedule](REFERENCE.md#schedules) runs one task at a time. After downtime, workers run one missed task.
+
+Use `run_at` for a `datetime` with a time zone and `priority` to run higher values first.
+If a task with the same `key` waits or runs, `enqueue` returns its ID without adding a task.
+`enqueue_many` adds tasks in one commit. See [Tasks](REFERENCE.md#tasks).
+
+## Workflows
+
+A task can enqueue the next task. When several results determine what comes next, use a workflow.
+`client.run` opens a run with its own state and tasks. A worker calls `on_events` when tasks finish.
+
+```python
+# report.py
+import asyncio
+
+import fronta
+
+from words import Text, client, word_count
+
+
+class Report:
+    async def on_events(self, run: fronta.Run, events: list[fronta.RunEvent]) -> None:
+        for event in events:
+            if event.type != "word_count":  # the end of a task that this method added
+                continue
+            run.state["left"] -= 1
+            if event.state == "succeeded":
+                run.state["words"] += event.result["words"]
+        if run.state["left"] == 0:
+            print("words:", run.state["words"])  # or: await run.enqueue(...) for the next step
+
+
+async def main() -> None:
+    async with client:
+        async with client.run(Report(), "monday") as run:
+            if not run.state:  # a second start of this program adds nothing
+                run.state.update(left=2, words=0)
+                for text in ("hello world", "one two three"):
+                    await run.enqueue(word_count, Text(text=text), retries=4)
+        await fronta.Worker(client, [word_count], workflows=[Report()]).run(until_idle=True)
 
 
 asyncio.run(main())
 ```
 
-Read state, progress and result with `await fronta.get_task(task_id)`. In a service, open the
-pool at startup and close it at shutdown. Inputs are Pydantic models; results are JSON.
+- Fronta commits the events, state, new tasks and your SQL on `run.conn` together. Each result counts once.
+  **Fronta can call `on_events` again for the same events.** Enqueue a task to call an external service.
+  Never call it in `on_events`.
+- Use `run.retry` to repeat a task. You can also cancel the rest or delay starts with `decide_start`.
+  Use `tx.run` to open a run in your transaction.
+- Fronta deletes a run after 90 days without activity. Keep permanent data in your tables.
 
-Pass `conn=conn` inside your own psycopg transaction to commit application writes and the
-enqueue together. Use `run_at=` with a timezone-aware datetime for scheduling. A `key`
-deduplicates only while a task with that key is queued or running; it is not permanent
-idempotency. Handlers must honor `asyncio.CancelledError` and be safe to run twice.
+For tasks outside a [workflow](REFERENCE.md#workflow-runs), read the [event feed](REFERENCE.md#event-feed).
 
-## Sandboxed processes
+## A program in a sandbox
 
-Run an executable in any language. The worker defines the command; callers supply only data.
-The process receives the input as JSON on stdin; other interfaces need a small adapter. This
-example needs a Linux worker with `jq`, `bubblewrap`, `util-linux` and unprivileged user
-namespaces. Add it to `tasks.py`, replacing the final worker declaration:
+You set the command. The caller supplies the input. The program reads JSON from standard input.
 
 ```python
 uppercase = fronta.process_task(
     "uppercase",
     ["/usr/bin/jq", "-r", ".text | ascii_upcase"],
     input=Text,
-    sandbox=fronta.Sandbox(memory_bytes=128 << 20, cpu_time_s=10, max_pids=16),
-    max_concurrency=4,
+    sandbox=fronta.Sandbox(max_seconds=10, memory=128 << 20, network=["api.example.com:443"]),
 )
-
-worker = fronta.Worker([word_count, uppercase])
 ```
 
-Enqueue with `await uppercase.enqueue(Text(text="hello world"))`. The result contains
-`exit_code`, `stdout`, `stderr` and `truncated`; here stdout is `"HELLO WORLD\n"`. Exit zero
-succeeds; other exits follow the retry policy.
+Register the process task with the `Worker` and enqueue it like a function.
+The result includes `exit_code`, `stdout`, `stderr` and `truncated`. A nonzero exit code means failure.
 
-Sandboxes get a private `/work` and `/tmp`, allowlisted read-only host paths, a cleared
-environment and no network. CPU and address-space limits apply per process. Python handlers run
-in the worker's event loop without this isolation, so keep blocking or heavy CPU work out of
-them. [Sandbox contract and limits](REFERENCE.md#sandboxed-processes).
+Install `bwrap` from the Linux package `bubblewrap`. Each task gets a new sandbox. It can read system directories.
+It writes to private directories in memory. Fronta discards the files at the end.
+The program has no network access by default. The proxy in `HTTPS_PROXY` restricts access to listed hosts.
+The sandbox [limits](REFERENCE.md#limits-of-a-sandbox) memory, time, processes and output.
 
-## Event feed and workflows
+**The sandbox shares the host kernel.** Read [its limits](REFERENCE.md#what-the-sandbox-does-not-do)
+before you run hostile code. Functions (`@fronta.task`) run without a sandbox.
 
-Tasks can enqueue children with `ctx.enqueue(...)`; those enqueues commit independently of the
-parent's outcome. For branching, joining or reacting to completions, run a consumer. Workflow
-rules and checkpoints stay in your code and your tables; Fronta does not replay workflow code
-or provide durable steps.
+## A machine for each chat
 
-This consumer chains **uppercase → word count**. Run `uv run python workflow.py` alongside the
-Linux worker:
+**Experimental.** Give an agent a Linux shell and files that persist for months. The machine stops when idle.
+Use Docker locally. In production, use a Cloudflare virtual machine or Docker with gVisor on your server.
+The call to `machines.run` stays the same. On Cloudflare, Fronta copies `/work` to your R2 bucket.
 
 ```python
-# workflow.py
-import asyncio
+from fronta.machines.docker import DockerMachines
 
-import fronta
-from tasks import Text, word_count
-
-
-async def main() -> None:
-    async with fronta.subscribe(
-        "count-uppercase", types=["uppercase"], states=[fronta.State.SUCCEEDED], backfill=True
-    ) as feed:
-        async for batch in feed:
-            for event in batch.events:
-                source = await fronta.get_task(event.id, conn=batch.conn)
-                await word_count.enqueue(Text(text=source.result["stdout"]), conn=batch.conn)
-            await batch.ack()  # child enqueues and acknowledgement commit together
+# On your computer. In production: CloudflareMachines(url, token)
+machines = DockerMachines("my-agent-image")
 
 
-asyncio.run(main())
+async def shell(chat_id: str, command: str, send: fronta.machines.OnOutput) -> str:
+    """The tool of the agent. `chat_id` is a uuid4; `send` gets the output while it runs."""
+    result = await machines.run(chat_id, command, timeout_s=60, on_output=send)
+    return f"{result.output}\n[exit code {result.exit_code}]"
 ```
 
-Without an ack, the batch rolls back and is delivered again. Reuse the subscription name across
-restarts; several consumers can share it. `backfill=True` projects retained matching tasks into
-a new subscription (a duration limits terminal history); interrupted backfills resume, and
-startup waits for older transactions without pausing the queue. Delivery is at least once, and
-live events can overlap backfill, so real side effects need idempotency.
-[Feed guarantees, dedupe and backfill](REFERENCE.md#event-feed).
+Your API can call the machine directly without a queue. Use tasks for slow commands.
+When you delete a chat, commit the task to delete its machine in the same transaction.
+See [Machines for agents](REFERENCE.md#machines-for-agents).
 
-## Server
+## Dashboard and API
 
-Install `fronta[server]`, set `FRONTA_SERVER_TOKEN`, and run `uv run fronta server`. It serves
-the dashboard at `/`, REST under `/api/v1` and MCP at `/mcp` on `127.0.0.1:8000`. REST and MCP
-require `Authorization: Bearer <token>` and expose enqueue, lookup, listing, cancellation,
-pause/resume, requeue and statistics. [Endpoints and reverse proxy setup](REFERENCE.md#server).
+```bash
+pip install 'fronta[server]'          # or 'fronta[mcp]': also an MCP endpoint for agents
+export FRONTA_SERVER_TOKEN=...        # a secret of your choice
+fronta server                         # http://127.0.0.1:8000
+```
 
-## Operating
+The dashboard shows system health and what blocks tasks. Inspect tasks, runs and limits.
+You can cancel, repeat or pause work. You can also use [REST and MCP](REFERENCE.md#server).
+Use `fronta --help` for terminal commands.
 
-- **Execution is at least once.** Lease loss can cause duplicates: make external effects
-  idempotent.
-- **Retention.** Finished tasks and unacknowledged events expire after seven days by default.
-  Keep transactions short and size retention for your workload.
-- **Deployment.** Run workers under a supervisor that restarts them; configure everything with
-  `FRONTA_*` variables. [Settings](REFERENCE.md#configuration) and
-  [PostgreSQL configuration](REFERENCE.md#postgresql-configuration).
-- **Upgrades.** No backward compatibility between releases: stop old clients, run
-  `fronta db init`, start the new release. [Procedure](REFERENCE.md#initialization-and-upgrades).
-- **Changing a task's contract.** Workers route by name. For an incompatible change, use a new
-  name such as `word_count_v2`, start its workers, switch producers, then drain the old name.
-  Dedupe and concurrency limits are scoped by name, so their domains split.
+## Before production
+
+- Let systemd or your container platform restart workers. After SIGTERM, a worker gives tasks 30 s to finish.
+  Check [how long a stop can take](REFERENCE.md#stop-a-worker).
+- If a worker dies, others find its tasks within 20 s. They restart a task if it has a retry left.
+- All functions in a worker share one event loop. Put blocking calls in `asyncio.to_thread`.
+  Let `asyncio.CancelledError` pass.
+- Fronta deletes finished tasks after 7 days. Use `FRONTA_*` variables for [settings](REFERENCE.md#configuration).
+- A release that changes the tables needs a new, empty database. It does not carry over tasks.
+  Follow the [upgrade instructions](REFERENCE.md#initialization-and-upgrades).
 
 ## Development
 
-```bash
-uv sync --all-extras
-# Use a test database separate from your application.
-docker run -d --name fronta-test-pg -e POSTGRES_USER=fronta -e POSTGRES_PASSWORD=fronta \
-  -e POSTGRES_DB=fronta -p 127.0.0.1:5439:5432 postgres:18
-export FRONTA_TEST_DSN=postgresql://fronta:fronta@127.0.0.1:5439/fronta
-make check       # lint, formatting, types, architecture and dependencies
-make checkall    # also tests and the dependency audit
-```
+Run `uv sync --all-extras`, then `make check` for a quick check and `make checkall` for all tests.
+The tests start PostgreSQL in Docker or use the server in `FRONTA_TEST_DSN`.
 
-[Reference](REFERENCE.md) · [Changelog](CHANGELOG.md) · [Benchmarks](benchmarks/README.md) ·
-[Public API](src/fronta/__init__.py). MIT licensed; the dashboard bundles Alpine.js
-([notice](THIRD_PARTY_NOTICES.md)). Report vulnerabilities privately to the maintainer listed in
-`pyproject.toml`.
+[Reference](REFERENCE.md) · [Changelog](CHANGELOG.md) · [Benchmarks](benchmarks/RESULTS.md)
 
-[celery]: https://docs.celeryq.dev/en/stable/getting-started/introduction.html
-[celery-pools]: https://docs.celeryq.dev/en/stable/userguide/concurrency/index.html
-[celery-canvas]: https://docs.celeryq.dev/en/stable/userguide/canvas.html
-[hatchet]: https://docs.hatchet.run/v1
-[hatchet-embedded]: https://docs.hatchet.run/v1/embedded
-[hatchet-streams]: https://docs.hatchet.run/v1/advanced-tasks/streaming
-[windmill]: https://www.windmill.dev/docs/intro
-[windmill-hosting]: https://www.windmill.dev/docs/advanced/self_host
-[windmill-sandbox]: https://www.windmill.dev/docs/advanced/security_isolation
-[procrastinate]: https://procrastinate.readthedocs.io/en/stable/howto/basics/tasks.html
-[procrastinate-features]: https://procrastinate.readthedocs.io/en/stable/howto/advanced.html
+Fronta uses the MIT license. The dashboard includes Alpine.js ([notice](THIRD_PARTY_NOTICES.md)).
+Report vulnerabilities privately to the maintainer in `pyproject.toml`.
+
+[pgq]: https://janbjorge.github.io/pgqueuer/
+[pro]: https://procrastinate.readthedocs.io/
+[dbos]: https://docs.dbos.dev/
+[celery]: https://docs.celeryq.dev/
 [temporal]: https://docs.temporal.io/develop/python
-[workflow-benchmarks]: https://www.windmill.dev/docs/misc/benchmarks/competitors
+[hatchet]: https://docs.hatchet.run/

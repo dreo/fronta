@@ -12,10 +12,9 @@ import pytest_asyncio
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
-from fronta import State, Worker, store, subscribe, unsubscribe
-from fronta import feed as feed_module
-from fronta.model import NewTask, Policy
-from tests.conftest import MAINT_DSN, wait_until
+from fronta import Client, State, Worker, postgres
+from fronta.model import NewTask
+from tests.conftest import wait_until
 from tests.test_feed import (
     backlog,
     pending_marker,
@@ -27,13 +26,15 @@ from tests.test_feed import (
 )
 from tests.workers import In, sleep_task
 
+pytestmark = pytest.mark.postgres
+
 
 async def scalar(conn, query, params=None):
     return (await (await conn.execute(query, params)).fetchone())[0]
 
 
 @pytest_asyncio.fixture
-async def plain_settings(conn, dsn, settings):
+async def plain_client(conn, dsn, settings):
     """A consumer with only ordinary Fronta table grants, distinct from the producer role."""
     role = f"fronta_barrier_{secrets.token_hex(6)}"
     password = secrets.token_hex(16)
@@ -51,7 +52,8 @@ async def plain_settings(conn, dsn, settings):
         assert not await scalar(
             conn, "SELECT pg_has_role(%s, 'pg_read_all_stats', 'MEMBER')", (role,)
         )
-        yield settings.model_copy(update={"dsn": make_conninfo(dsn, user=role, password=password)})
+        async with Client(make_conninfo(dsn, user=role, password=password), settings=settings) as c:
+            yield c
     finally:
         await conn.execute(sql.SQL("DROP OWNED BY {}").format(ident))
         await conn.execute(sql.SQL("DROP ROLE {}").format(ident))
@@ -60,16 +62,16 @@ async def plain_settings(conn, dsn, settings):
 @pytest.fixture
 def captures(monkeypatch):
     captured = []
-    original = store.backfill_blockers
+    original = postgres.PostgresStore._backfill_blockers
 
-    async def observed(conn, transactions=None):
-        rows = await original(conn, transactions)
+    async def observed(store, conn, transactions=None):
+        rows = await original(store, conn, transactions)
         if transactions is None:
             captured.append((conn.info.backend_pid, rows))
         return rows
 
-    monkeypatch.setattr(store, "backfill_blockers", observed)
-    monkeypatch.setattr(feed_module, "_BACKFILL_POLL_S", 0.01)
+    monkeypatch.setattr(postgres.PostgresStore, "_backfill_blockers", observed)
+    monkeypatch.setattr(postgres, "_BACKFILL_POLL_S", 0.01)
     return captured
 
 
@@ -84,7 +86,7 @@ async def wait_captured(captures, count=1):
 @pytest.mark.parametrize("tracking", [True, False])
 @pytest.mark.parametrize("commit", [True, False])
 async def test_old_snapshot_late_xid_then_idle_transaction(
-    conn, dsn, plain_settings, captures, isolation, tracking, commit
+    client, conn, dsn, plain_client, captures, isolation, tracking, commit
 ):
     # Pause an enqueue after its statement snapshot but before its first permanent XID.
     # Prime the identity sequence: its first WAL reservation could otherwise assign an XID.
@@ -107,7 +109,7 @@ async def test_old_snapshot_late_xid_then_idle_transaction(
             await writer.set_autocommit(False)
             await writer.set_isolation_level(psycopg.IsolationLevel[isolation])
             await gate.execute("SELECT pg_advisory_lock(730019)")
-            writing = tg.create_task(store.enqueue(writer, NewTask("sleep", "{}", Policy())))
+            writing = tg.create_task(client.store.enqueue(writer, NewTask("sleep", "{}")))
 
             async def gated():
                 return await scalar(
@@ -124,9 +126,7 @@ async def test_old_snapshot_late_xid_then_idle_transaction(
                 "AND locktype='transactionid' AND granted)",
                 (writer.info.backend_pid,),
             )
-            creating = tg.create_task(
-                register(plain_settings, states=[State.QUEUED], backfill=True)
-            )
+            creating = tg.create_task(register(plain_client, states=[State.QUEUED], backfill=True))
             await wait_captured(captures)
             assert writer.info.backend_pid in {r[1] for r in captures[0][1]}
             marker = await pending_marker(conn)
@@ -156,18 +156,18 @@ async def test_old_snapshot_late_xid_then_idle_transaction(
         await conn.execute("DROP FUNCTION fronta.backfill_gate()")
 
 
-async def test_single_role_read_only_snapshot_then_enqueue(conn, plain_settings, captures):
+async def test_single_role_read_only_snapshot_then_enqueue(client, conn, plain_client, captures):
     async with (
         asyncio.timeout(10),
-        await psycopg.AsyncConnection.connect(plain_settings.dsn) as writer,
+        await psycopg.AsyncConnection.connect(plain_client.settings.dsn) as writer,
         asyncio.TaskGroup() as tg,
     ):
         await writer.set_isolation_level(psycopg.IsolationLevel.REPEATABLE_READ)
         assert await scalar(writer, "SELECT count(*) FROM fronta.subscriptions") == 0
-        creating = tg.create_task(register(plain_settings, states=[State.QUEUED], backfill=True))
+        creating = tg.create_task(register(plain_client, states=[State.QUEUED], backfill=True))
         await wait_captured(captures)
         assert writer.info.backend_pid in {r[1] for r in captures[0][1]}
-        task_id = await store.enqueue(writer, NewTask("sleep", "{}", Policy()))
+        task_id = await client.store.enqueue(writer, NewTask("sleep", "{}"))
         assert not creating.done()
         assert await backlog(conn) == []
         await writer.commit()
@@ -177,7 +177,7 @@ async def test_single_role_read_only_snapshot_then_enqueue(conn, plain_settings,
 
 @pytest.mark.parametrize("first_backfills", [True, False])
 async def test_racing_plain_and_backfill_creators_keep_winners_marker(
-    conn, dsn, settings, first_backfills
+    client, conn, dsn, first_backfills
 ):
     history = await retained(conn, 3)
     async with (
@@ -185,8 +185,8 @@ async def test_racing_plain_and_backfill_creators_keep_winners_marker(
         await psycopg.AsyncConnection.connect(dsn) as first,
         asyncio.TaskGroup() as tg,
     ):
-        await store.register_subscription(first, "workflow", ["succeeded"], None, first_backfills)
-        second = tg.create_task(register(settings, backfill=not first_backfills))
+        await client.store._register(first, "workflow", ["succeeded"], None, first_backfills)
+        second = tg.create_task(register(client, backfill=not first_backfills))
 
         async def waiting():
             return await scalar(
@@ -205,7 +205,7 @@ async def test_racing_plain_and_backfill_creators_keep_winners_marker(
 
 @pytest.mark.parametrize("before_capture", [True, False])
 async def test_cancelled_barrier_resumes_with_independent_fixed_sets(
-    conn, dsn, settings, captures, monkeypatch, before_capture
+    client, conn, dsn, captures, monkeypatch, before_capture
 ):
     async with (
         asyncio.timeout(10),
@@ -213,9 +213,9 @@ async def test_cancelled_barrier_resumes_with_independent_fixed_sets(
         await psycopg.AsyncConnection.connect(dsn) as later,
         asyncio.TaskGroup() as tg,
     ):
-        old_id = await store.enqueue(old, NewTask("sleep", "{}", Policy()))
+        old_id = await client.store.enqueue(old, NewTask("sleep", "{}"))
         entered = asyncio.Event()
-        original = store.backfill_blockers
+        original = client.store._backfill_blockers
 
         async def interrupt(c, transactions=None):
             if not before_capture:
@@ -224,8 +224,8 @@ async def test_cancelled_barrier_resumes_with_independent_fixed_sets(
             await asyncio.Event().wait()
 
         with monkeypatch.context() as patch:
-            patch.setattr(store, "backfill_blockers", interrupt)
-            creating = tg.create_task(register(settings, states=[State.QUEUED], backfill=True))
+            patch.setattr(client.store, "_backfill_blockers", interrupt)
+            creating = tg.create_task(register(client, states=[State.QUEUED], backfill=True))
             await entered.wait()
             marker = await pending_marker(conn)
             creating.cancel()
@@ -233,11 +233,11 @@ async def test_cancelled_barrier_resumes_with_independent_fixed_sets(
                 await creating
         # Both resumers must capture, including when the first consumer never got that far.
         captures.clear()
-        consumers = [tg.create_task(register(settings, states=[State.QUEUED])) for _ in range(2)]
+        consumers = [tg.create_task(register(client, states=[State.QUEUED])) for _ in range(2)]
         await wait_captured(captures, 2)
         assert all(old.info.backend_pid in {r[1] for r in rows} for _, rows in captures)
         assert await pending_marker(conn) == marker
-        later_id = await store.enqueue(later, NewTask("sleep", "{}", Policy()))
+        later_id = await client.store.enqueue(later, NewTask("sleep", "{}"))
         await old.commit()
         await asyncio.gather(*consumers)
         # New transactions do not extend either wait; this one still has an uncommitted event.
@@ -247,17 +247,16 @@ async def test_cancelled_barrier_resumes_with_independent_fixed_sets(
     assert set(await backlog(conn)) == {(old_id, "queued", 0), (later_id, "queued", 0)}
 
 
-@pytest.mark.usefixtures("sdk")
 @pytest.mark.parametrize("after_chunk", [False, True])
 async def test_recreated_name_cannot_use_previous_generations_barrier(
-    conn, dsn, settings, captures, monkeypatch, caplog, after_chunk
+    client, conn, dsn, captures, monkeypatch, caplog, after_chunk
 ):
-    caplog.set_level("INFO", logger="fronta.feed")
+    caplog.set_level("INFO", logger="fronta.postgres")
     history = await retained(conn, 1, states=("queued",))
     entered, release = asyncio.Event(), asyncio.Event()
-    original = store.backfill_chunk
+    original = client.store._backfill_chunk
     paused = False
-    monkeypatch.setattr(feed_module, "_BACKFILL_CHUNK", 1)
+    monkeypatch.setattr(postgres, "_BACKFILL_CHUNK", 1)
 
     async def pause(*args):
         nonlocal paused
@@ -269,18 +268,18 @@ async def test_recreated_name_cannot_use_previous_generations_barrier(
         await release.wait()
         return result if after_chunk else await original(*args)
 
-    monkeypatch.setattr(store, "backfill_chunk", pause)
+    monkeypatch.setattr(client.store, "_backfill_chunk", pause)
     async with (
         asyncio.timeout(10),
         await psycopg.AsyncConnection.connect(dsn) as writer,
         asyncio.TaskGroup() as tg,
     ):
-        old = tg.create_task(register(settings, states=[State.QUEUED], backfill=True))
+        old = tg.create_task(register(client, states=[State.QUEUED], backfill=True))
         await entered.wait()
         old_generation = await subscription_generation(conn)
-        await unsubscribe("workflow")
-        task_id = await store.enqueue(writer, NewTask("sleep", "{}", Policy()))
-        new = tg.create_task(register(settings, states=[State.QUEUED], backfill=True))
+        await client.unsubscribe("workflow")
+        task_id = await client.store.enqueue(writer, NewTask("sleep", "{}"))
+        new = tg.create_task(register(client, states=[State.QUEUED], backfill=True))
         await wait_captured(captures, 2)
         new_marker = await pending_marker(conn)
         assert await subscription_generation(conn) != old_generation
@@ -297,30 +296,30 @@ async def test_recreated_name_cannot_use_previous_generations_barrier(
     assert caplog.text.count("backfill finished name=workflow") == 1
 
 
-@pytest.mark.usefixtures("sdk")
 async def test_open_reaction_batch_does_not_stall_workers_or_other_feeds(
-    conn, settings, run_worker, captures
+    client, conn, run_worker, captures
 ):
     async with (
         asyncio.timeout(15),
-        run_worker(Worker([sleep_task], settings=settings)),
-        subscribe("reaction", settings=settings, states=[State.QUEUED], types=["source"]) as feed,
-        subscribe("other", settings=settings) as other,
+        run_worker(Worker(client, [sleep_task])),
+        client.subscribe("reaction", states=[State.QUEUED], types=["source"]) as feed,
+        client.subscribe("other") as other,
         asyncio.TaskGroup() as tg,
     ):
-        await store.enqueue(conn, NewTask("source", "{}", Policy()))
+        await client.store.enqueue(conn, NewTask("source", "{}"))
         held = await pull(feed)
-        creating = tg.create_task(register(settings, backfill=True))
+        creating = tg.create_task(register(client, backfill=True))
         await wait_captured(captures)
         assert held.conn.info.backend_pid in {r[1] for r in captures[0][1]}
         assert not await scalar(
             conn,
             "SELECT EXISTS(SELECT FROM pg_locks WHERE pid=%s "
-            "AND relation='fronta.subscriptions'::regclass)",
+            "AND relation='fronta.subscriptions'::regclass "
+            "AND mode <> 'AccessShareLock')",  # it reads the registration every 10 ms
             (captures[0][0],),
         )
         for _ in range(10):
-            task_id = await sleep_task.enqueue(In())
+            task_id = await client.enqueue(sleep_task, In())
             batch = await pull(other)
             assert task_id in {e.id for e in batch.events}
             await batch.ack()
@@ -333,10 +332,10 @@ async def test_open_reaction_batch_does_not_stall_workers_or_other_feeds(
 
 @pytest.mark.parametrize("hidden", [False, True])
 async def test_long_blocker_warning_is_diagnostic(
-    conn, dsn, settings, plain_settings, captures, monkeypatch, caplog, hidden
+    client, conn, dsn, plain_client, captures, monkeypatch, caplog, hidden
 ):
-    caplog.set_level("WARNING", logger="fronta.feed")
-    monkeypatch.setattr(feed_module, "_BACKFILL_WARN_S", 0.02)
+    caplog.set_level("WARNING", logger="fronta.postgres")
+    monkeypatch.setattr(postgres, "_BACKFILL_WARN_S", 0.02)
     async with (
         asyncio.timeout(10),
         await psycopg.AsyncConnection.connect(
@@ -347,8 +346,8 @@ async def test_long_blocker_warning_is_diagnostic(
         if hidden:
             await writer.execute("SET track_activities=off")
         await writer.set_autocommit(False)
-        await store.enqueue(writer, NewTask("sleep", "{}", Policy()))
-        creating = tg.create_task(register(plain_settings if hidden else settings, backfill=True))
+        await client.store.enqueue(writer, NewTask("sleep", "{}"))
+        creating = tg.create_task(register(plain_client if hidden else client, backfill=True))
         await wait_captured(captures)
 
         async def warned():
@@ -369,21 +368,21 @@ async def test_long_blocker_warning_is_diagnostic(
     assert await backlog(conn) == []
 
 
-async def test_other_database_transactions_do_not_delay_backfill(conn, settings, captures):
-    async with await psycopg.AsyncConnection.connect(MAINT_DSN) as elsewhere:
+async def test_other_database_transactions_do_not_delay_backfill(client, conn, captures, maint_dsn):
+    async with await psycopg.AsyncConnection.connect(maint_dsn) as elsewhere:
         await elsewhere.execute("SELECT 1")
         rows = await retained(conn, 2)
-        await asyncio.wait_for(register(settings, backfill=True), 3)
+        await asyncio.wait_for(register(client, backfill=True), 3)
         assert elsewhere.info.backend_pid not in {r[1] for r in captures[0][1]}
         assert set(await backlog(conn)) == snapshots(rows)
 
 
-async def test_disconnected_blocker_releases_barrier(conn, dsn, settings, captures):
+async def test_disconnected_blocker_releases_barrier(client, conn, dsn, captures):
     async with asyncio.timeout(10), contextlib.AsyncExitStack() as stack:
         writer = await stack.enter_async_context(await psycopg.AsyncConnection.connect(dsn))
-        await store.enqueue(writer, NewTask("sleep", "{}", Policy()))
+        await client.store.enqueue(writer, NewTask("sleep", "{}"))
         async with asyncio.TaskGroup() as tg:
-            creating = tg.create_task(register(settings, states=[State.QUEUED], backfill=True))
+            creating = tg.create_task(register(client, states=[State.QUEUED], backfill=True))
             await wait_captured(captures)
             await writer.close()
             await creating

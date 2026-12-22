@@ -1,23 +1,31 @@
 """Test infrastructure.
 
-Database tests need `FRONTA_TEST_DSN`, a maintenance DSN: the session creates its own database
+Each test that uses the database runs on both stores: the fixture `dsn` has two values. A test of
+SQL plans, NOTIFY, sockets or row locks has the marker `postgres` and runs only there.
+
+`FRONTA_TEST_DSN` is a maintenance DSN of PostgreSQL: the session creates its own database
 (`fronta_test_<random>`), applies the schema, truncates the tables before every test, and drops the
-database at the end. Nothing outside that database is ever touched. Without the DSN the database
-tests are skipped with a reason; under `CI` they fail instead.
+database at the end. Nothing outside that database is ever touched. Without the DSN the session runs
+its own PostgreSQL in Docker. Without both, the tests on PostgreSQL are skipped with a reason; under
+`CI` a missing DSN fails them.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import faulthandler
 import os
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import httpx
 import psycopg
@@ -26,68 +34,116 @@ import pytest_asyncio
 import uvicorn
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-from fronta import Settings, Worker, runtime, sandbox, store
+from fronta import Client, Reason, Settings, State, Worker, sandbox
+from fronta.model import Completion
+from fronta.worker import EXIT_FATAL
+from tests import sqlite_conn
 
 if TYPE_CHECKING:
+    import threading
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 
-MAINT_DSN = os.environ.get("FRONTA_TEST_DSN")
 REPO = Path(__file__).resolve().parent.parent
 FAST = {
     "heartbeat_s": 0.2,
-    "lease_s": 1.0,
+    "lease_s": 3.0,  # an overloaded host can stop a process for 2 s
     "reaper_interval_s": 0.5,
-    "poll_interval_s": 0.2,
     "grace_s": 1.0,
     "kill_timeout_s": 2.0,
     "concurrency": 5,
     "statement_timeout_s": 10.0,
     "connect_timeout_s": 5.0,
     "purge_interval_s": 3600.0,
+    "attempt_timeout_s": 30.0,
+    "backoff_s": 0.1,
 }
 
 
-def delay_bounds(backoff, retry: int) -> tuple[float, float]:
-    """Inclusive `[min, max]` delay of retry `retry` (1-based), as the SQL computes it."""
-    nominal = min(backoff.cap_s, backoff.base_s * backoff.factor ** min(retry - 1, 64))
-    return nominal / 2, nominal
-
-
-def _require_dsn() -> str:
-    if MAINT_DSN:
-        return MAINT_DSN
-    if os.environ.get("CI"):
-        pytest.fail("FRONTA_TEST_DSN must be set in CI: database tests cannot be skipped there")
-    pytest.skip("FRONTA_TEST_DSN is not set: database tests skipped")
+@contextlib.contextmanager
+def _postgres_in_docker() -> Iterator[str]:
+    """The official image on a free port. It runs while its stdin is open: it ends with pytest."""
+    advice = "no database: start Docker, or set FRONTA_TEST_DSN to a PostgreSQL server"
+    docker, name = shutil.which("docker"), f"fronta-test-{secrets.token_hex(4)}"
+    if docker is None:
+        pytest.skip(advice)
+    options = ["--rm", "-i", "--name", name, "-p", "127.0.0.1::5432", "-e", "POSTGRES_PASSWORD=x"]
+    command = ["sh", "-c", "docker-entrypoint.sh postgres >/dev/null 2>&1 & cat"]
+    with subprocess.Popen(  # noqa: S603  # fixed argv
+        [docker, "run", *options, "postgres:18", *command],
+        stdin=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,  # Ctrl-C is for pytest, which still needs the database
+    ) as container:
+        deadline = time.monotonic() + 300  # the first run downloads the image
+        while True:
+            port = subprocess.run(  # noqa: S603  # fixed argv
+                [docker, "port", name, "5432"], capture_output=True, text=True, check=False
+            ).stdout.strip()
+            dsn = f"postgresql://postgres:x@{port}/postgres"
+            with contextlib.suppress(psycopg.OperationalError):
+                if port:
+                    psycopg.connect(dsn, connect_timeout=2).close()
+                    break
+            if container.poll() is not None or time.monotonic() > deadline:
+                container.kill()
+                pytest.skip(f"{advice}: {container.communicate()[1].decode().strip()}")
+            time.sleep(0.1)
+        yield dsn
 
 
 @pytest.fixture(scope="session")
-def test_dsn() -> Iterator[str]:
-    maint = _require_dsn()
+def maint_dsn() -> Iterator[str]:
+    if dsn := os.environ.get("FRONTA_TEST_DSN"):
+        yield dsn
+    elif os.environ.get("CI"):
+        pytest.fail("FRONTA_TEST_DSN must be set in CI: database tests cannot be skipped there")
+    else:
+        with _postgres_in_docker() as dsn:
+            yield dsn
+
+
+@pytest.fixture(scope="session")
+def test_dsn(maint_dsn: str) -> Iterator[str]:
     name = f"fronta_test_{secrets.token_hex(4)}"
-    with psycopg.connect(maint, autocommit=True) as conn:
+    with psycopg.connect(maint_dsn, autocommit=True) as conn:
         conn.execute(f'CREATE DATABASE "{name}"')
-    dsn = make_conninfo(**{**conninfo_to_dict(maint), "dbname": name})
-
-    async def init() -> None:
-        async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as conn:
-            await store.init_schema(conn)
-
-    asyncio.run(init())
+    dsn = make_conninfo(**{**conninfo_to_dict(maint_dsn), "dbname": name})
+    asyncio.run(Client(dsn).init())
     try:
         yield dsn
     finally:
-        with psycopg.connect(maint, autocommit=True) as conn:
+        with psycopg.connect(maint_dsn, autocommit=True) as conn:
             conn.execute(f'DROP DATABASE "{name}" WITH (FORCE)')
 
 
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    if "dsn" in metafunc.fixturenames:
+        only = metafunc.definition.get_closest_marker("postgres")
+        stores = ["postgres"] if only else ["postgres", "sqlite"]
+        metafunc.parametrize("dsn", stores, indirect=True)
+
+
 @pytest.fixture
-def dsn(test_dsn: str) -> str:
-    """The test database with empty tables."""
+def sqlite_dsn() -> Iterator[str]:
+    """A new file in memory if possible: the leases of the tests are shorter than a slow fsync."""
+    memory = Path("/dev/shm")  # noqa: S108  # a new private directory in it
+    with tempfile.TemporaryDirectory(dir=memory if memory.is_dir() else None) as folder:
+        dsn = f"sqlite:///{folder}/fronta.db"
+        asyncio.run(Client(dsn).init())
+        yield dsn
+
+
+@pytest.fixture
+def dsn(request: pytest.FixtureRequest) -> str:
+    """The address of the test database, with empty tables."""
+    if request.param == "sqlite":
+        return str(request.getfixturevalue("sqlite_dsn"))
+    test_dsn: str = request.getfixturevalue("test_dsn")
     with psycopg.connect(test_dsn, autocommit=True) as conn:
         conn.execute(
-            "TRUNCATE fronta.tasks, fronta.task_types, fronta.events, "
-            "fronta.subscriptions RESTART IDENTITY"
+            "TRUNCATE fronta.tasks, fronta.task_types, fronta.events, fronta.runs,"
+            " fronta.run_events, fronta.subscriptions, fronta.limits, fronta.pauses,"
+            " fronta.pending_cancels RESTART IDENTITY"
         )
     return test_dsn
 
@@ -98,33 +154,44 @@ def settings(dsn: str) -> Settings:
 
 
 @pytest_asyncio.fixture
-async def conn(dsn: str) -> AsyncIterator[psycopg.AsyncConnection[Any]]:
+async def client(settings: Settings) -> AsyncIterator[Client]:
+    """The open client of a test, on an empty database."""
+    async with Client(settings=settings) as c:
+        yield c
+
+
+@pytest_asyncio.fixture
+async def conn(dsn: str) -> AsyncIterator[Any]:
+    """A connection beside the client, to look into the tables and to drive store operations."""
+    if dsn.startswith("sqlite:"):
+        async with sqlite_conn.connect(dsn) as other:
+            yield other
+        return
     async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as c:
         yield c
 
 
-@pytest_asyncio.fixture(autouse=True)
-async def _no_sdk_pool_left_behind() -> AsyncIterator[None]:
-    """A test that opens the SDK pool must close it (use the `sdk` fixture): leaked pools keep
-    idle database connections alive for as long as the interpreter lives."""
-    yield
-    await runtime.close_hints(immediate=True)
-    loop = asyncio.get_running_loop()
-    entry = runtime._pools.get(loop)
-    if entry is not None and not entry[1].closed:
-        await entry[1].close()
-        msg = "the test left the SDK pool open on its event loop"
-        raise AssertionError(msg)
+CLAIM_TOKEN = uuid4()
+"""For `store.claim(token=CLAIM_TOKEN)`, if the test also ends the attempts."""
 
 
-@pytest_asyncio.fixture
-async def sdk(settings: Settings) -> AsyncIterator[Settings]:
-    """Process-global runtime bound to the test database (for `task.enqueue()` without conn)."""
-    runtime.configure(settings)
-    try:
-        yield settings
-    finally:
-        await runtime.close_pool()
+def completion(row, outcome, data=None, *, token=CLAIM_TOKEN) -> Completion:
+    """What a worker reports for `row`: `outcome` is "succeed", "release" or a `Reason`."""
+    if isinstance(outcome, Reason):
+        return Completion(row.id, token, "fail", outcome, data)
+    return Completion(row.id, token, outcome, data=data)
+
+
+async def request_cancel(client, conn, task_id) -> State | None:
+    """`client.cancel` without its hint, so a worker finds it with the heartbeat. None: it ended."""
+    applied, _ = await client.store.apply_cancels(conn, [task_id], [])
+    return applied[0].state if applied else None
+
+
+async def settle(client, conn, row, outcome, data=None) -> State | None:
+    """End one attempt as its worker would; None: the write came too late."""
+    applied = await client.store.complete(conn, [completion(row, outcome, data)])
+    return applied[0].state if applied else None
 
 
 @contextlib.asynccontextmanager
@@ -152,6 +219,22 @@ async def running(worker: Worker[Any], *, start_timeout: float = 15) -> AsyncIte
         await asyncio.wait_for(task, 60)
 
 
+@pytest.fixture(autouse=True)
+def _patient_watchdog(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Workers in this process: an overloaded host can stop it for seconds. The run must go on.
+
+    A loop that is really blocked still ends it. Workers in their own process test the real one.
+    """
+
+    def watch(worker: Worker[Any], stop: threading.Event) -> None:
+        while not stop.wait(1):
+            if time.monotonic() - worker._last_tick > 30:
+                faulthandler.dump_traceback(sys.__stderr__)
+                os._exit(EXIT_FATAL)
+
+    monkeypatch.setattr(Worker, "_watchdog", watch)
+
+
 @pytest.fixture
 def run_worker() -> Callable[..., contextlib.AbstractAsyncContextManager[Worker[Any]]]:
     return running
@@ -166,9 +249,34 @@ async def running_all(workers: list[Worker[Any]]) -> AsyncIterator[list[Worker[A
         yield workers
 
 
-def leftover_sandboxes() -> list[int]:
-    """Pids of every process still carrying a sandbox marker in its environment."""
-    return [pid for pid, environ in sandbox._proc_environs() if b"FRONTA_SANDBOX_ID=" in environ]
+def own_sandboxes(task_id: int | None = None, *, worker_pid: int | None = None) -> list[int]:
+    """The sandboxed processes of one worker process, by default this one: of a task, or all.
+
+    Other test runs on this host have sandboxes too, also for a task with the same id.
+    """
+    own = f"{sandbox.WORKER_ENV}={socket.gethostname()}:{worker_pid or os.getpid()}:".encode()
+    task = b"" if task_id is None else f"FRONTA_TASK_ID={task_id}\0".encode()
+    return [pid for pid, env in sandbox._proc_environs() if own in env and task in env]
+
+
+async def handler_runs(worker: Worker[Any], task_id: int) -> bool:
+    """The database says "running" before the worker has the answer to its claim.
+
+    A worker that stops in between returns the task, as if it had never claimed it.
+    """
+    return any(a.row.id == task_id and a.started for a in worker.attempts.values())
+
+
+async def lease_renewed(conn: psycopg.AsyncConnection[Any], task_id: int) -> None:
+    """Wait until the worker has renewed the lease: then it runs the task, and not only the database
+    says so. Or until the task has ended."""
+    query = "SELECT lease_until FROM fronta.tasks WHERE id = %s"
+    first = await (await conn.execute(query, (task_id,))).fetchone()
+
+    async def changed() -> bool:
+        return await (await conn.execute(query, (task_id,))).fetchone() != first
+
+    await wait_until(changed)
 
 
 async def wait_until(
@@ -241,14 +349,16 @@ def max_overlap(intervals: list[Any], key: str | None = None) -> int:
     return peak
 
 
-def spawn_worker(target: str, env: dict[str, str]) -> subprocess.Popen[bytes]:
+def spawn_worker(
+    target: str, env: dict[str, str], stderr: int = subprocess.PIPE
+) -> subprocess.Popen[bytes]:
     """Start `fronta worker <target>` from the repository root (so `tests.workers` imports)."""
     return subprocess.Popen(  # noqa: S603  # our own CLI, fixed argv
         [fronta_cli(), "worker", target],
         cwd=REPO,
         env=env,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+        stderr=stderr,
     )
 
 

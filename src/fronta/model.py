@@ -1,34 +1,75 @@
-"""Value objects shared by every layer. No I/O, no dependencies."""
+"""Value objects shared by every layer, with the checks of their values. No I/O."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import math
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from ipaddress import IPv4Address, IPv6Address
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
+
+from fronta.errors import InvalidInput
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-    from datetime import datetime
     from uuid import UUID
 
 type JSON = dict[str, Any] | list[Any] | str | int | float | bool | None
-"""Any JSON value. `Any` inside containers is the honest type of decoded JSON."""
-
-MAX_DURATION_S = 30 * 86400.0
-"""Upper bound for timeouts and backoff caps (30 days) so SQL interval math never overflows."""
-
-MAX_BACKOFF_FACTOR = 10.0
-"""With the exponent capped at 64 in SQL, factor <= 10 keeps `power()` inside float8 range."""
+"""A JSON value that you give. What you get back is `Any`, so that `result["words"]` type-checks."""
 
 MAX_NAME_BYTES = 255
-"""Task type names travel in NOTIFY payloads and indexes."""
+"""Names of task types, limits and tags travel in NOTIFY payloads and indexes."""
 
 MAX_KEY_BYTES = 1024
-"""Dedupe and concurrency keys are indexed; B-tree entries must stay small."""
+"""`key` and `limit_key` are indexed; B-tree entries must stay small."""
+
+MAX_INTEGER = 2**31 - 1
+"""`priority` and the numbers of a limit are 32-bit integers."""
+
+MIN_PRIORITY = -(2**31)
+MAX_PRIORITY = MAX_INTEGER
+
+MAX_RETRIES = 2**31 - 2
+"""`max_attempts` (1 + retries) is a 32-bit integer."""
+
+
+def _check_text(value: str, what: str, max_bytes: int) -> None:
+    """Text the database will store: 1..max UTF-8 bytes, no NUL, no lone surrogates."""
+    if "\x00" in value:
+        msg = f"{what} must not contain NUL characters"
+        raise InvalidInput(msg)
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        msg = f"{what} must be valid Unicode text (lone surrogates cannot be stored)"
+        raise InvalidInput(msg) from exc
+    if not 1 <= size <= max_bytes:
+        msg = f"{what} must be 1..{max_bytes} UTF-8 bytes"
+        raise InvalidInput(msg)
+
+
+def check_name(name: str, what: str = "task type name") -> None:
+    _check_text(name, what, MAX_NAME_BYTES)
+
+
+def check_key(value: str | None, what: str) -> None:
+    if value is not None:
+        _check_text(value, what, MAX_KEY_BYTES)
+
+
+def _check_integer(value: int, what: str, low: int, high: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        msg = f"{what} must be an integer in [{low}, {high}], got {value!r}"
+        raise InvalidInput(msg)
+
+
+def check_retries(value: int) -> None:
+    _check_integer(value, "retries", 0, MAX_RETRIES)
 
 
 class State(StrEnum):
@@ -39,22 +80,91 @@ class State(StrEnum):
     CANCELLED = "cancelled"
 
 
+class Reason(StrEnum):
+    """Why an attempt stopped without a result, or why a task is cancelled."""
+
+    ERROR = "error"
+    NON_RETRYABLE = "non_retryable"
+    INVALID_INPUT = "invalid_input"
+    INVALID_RESULT = "invalid_result"
+    TIMEOUT = "timeout"
+    SHUTDOWN = "shutdown"
+    """Its worker stopped the attempt at a shutdown, for example at a deploy. The task is queued
+    again at once and gets its attempt back: a shutdown is no fault of the task."""
+    WORKER_LOST = "worker_lost"
+    """The lease ended without an outcome. Nobody can know if the handler ran: perhaps it did."""
+    CANCELLED = "cancelled"
+    STOPPED = "stopped"
+    """`decide_start` of its workflow returned `Stop`. The task is cancelled."""
+
+
+class Waiting(StrEnum):
+    """Why a queued task cannot start now, and for a task type also why none has started."""
+
+    NOT_PUBLISHED = "not_published"
+    """No worker has ever had this task type."""
+    SCHEDULED = "scheduled"
+    PAUSED = "paused"
+    LIMIT_NOT_SET = "limit_not_set"
+    """Nobody has called `set_limit` for the limit that the task type names."""
+    KEY_LIMIT = "key_limit"
+    PARALLEL_LIMIT = "parallel_limit"
+    RATE_LIMIT = "rate_limit"
+    WORKFLOW = "workflow"
+    """It is due and may start, on a worker that also has the class of its workflow. For a task
+    type: the same as `no_starts`, for its tasks of one workflow with `decide_start`."""
+    NO_STARTS = "no_starts"
+    """Only for a task type: nothing holds it, but a task is due for more than a minute, and none
+    has started in the last minute. So no worker has this type, or none has a free place."""
+
+
 class Executor(StrEnum):
     ASYNCIO = "asyncio"
     PROCESS = "process"
 
 
-type CompletionKind = Literal["succeed", "fail", "fail_final", "release", "cancel"]
-
-
 @dataclass(frozen=True, slots=True)
 class Completion:
-    """A fenced attempt outcome, held only until its durable batch commit."""
+    """A fenced attempt outcome, held only until its durable batch commit.
+
+    `fail` has a reason, which decides whether a retry is possible. `release` gives back a task
+    whose handler never started, so it uses no attempt. `stop` and `postpone` are answers of
+    `decide_start`: the task is cancelled, or waits until `run_at` (None: for 10 s, after an error).
+    `data` is JSON: the result or the error.
+    """
 
     id: int
     token: UUID
-    kind: CompletionKind
+    kind: Literal["succeed", "fail", "release", "stop", "postpone"]
+    reason: Reason | None = None
     data: str | None = None
+    run_at: datetime | None = None
+
+
+class Applied(NamedTuple):
+    """A committed transition: the task and its new state."""
+
+    id: int
+    type: str
+    state: State
+    limit: str | None = None
+    """The limit of the task, if it was reached until now: waiting tasks can start under it."""
+    workflow: str | None = None
+    """The workflow of the task, if its run has an event now."""
+    run_id: int | None = None
+    """The run of the task, only from `Store.apply_cancels`: for one hint to all tasks of a run."""
+
+
+class Hint(NamedTuple):
+    """News after a commit. It can get lost, so it only makes somebody look at the rows earlier.
+
+    The value is a task type, a limit, a workflow with events for a run, the id of a task with a
+    cancel request, the `RunRow.id` of a run whose running tasks all have one, or a new state for
+    feeds. `missed` has no value: earlier hints may be lost.
+    """
+
+    kind: Literal["task", "limit", "run", "cancel", "cancel_run", "feed", "missed"]
+    value: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,101 +176,30 @@ class TaskEvent:
     type: str
     state: State
     attempt: int
-
-
-def _check_finite(name: str, value: float, low: float, high: float) -> None:
-    if not (isinstance(value, int | float) and math.isfinite(value) and low <= value <= high):
-        msg = f"{name} must be a finite number in [{low}, {high}], got {value!r}"
-        raise ValueError(msg)
-
-
-@dataclass(frozen=True, slots=True)
-class Backoff:
-    """Retry n waits `min(cap_s, base_s * factor**(n-1))` seconds, jittered to `[d/2, d]`."""
-
-    base_s: float = 1.0
-    factor: float = 2.0
-    cap_s: float = 3600.0
-
-    def __post_init__(self) -> None:
-        _check_finite("backoff.base_s", self.base_s, 0.0, MAX_DURATION_S)
-        _check_finite("backoff.factor", self.factor, 1.0, MAX_BACKOFF_FACTOR)
-        _check_finite("backoff.cap_s", self.cap_s, 0.0, MAX_DURATION_S)
-        if self.base_s > self.cap_s:
-            msg = f"backoff.base_s ({self.base_s}) must not exceed backoff.cap_s ({self.cap_s})"
-            raise ValueError(msg)
-
-    def to_json(self) -> dict[str, float]:
-        return {"base_s": self.base_s, "factor": self.factor, "cap_s": self.cap_s}
-
-    @classmethod
-    def from_json(cls, data: dict[str, Any]) -> Backoff:
-        return cls(
-            base_s=float(data["base_s"]), factor=float(data["factor"]), cap_s=float(data["cap_s"])
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class Policy:
-    """Retry, timeout and concurrency policy of a task type. Snapshotted per task at enqueue."""
-
-    max_attempts: int = 3
-    attempt_timeout_s: float = 3600.0
-    backoff: Backoff = field(default_factory=Backoff)
-    max_concurrency: int | None = None
-    max_concurrency_per_key: int | None = None
-
-    def __post_init__(self) -> None:
-        if not (isinstance(self.max_attempts, int) and self.max_attempts >= 1):
-            msg = f"max_attempts must be an integer >= 1, got {self.max_attempts!r}"
-            raise ValueError(msg)
-        _check_finite("attempt_timeout_s", self.attempt_timeout_s, 0.001, MAX_DURATION_S)
-        for name in ("max_concurrency", "max_concurrency_per_key"):
-            value = getattr(self, name)
-            if value is not None and not (isinstance(value, int) and value >= 1):
-                msg = f"{name} must be None or an integer >= 1, got {value!r}"
-                raise ValueError(msg)
-
-    def to_json(self) -> dict[str, Any]:
-        return {
-            "max_attempts": self.max_attempts,
-            "attempt_timeout_s": self.attempt_timeout_s,
-            "backoff": self.backoff.to_json(),
-            "max_concurrency": self.max_concurrency,
-            "max_concurrency_per_key": self.max_concurrency_per_key,
-        }
-
-    @classmethod
-    def from_json(cls, data: dict[str, Any]) -> Policy:
-        return cls(
-            max_attempts=int(data["max_attempts"]),
-            attempt_timeout_s=float(data["attempt_timeout_s"]),
-            backoff=Backoff.from_json(data["backoff"]),
-            max_concurrency=data.get("max_concurrency"),
-            max_concurrency_per_key=data.get("max_concurrency_per_key"),
-        )
+    reason: Reason | None
 
 
 @dataclass(frozen=True, slots=True)
 class TaskRow:
-    """One row of `fronta.tasks`."""
+    """One task. `reason` and `error` tell how the last ended attempt stopped.
+
+    `waiting` tells why a queued task cannot start now. Without it, the task is only waiting for a
+    free worker that has its type. `run_id` is the `RunRow.id` of the run that owns the task.
+    """
 
     id: int
     type: str
     state: State
+    reason: Reason | None
     priority: int
     key: str | None
-    concurrency_key: str | None
+    limit_key: str | None
     input: dict[str, Any]
-    result: JSON
+    result: Any
     error: dict[str, Any] | None
-    progress: JSON
+    progress: Any
     attempt: int
-    failures: int
     max_attempts: int
-    attempt_timeout_s: float
-    backoff: Backoff
-    token: UUID | None
     lease_until: datetime | None
     worker: str | None
     cancel_requested_at: datetime | None
@@ -168,21 +207,32 @@ class TaskRow:
     run_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
-    metadata: JSON = None
+    metadata: Any = None
+    run_id: int | None = None
+    workflow: str | None = None
+    waiting: Waiting | None = None
+
+
+class Claim(NamedTuple):
+    """Tasks that start now."""
+
+    tasks: list[TaskRow]
+    again: bool = False
+    """Less than asked for, and something that was busy can give more in a moment."""
 
 
 @dataclass(frozen=True, slots=True)
 class TaskSummary:
-    """List row omitting JSON values, backoff/timeout policy, token and lease."""
+    """List row omitting JSON values, token and lease."""
 
     id: int
     type: str
     state: State
+    reason: Reason | None
     priority: int
     key: str | None
-    concurrency_key: str | None
+    limit_key: str | None
     attempt: int
-    failures: int
     max_attempts: int
     worker: str | None
     cancel_requested_at: datetime | None
@@ -200,10 +250,12 @@ class TaskTypeRow:
     executor: Executor
     input_schema: dict[str, Any]
     output_schema: dict[str, Any] | None
-    policy: Policy
+    tags: list[str]
+    limit_name: str | None
+    retries: int
+    paused: bool
     fingerprint: str
     updated_at: datetime
-    paused: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,7 +266,9 @@ class TaskTypeSpec:
     executor: Executor
     input_schema: dict[str, Any]
     output_schema: dict[str, Any] | None
-    policy: Policy
+    tags: tuple[str, ...] = ()
+    limit_name: str | None = None
+    retries: int = 0
 
     @property
     def fingerprint(self) -> str:
@@ -224,7 +278,9 @@ class TaskTypeSpec:
                 "executor": self.executor.value,
                 "input_schema": self.input_schema,
                 "output_schema": self.output_schema,
-                "policy": self.policy.to_json(),
+                "tags": self.tags,
+                "limit_name": self.limit_name,
+                "retries": self.retries,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -232,18 +288,259 @@ class TaskTypeSpec:
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+class Published(NamedTuple):
+    """What the publication of a definition found."""
+
+    name: str
+    replaced: str | None
+    """The fingerprint before, if the type was known."""
+    moved: bool
+    """The type had another limit."""
+    unset: bool
+    """The type names a limit that nobody has set: its tasks wait."""
+
+
+@dataclass(frozen=True, slots=True)
+class LimitRow:
+    """One limit, as `Client.set_limit` describes it, and its use now. `None` is no restriction."""
+
+    name: str
+    rate: float | None
+    per: timedelta
+    burst: int | None
+    running: int | None
+    running_per_key: int | None
+    updated_at: datetime | None
+    is_set: bool
+    """False: task types name this limit, but nobody has set it. Their tasks wait."""
+    types: list[str]
+    """The task types that name it."""
+    running_now: int
+    full_keys: int
+    """Keys that have `running_per_key` running tasks now."""
+    next_start_s: float | None
+    """Seconds until the rate permits a start. Zero: it permits one now. None: there is no rate."""
+
+
+@dataclass(frozen=True, slots=True)
+class PauseRow:
+    """One pause, as `Client.pause` made it: of a task type or of a tag, the other one is None."""
+
+    task: str | None
+    tag: str | None
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class TypeStats:
+    """The active tasks of one task type."""
+
+    type: str
+    tags: list[str]
+    limit: str | None
+    waiting: Waiting | None
+    """Why its due tasks do not start. None: one may start now, or no task is due."""
+    workflow: str | None
+    """With `waiting="workflow"`: the workflow whose class is missing."""
+    queued_due: int
+    queued_scheduled: int
+    queued_parked: int
+    """The due tasks that wait for others with the same `limit_key`, as far as a worker saw them."""
+    running: int
+    oldest_due_age_s: float | None
+    lease_ended_s: float | None
+    """How long ago the oldest lease of a running task has ended: its worker is gone. Each worker
+    looks for such tasks every `reaper_interval_s`. If this grows, no worker runs at all."""
+
+
+@dataclass(frozen=True, slots=True)
+class SubscriptionStats:
+    """The events that the consumer of one feed has not acknowledged."""
+
+    name: str
+    backlog: int
+    backfill_pending: bool
+    oldest_event_age_s: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowStats:
+    """What waits for a worker with the class of a workflow, and what its code could not do."""
+
+    workflow: str
+    events: int
+    """Finished tasks of which `on_events` has not heard."""
+    oldest_event_age_s: float | None
+    failing_runs: int
+    last_error: dict[str, Any] | None
+    queued_due: int
+    """Due tasks that start only after `decide_start` (parked ones are not counted)."""
+    oldest_due_age_s: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class FailedTask:
+    """One of the last failures."""
+
+    id: int
+    type: str
+    reason: Reason
+    attempt: int
+    finished_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class Stats:
+    """What the queue does now, and what holds it. All from one moment."""
+
+    types: list[TypeStats]
+    """Each published type, and each type that only queued tasks name."""
+    pauses: list[PauseRow]
+    subscriptions: list[SubscriptionStats]
+    workflows: list[WorkflowStats]
+    """Only those with undelivered events, failing runs or tasks that wait for `decide_start`."""
+    recent_failures: int
+    """Of the last 15 minutes, counted up to 1000."""
+    last_failures: list[FailedTask]
+    """The last five, the newest first."""
+
+
+_MAX_STARTS_PER_S = 1e9
+_MAX_FILL_S = 100 * 365 * 86400
+"""Every claim calculates with these values. Outside the range of the database, all would fail."""
+
+
+def period(seconds: float) -> timedelta:
+    """`per` of a limit, for interfaces that give it in seconds."""
+    try:
+        return timedelta(seconds=seconds)
+    except (OverflowError, ValueError) as exc:
+        msg = f"per must be a number of seconds, got {seconds!r}"
+        raise InvalidInput(msg) from exc
+
+
+@dataclass(frozen=True, slots=True)
+class NewLimit:
+    """A checked limit. `burst` gets its default value here."""
+
+    name: str
+    rate: float | None = None
+    per: timedelta = timedelta(seconds=1)
+    burst: int | None = None
+    running: int | None = None
+    running_per_key: int | None = None
+
+    def __post_init__(self) -> None:
+        check_name(self.name, "limit name")
+        for what in ("burst", "running", "running_per_key"):
+            if getattr(self, what) is not None:
+                _check_integer(getattr(self, what), what, 1, MAX_INTEGER)
+        per_s = self.per.total_seconds()
+        if per_s <= 0:
+            msg = f"per must be positive, got {per_s:g} s"
+            raise InvalidInput(msg)
+        if self.rate is None:
+            if self.burst is not None:
+                msg = "burst needs a rate"
+                raise InvalidInput(msg)
+            return
+        per_second = self.rate / per_s
+        if not 0 < per_second <= _MAX_STARTS_PER_S:
+            msg = f"rate must be a positive number of at most 1e9 per second, got {self.rate!r}"
+            raise InvalidInput(msg)
+        burst = max(1, int(per_second / 10)) if self.burst is None else self.burst
+        if burst / per_second > _MAX_FILL_S:
+            msg = f"with this rate, a burst of {burst} needs more than 100 years"
+            raise InvalidInput(msg)
+        object.__setattr__(self, "burst", burst)
+
+
+_FIRST_RUN_AT = datetime(1, 1, 2, tzinfo=UTC)
+_LAST_RUN_AT = datetime(9999, 12, 31, tzinfo=UTC)
+"""A database stores more than Python can read. One day less at both ends: PostgreSQL returns a time
+in the time zone of the session, and there it can be another year."""
+
+
+def check_run_at(value: datetime) -> None:
+    """For each time from the application at which a task can start."""
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        msg = f"run_at must be a timezone-aware datetime, got {value!r}"
+        raise InvalidInput(msg)
+    if not _FIRST_RUN_AT <= value <= _LAST_RUN_AT:
+        msg = f"run_at must be between {_FIRST_RUN_AT} and {_LAST_RUN_AT}, got {value}"
+        raise InvalidInput(msg)
+
+
 @dataclass(frozen=True, slots=True)
 class NewTask:
-    """An enqueue request whose input is already encoded and cap-checked."""
+    """A checked enqueue request. Input and metadata are already encoded and cap-checked."""
 
     type: str
     input_json: str
-    policy: Policy
+    retries: int = 0
     priority: int = 0
     run_at: datetime | None = None
     key: str | None = None
-    concurrency_key: str | None = None
+    limit_key: str | None = None
     metadata_json: str | None = None
+    run_id: int | None = None
+    workflow: str | None = None
+    gate: str | None = None
+    """The workflow whose `decide_start` must permit each start: always that of its own run."""
+
+    def __post_init__(self) -> None:
+        check_name(self.type)
+        check_key(self.key, "key")
+        check_key(self.limit_key, "limit_key")
+        check_retries(self.retries)
+        _check_integer(self.priority, "priority", MIN_PRIORITY, MAX_PRIORITY)
+        if self.run_at is not None:
+            check_run_at(self.run_at)
+
+
+@dataclass(frozen=True, slots=True)
+class RunRow:
+    """One run of a workflow. `key` is the id that the application gave it (`Run.id`)."""
+
+    id: int
+    workflow: str
+    key: str
+    state: dict[str, Any]
+    cancelled_at: datetime | None
+    failures: int
+    """How many deliveries in a row failed; then `error` is the last error of `on_events` and
+    `not_before` the time of the next try."""
+    error: dict[str, Any] | None
+    not_before: datetime | None
+    created_at: datetime
+    updated_at: datetime
+    """When the run was last opened or got events."""
+
+
+@dataclass(frozen=True, slots=True)
+class RunDetail:
+    """One run, and what an operator asks about it."""
+
+    run: RunRow
+    events: int
+    """Finished tasks of which `on_events` has not heard."""
+    tasks: dict[State, int]
+    """The number of its tasks in each state that one has, until the purge of finished tasks."""
+
+
+@dataclass(frozen=True, slots=True)
+class RunEvent:
+    """A task of the run has finished. It starts again only if the workflow calls `run.retry`."""
+
+    id: int
+    type: str
+    state: State
+    reason: Reason | None
+    attempt: int
+    finished_at: datetime
+    input: dict[str, Any]
+    result: Any
+    error: dict[str, Any] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,40 +552,111 @@ class TaskFilter:
     key: str | None = None
     before: int | None = None
     limit: int = 50
+    run_id: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.type is not None:
+            check_name(self.type)
+        check_key(self.key, "key")
 
 
 KIB = 1024
 MIB = 1024 * KIB
+GIB = 1024 * MIB
 
 DEFAULT_RO_BINDS = ("/usr", "/etc/alternatives", "/etc/ld.so.cache")
 """The minimal host paths needed to execute a binary on a merged-usr Linux."""
 
+MAX_PORT = 65535
+MAX_HOST_NAME = 253
+_LABEL = r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?"
+_HOST_NAME = re.compile(rf"(?:{_LABEL}\.)*(?!(?:[0-9]+|0x[0-9a-f]*)$){_LABEL}")
+"""Resolvers read a name whose last label is a number as an address (`2130706433`, `127.1`)."""
+
+
+def split_target(target: str) -> tuple[str, int]:
+    """Host and port of `host:port`, so written that two equal targets are equal values."""
+    host, _, port = target.rpartition(":")
+    if not re.fullmatch("[0-9]{1,5}", port) or not 1 <= int(port) <= MAX_PORT:
+        msg = f"{target!r} needs a port, for example 'api.example.com:443'"
+        raise ValueError(msg)
+    try:
+        if host.startswith("[") and host.endswith("]"):
+            return str(IPv6Address(host[1:-1])), int(port)
+        return str(IPv4Address(host)), int(port)
+    except ValueError:
+        name = host.lower().removesuffix(".")
+    if len(name) > MAX_HOST_NAME or not _HOST_NAME.fullmatch(name):
+        msg = (
+            f"{target!r} is not a host and a port. Examples: 'api.example.com:443', '10.0.0.5:80',"
+            " '[2001:db8::1]:443'; write an international name in its ASCII form (xn--...)"
+        )
+        raise ValueError(msg)
+    return name, int(port)
+
+
+def join_target(host: str, port: int) -> str:
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def _check_network(network: object) -> tuple[str, ...] | Literal["full"] | None:
+    """The network of a sandbox, with the entries of a list in one fixed form."""
+    if network is None or network == "full":
+        return network
+    if isinstance(network, str) or not isinstance(network, Sequence):
+        msg = f"network must be None, 'full' or a list like ['example.com:443'], got {network!r}"
+        raise ValueError(msg)
+    entries = []
+    for entry in network:
+        below = "*." if entry.startswith("*.") else ""
+        host, port = split_target(entry.removeprefix("*."))
+        if below and not _HOST_NAME.fullmatch(host):
+            msg = f"{entry!r} is not possible: an address has no names below it"
+            raise ValueError(msg)
+        entries.append(below + join_target(host, port))
+    return tuple(entries)
+
 
 @dataclass(frozen=True, slots=True)
 class Sandbox:
-    """Boundary and limits of a process task.
+    """Boundary and limits of a process task. `None` takes a limit away.
 
-    `cpu_time_s` and `memory_bytes` are per-process rlimits (`RLIMIT_CPU`, `RLIMIT_AS`), best
-    effort; `max_pids` bounds the whole sandbox (`RLIMIT_NPROC` inside its user namespace);
-    `tmpfs_bytes` bounds `/work` and `/tmp` each; `max_output_bytes` bounds stdout and stderr each.
+    `network`: None for no network, "full" for the network of the host, or a list of the only
+    targets: `"api.example.com:443"`, `"*.example.org:443"` (each name below example.org) or an
+    address. The program reaches them through the proxy in `HTTP_PROXY` and `HTTPS_PROXY`. A name
+    opens only public addresses; a private one must be on the list itself (`"10.0.0.5:443"`).
+    `max_seconds` replaces the attempt timeout of the worker for this process.
+    `memory` and `cpu_seconds` count for the whole sandbox if the worker has a delegated cgroup,
+    otherwise for each process. `max_pids` counts the processes and threads of the program.
+    `files` are host paths that the program can read. `disk` bounds each of `/work`, `/tmp` and
+    `/dev/shm`, `max_output` each of stdout and stderr, in bytes.
     """
 
-    ro_binds: tuple[str, ...] = DEFAULT_RO_BINDS
+    network: Literal["full"] | Sequence[str] | None = None
+    max_seconds: float | None = None
+    cpu_seconds: float | None = 3600
+    memory: int | None = 2 * GIB
+    max_pids: int | None = 256
+    files: Sequence[str] = DEFAULT_RO_BINDS
     env: Mapping[str, str] = field(default_factory=dict)
-    cpu_time_s: float | None = None
-    memory_bytes: int | None = None
-    max_pids: int | None = None
-    tmpfs_bytes: int = 256 * MIB
-    max_output_bytes: int = 256 * KIB
+    disk: int = 256 * MIB
+    max_output: int = 256 * KIB
 
     def __post_init__(self) -> None:
-        for path in self.ro_binds:
+        object.__setattr__(self, "network", _check_network(self.network))
+        if isinstance(self.files, str):
+            msg = f"files must be a list of paths, got {self.files!r}"
+            raise ValueError(msg)
+        object.__setattr__(self, "files", tuple(self.files))
+        for path in self.files:
             if not PurePosixPath(path).is_absolute():
-                msg = f"ro_binds entries must be absolute paths, got {path!r}"
+                msg = f"files entries must be absolute paths, got {path!r}"
                 raise ValueError(msg)
-        for name in ("cpu_time_s", "memory_bytes", "max_pids", "tmpfs_bytes", "max_output_bytes"):
+        for name in ("max_seconds", "cpu_seconds", "memory", "max_pids", "disk", "max_output"):
             value = getattr(self, name)
-            if value is not None and value <= 0:
+            if value is None and name not in {"disk", "max_output"}:
+                continue
+            if value is None or not 0 < value < math.inf:
                 msg = f"{name} must be positive, got {value!r}"
                 raise ValueError(msg)
         for key in self.env:
@@ -299,10 +667,11 @@ class Sandbox:
     def identity(self) -> tuple[Any, ...]:
         """Hashable configuration key: one startup probe per distinct value."""
         return (
-            self.ro_binds,
-            tuple(sorted(self.env.items())),
-            self.cpu_time_s,
-            self.memory_bytes,
+            self.network,
+            self.cpu_seconds,
+            self.memory,
             self.max_pids,
-            self.tmpfs_bytes,
+            self.files,
+            tuple(sorted(self.env.items())),
+            self.disk,
         )

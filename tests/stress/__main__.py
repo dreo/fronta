@@ -1,4 +1,4 @@
-"""Reproducible stress matrix against a disposable database; see benchmarks/README.md."""
+"""Reproducible stress matrix against a disposable database; see README.md in this folder."""
 
 # ruff: noqa: PLR0912, PLR0913, PLR0915, T201
 # Scenario orchestration is deliberately linear; this CLI prints progress.
@@ -30,8 +30,9 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 
-from fronta import Settings, State, runtime, store, subscribe
-from fronta.model import TaskFilter
+import fronta
+from fronta import Client, Settings, State
+from fronta.model import NewLimit
 from tests.stress.worker import Input, definition, payload_text
 
 REPO = Path(__file__).resolve().parents[2]
@@ -39,7 +40,7 @@ REPO = Path(__file__).resolve().parents[2]
 
 def source_fingerprint():
     source_hash = hashlib.sha256()
-    source_root = Path(store.__file__).resolve().parent
+    source_root = Path(fronta.__file__).resolve().parent
     for source in sorted(
         p
         for p in source_root.rglob("*")
@@ -80,13 +81,12 @@ async def seed(conn, config, n, *, state="queued", task_type="stress", priority=
     payload = payload_text(config)
     task_types = config.get("types", [task_type]) if task_type == "stress" else [task_type]
     await conn.execute(
-        "INSERT INTO fronta.tasks (type, state, input, concurrency_key, priority, run_at,"
-        " max_attempts, attempt_timeout_s, backoff_base_s, backoff_factor, backoff_cap_s,"
-        " finished_at, token, lease_until)"
+        "INSERT INTO fronta.tasks (type, state, input, limit_key, priority, run_at,"
+        " max_attempts, finished_at, token, lease_until)"
         " SELECT (%s::text[])[(g-1) %% cardinality(%s::text[])+1], %s,"
         " jsonb_build_object('n', g, 'payload', %s::text),"
         " CASE WHEN %s::int > 0 THEN 'k' || (g %% greatest(1, %s))::text END,"
-        " %s, now() + make_interval(secs => %s), 3, 300, 1, 2, 3600,"
+        " %s, now() + make_interval(secs => %s), 3,"
         " CASE WHEN %s = 'succeeded' THEN now() END,"
         " CASE WHEN %s = 'running' THEN gen_random_uuid() END,"
         " CASE WHEN %s = 'running' THEN now() + interval '1 hour' END"
@@ -138,13 +138,13 @@ async def wait_done(conn, expected, processes, timeout):
             if proc.poll() is not None:
                 raise RuntimeError(f"worker exited early: {proc.returncode}")
         # Counting all completed history every 100 ms becomes a material CPU load in long soaks.
-        # Materialized ordered LIMITs keep both probes on their small active-state indexes.
+        # Materialized ordered LIMITs keep both probes on the small index of the other states.
         active = await scalar(
             conn,
             "WITH queued AS MATERIALIZED (SELECT id FROM fronta.tasks"
-            " WHERE state='queued' ORDER BY priority DESC,run_at,id LIMIT 1),"
+            " WHERE state='queued' AND state<>'succeeded' ORDER BY id LIMIT 1),"
             " running AS MATERIALIZED (SELECT id FROM fronta.tasks"
-            " WHERE state='running' ORDER BY type,concurrency_key LIMIT 1)"
+            " WHERE state='running' AND state<>'succeeded' ORDER BY id LIMIT 1)"
             " SELECT EXISTS(SELECT FROM queued) OR EXISTS(SELECT FROM running)",
         )
         if not active:
@@ -315,14 +315,29 @@ def worker_metrics(files, start, end):
     }
 
 
+async def wake(conn, definitions):
+    await conn.execute(
+        "SELECT pg_notify('fronta_wake', 'task:' || name) FROM unnest(%s::text[]) AS name",
+        ([d.name for d in definitions],),
+    )
+
+
 async def drain(conn, dsn, config, directory):
     processes, files, handles = [], [], []
     producer_metrics = None
     feed_metrics, feeding = {}, None
     n = config.get("jobs", 2000)
     definitions = [definition(config, name) for name in config.get("types", ["stress"])]
-    for definition_ in definitions:
-        await store.publish_task_type(conn, definition_.spec)
+    store = Client(dsn).store
+    await store.publish_types(conn, [d.spec for d in definitions])
+    for d in definitions:
+        if d.limit is not None:
+            limit = NewLimit(
+                d.limit,
+                running=config.get("type_limit"),
+                running_per_key=config.get("key_limit"),
+            )
+            await store.set_limit(conn, limit)
     try:
         for i in range(config.get("workers", 1)):
             output = directory / f"worker-{i}.json"
@@ -347,7 +362,7 @@ async def drain(conn, dsn, config, directory):
                 await asyncio.sleep(0.05)
         warmup = config.get("warmup", 100)
         await seed(conn, config, warmup)
-        await conn.execute("SELECT pg_notify('fronta_wake', '')")
+        await wake(conn, definitions)
         await wait_done(conn, warmup, processes, 120)
         # Empty tables after warmup: prepared connections stay warm; measured backlog is exact.
         await conn.execute("TRUNCATE fronta.tasks, fronta.events RESTART IDENTITY")
@@ -374,11 +389,10 @@ async def drain(conn, dsn, config, directory):
         else:
             async with conn.transaction():
                 if config.get("gate") == "publish":
-                    for definition_ in definitions:
-                        await store.publish_task_type(conn, definition_.spec)
+                    await store.publish_types(conn, [d.spec for d in definitions])
                 else:
                     await conn.execute("UPDATE fronta.tasks SET run_at=now() WHERE state='queued'")
-                await conn.execute("SELECT pg_notify('fronta_wake', '')")
+                await wake(conn, definitions)
         await wait_done(conn, n + config.get("history", 0), processes, config.get("timeout_s", 180))
         if feeding is not None:
             await asyncio.wait_for(feeding, 30)
@@ -387,7 +401,7 @@ async def drain(conn, dsn, config, directory):
             await rows(
                 conn,
                 "SELECT count(*) AS total, count(*) FILTER(WHERE state='succeeded') AS succeeded,"
-                " count(*) FILTER(WHERE attempt<>1 OR failures<>0) AS bad_attempts,"
+                " count(*) FILTER(WHERE attempt<>1 OR reason IS NOT NULL) AS bad_attempts,"
                 " count(*) FILTER(WHERE result->>'n' IS DISTINCT FROM input->>'n'"
                 " OR (result->>'bytes')::int IS DISTINCT FROM length(input->>'payload'))"
                 " AS bad_results,"
@@ -442,7 +456,7 @@ async def drain(conn, dsn, config, directory):
 
 async def consume_feed(dsn, expected, ready, metrics):
     seen, ages = set(), []
-    async with subscribe("benchmark", settings=Settings(dsn=dsn)) as feed:
+    async with Client(dsn) as client, client.subscribe("benchmark") as feed:
         clock = await feed_clock(feed.conn)
         metrics["clock"] = clock
         metrics["latency_bound"] = "upper: timestamp precedes durable commit; includes age query"
@@ -487,21 +501,19 @@ async def live_produce(dsn, config, definitions, n):
     clients = config.get("clients", 8)
     if config.get("producers", 1) > 1:
         return await producer_processes(dsn, config, n)
-    await runtime.open_pool(Settings(dsn=dsn, pool_size=clients))
     work = iter(range(n))
     payload = payload_text(config)
 
-    async def produce():
+    async def produce(client):
         for i in work:
-            await definitions[i % len(definitions)].enqueue(
+            await client.enqueue(
+                definitions[i % len(definitions)],
                 Input(n=i, payload=payload),
-                concurrency_key=f"k{i % config['keys']}" if config.get("keys") else None,
+                limit_key=f"k{i % config['keys']}" if config.get("keys") else None,
             )
 
-    try:
-        await asyncio.gather(*(produce() for _ in range(clients)))
-    finally:
-        await runtime.close_pool()
+    async with Client(settings=Settings(dsn=dsn, pool_size=clients)) as client:
+        await asyncio.gather(*(produce(client) for _ in range(clients)))
 
 
 async def producer_processes(dsn, config, n):
@@ -540,135 +552,6 @@ async def producer_processes(dsn, config, n):
                 await process.wait()
 
 
-async def enqueue(conn, dsn, config, _directory):
-    definition_ = definition(config)
-    await store.publish_task_type(conn, definition_.spec)
-    clients, batch, n = config.get("clients", 8), config.get("batch", 1), config.get("jobs", 2000)
-    timings = []
-    pool = await runtime.open_pool(Settings(dsn=dsn, pool_size=clients))
-    try:
-        await pool.resize(clients, clients)
-        await pool.wait()
-        work = iter(range(0, n, batch))
-
-        async def produce():
-            for offset in work:
-                begin = time.monotonic()
-                async with pool.connection() as c:
-                    if config.get("non_autocommit"):
-                        await c.set_autocommit(False)
-                    try:
-                        async with c.transaction():
-                            for i in range(offset, min(n, offset + batch)):
-                                await definition_.enqueue(Input(n=i), conn=c)
-                    finally:
-                        if config.get("non_autocommit"):
-                            await c.set_autocommit(True)
-                timings.append(time.monotonic() - begin)
-
-        await reset_profile(conn)
-        start = time.monotonic()
-        await asyncio.gather(*(produce() for _ in range(clients)))
-        end = time.monotonic()
-        count = await scalar(conn, "SELECT count(*) FROM fronta.tasks WHERE state='queued'")
-        assert count == n, count
-        return {
-            "start": start,
-            "end": end,
-            "elapsed_s": end - start,
-            "tasks_per_s": n / (end - start),
-            "batch_latency": percentiles(timings),
-            "correctness": {"queued": count},
-            "statements": await profile(conn),
-        }
-    finally:
-        await runtime.close_pool()
-
-
-async def claims(conn, _dsn, config, _directory):
-    await store.publish_task_type(conn, definition(config).spec)
-    shape, backlog = config.get("shape", "due"), config.get("backlog", 100000)
-    if shape == "due":
-        await seed(conn, {}, backlog)
-    elif shape == "future":
-        await seed(conn, {}, backlog, priority=10, future=True)
-    elif shape == "unrelated":
-        await seed(conn, {}, backlog, task_type="other", priority=10)
-    elif shape == "saturated":
-        await conn.execute(
-            "INSERT INTO fronta.task_types SELECT 'other', executor, input_schema,"
-            " output_schema, policy, 1, NULL, fingerprint, updated_at, false FROM fronta.task_types"
-        )
-        await seed(conn, {}, 1, state="running", task_type="other")
-        await seed(conn, {}, backlog, task_type="other", priority=10)
-    elif shape == "history":
-        await seed(conn, {}, backlog, state="succeeded", task_type="other")
-    else:
-        raise ValueError(f"unknown backlog shape: {shape}")
-    await seed(conn, {}, config.get("eligible", 200))
-    await conn.execute("VACUUM ANALYZE fronta.tasks")
-    types = ["stress", "other"] if shape == "saturated" else ["stress"]
-    candidate_params = {
-        "types": types,
-        "skip": [],
-        "skip_types": [],
-        "skip_key_types": [],
-        "skip_keys": [],
-        "count": 1,
-    }
-    async with conn.transaction():
-        plan = await scalar(
-            conn,
-            sql.SQL("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ") + store._CANDIDATE,
-            candidate_params,
-        )
-        raise psycopg.Rollback
-    timings = []
-    await reset_profile(conn)
-    start = time.monotonic()
-    for _ in range(config.get("samples", 50)):
-        begin = time.monotonic()
-        row = await store.claim(
-            conn, types=types, worker="probe", lease_s=30, deadline_s=5, count=1
-        )
-        timings.append(time.monotonic() - begin)
-        assert len(row) == 1
-        assert row[0].type == "stress"
-    end = time.monotonic()
-    return {
-        "start": start,
-        "end": end,
-        "elapsed_s": end - start,
-        "claim_latency": percentiles(timings),
-        "candidate_plan": plan,
-        "correctness": {"claimed": len(timings)},
-        "statements": await profile(conn),
-    }
-
-
-async def listing(conn, _dsn, config, _directory):
-    """Rare terminal-type history detects the read cost of removing full state/type indexes."""
-    await seed(conn, {}, 100, state="succeeded")
-    await seed(conn, {}, config.get("backlog", 1000000), state="succeeded", task_type="other")
-    await conn.execute("VACUUM ANALYZE fronta.tasks")
-    timings = []
-    await reset_profile(conn)
-    start = time.monotonic()
-    for _ in range(config.get("samples", 30)):
-        begin = time.monotonic()
-        found = await store.list_tasks(conn, TaskFilter(type="stress", state=State.SUCCEEDED))
-        timings.append(time.monotonic() - begin)
-        assert len(found) == 50
-        assert all(r.type == "stress" for r in found)
-    return {
-        "start": start,
-        "end": time.monotonic(),
-        "list_latency": percentiles(timings),
-        "correctness": {"listed_per_call": 50},
-        "statements": await profile(conn),
-    }
-
-
 async def run_case(dsn, config, directory):
     async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as conn:
         await conn.execute(
@@ -679,12 +562,7 @@ async def run_case(dsn, config, directory):
         async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as observer:
             sampling = asyncio.create_task(monitor(observer, stop, samples))
             try:
-                result = await {
-                    "drain": drain,
-                    "enqueue": enqueue,
-                    "claims": claims,
-                    "listing": listing,
-                }[config.get("mode", "drain")](conn, dsn, config, directory)
+                result = await drain(conn, dsn, config, directory)
             finally:
                 stop.set()
                 await sampling
@@ -698,14 +576,6 @@ async def run_case(dsn, config, directory):
                             f"{row['wait_event_type'] or 'CPU/other'}:{row['wait_event'] or '-'}"
                         ] += row["n"]
         result.update(active_wait_samples=dict(counts), peak_connections=peak)
-        functions = await rows(
-            conn,
-            "SELECT prosrc FROM pg_proc WHERE oid=to_regprocedure(%s)",
-            ("fronta.claim(text[],text,double precision,double precision,integer)",),
-        )
-        result["claim_function_sha256"] = (
-            hashlib.sha256(functions[0]["prosrc"].encode()).hexdigest() if functions else None
-        )
         result["indexes"] = await rows(
             conn,
             "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname='fronta' "
@@ -758,7 +628,7 @@ async def main(args):
         await admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
         try:
             async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as conn:
-                await store.init_schema(conn)
+                await Client(dsn).init()
                 # Optional profiling; absence must not block the benchmark.
                 try:
                     await conn.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
@@ -827,7 +697,6 @@ async def main(args):
                             k: result[k]
                             for k in (
                                 "tasks_per_s",
-                                "claim_latency",
                                 "active_wait_samples",
                                 "error",
                             )
@@ -851,7 +720,7 @@ async def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--matrix", type=Path, default=REPO / "benchmarks/matrix.json")
+    parser.add_argument("--matrix", type=Path, default=Path(__file__).with_name("matrix.json"))
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--label", default="working-tree")
     parser.add_argument("--cases", default=".", help="Regular expression over case names")

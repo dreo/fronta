@@ -11,10 +11,12 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
 
-from fronta import Backoff, Context, NonRetryableError, Sandbox, Worker, process_task, task
+from fronta import Context, NonRetryableError, Sandbox, Worker, process_task, task
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+
+    from fronta import Run, RunEvent
 
 
 class In(BaseModel):
@@ -54,44 +56,31 @@ async def _timed_sleep(ctx: Context[Any], inp: In) -> Out:
     return Out(n=inp.n, started=start, finished=end)
 
 
-@task("sleep", input=In, output=Out, attempt_timeout=30)
+@task("sleep", input=In, output=Out)
 async def sleep_task(ctx: Context[Any], inp: In) -> Out:
     return await _timed_sleep(ctx, inp)
 
 
-@task(
-    "limited",
-    input=In,
-    output=Out,
-    attempt_timeout=30,
-    max_concurrency=2,
-    max_concurrency_per_key=1,
-)
+@task("limited", input=In, output=Out, limit="service")
 async def limited_task(ctx: Context[Any], inp: In) -> Out:
     return await _timed_sleep(ctx, inp)
 
 
-@task("fail", input=In, max_attempts=3, backoff=Backoff(0.2, 2.0, 1.0), attempt_timeout=30)
+@task("fail", input=In)
 async def fail_task(ctx: Context[Any], inp: In) -> None:
     del ctx
     msg = f"failing on purpose ({inp.n})"
     raise RuntimeError(msg)
 
 
-@task("final", input=In, attempt_timeout=30)
+@task("final", input=In)
 async def final_task(ctx: Context[Any], inp: In) -> None:
     del ctx, inp
     msg = "do not retry"
     raise NonRetryableError(msg)
 
 
-@task("timeout", input=In, max_attempts=2, backoff=Backoff(0.1, 2.0, 0.5), attempt_timeout=1)
-async def timeout_task(ctx: Context[Any], inp: In) -> None:
-    del ctx, inp
-    await asyncio.sleep(60)
-
-
-@task("stubborn", input=In, attempt_timeout=1, max_attempts=1)
+@task("stubborn", input=In)
 async def stubborn_task(ctx: Context[Any], inp: In) -> None:
     """Ignores cancellation forever (the fatal path)."""
     del ctx, inp
@@ -100,62 +89,82 @@ async def stubborn_task(ctx: Context[Any], inp: In) -> None:
             await asyncio.sleep(3600)
 
 
-@task("blocker", input=In, attempt_timeout=30, max_attempts=1)
+@task("blocker", input=In)
 async def blocker_task(ctx: Context[Any], inp: In) -> None:
     """Blocks the event loop (the watchdog path)."""
     del ctx, inp
     time.sleep(3600)
 
 
-@task("progress", input=In, attempt_timeout=30)
+@task("progress", input=In)
 async def progress_task(ctx: Context[Any], inp: In) -> dict[str, Any]:
     await ctx.progress({"step": 1})
     await ctx.progress({"step": 2, "n": inp.n})
     return {"done": True}
 
 
-@task("fanout", input=In, attempt_timeout=30, backoff=Backoff(0.1, 2.0, 0.5))
+@task("fanout", input=In)
 async def fanout_task(ctx: Context[Any], inp: In) -> int:
     """Enqueues a child, then fails its first attempt: the child must exist anyway."""
-    await ctx.enqueue(sleep_task, In(n=inp.n + 1, sleep_s=2.0), key=f"child-of-{ctx.task_id}")
+    await ctx.client.enqueue(
+        sleep_task, In(n=inp.n + 1, sleep_s=2.0), key=f"child-of-{ctx.task_id}"
+    )
     if ctx.attempt == 1:
         msg = "parent fails after enqueueing"
         raise RuntimeError(msg)
     return ctx.attempt
 
 
-@task("state", input=In, attempt_timeout=30)
+@task("state", input=In)
 async def state_task(ctx: Context[dict[str, Any]], inp: In) -> dict[str, Any]:
     del inp
     ctx.log.info("using lifespan state")
     return {"resource": ctx.state["resource"], "cancelled": ctx.cancelled.is_set()}
 
 
-@task("timed", input=When, attempt_timeout=30)
+@task("timed", input=When)
 async def timed_task(ctx: Context[Any], inp: When) -> str:
     del ctx
     return inp.at.isoformat()
 
 
 echo_proc = process_task("echo_proc", ["/bin/sh", "-c", "cat; echo; env | sort; pwd"], input=In)
-sleep_proc = process_task(
-    "sleep_proc",
-    ["/bin/sh", "-c", "sleep 60"],
-    input=In,
-    attempt_timeout=1,
-    max_attempts=1,
-)
+sleep_proc = process_task("sleep_proc", ["/bin/sh", "-c", "sleep 60"], input=In)
 hostile_proc = process_task(
     "hostile_proc",
     ["/bin/sh", "-c", "trap '' TERM; setsid sleep 600 & sleep 600"],
     input=In,
-    attempt_timeout=1,
-    max_attempts=1,
     sandbox=Sandbox(max_pids=20),
 )
-long_proc = process_task(
-    "long_proc", ["/bin/sh", "-c", "sleep 600"], input=In, attempt_timeout=600, max_attempts=2
+long_proc = process_task("long_proc", ["/bin/sh", "-c", "sleep 600"], input=In)
+
+
+class Program(BaseModel):
+    code: str
+
+
+limited_program = process_task(
+    "limited_program",
+    ["/usr/bin/python3", "-c", "import json, sys; exec(json.load(sys.stdin)['code'])"],
+    input=Program,
+    sandbox=Sandbox(memory=128 << 20, max_pids=20, cpu_seconds=2),
 )
+
+
+class Ledger:
+    """A workflow that writes each event into a table of the application."""
+
+    def __init__(self, *, pause_s: float = 0.0, errors: int = 0) -> None:
+        self.pause_s, self.errors = pause_s, errors  # both after the write
+
+    async def on_events(self, run: Run, events: list[RunEvent]) -> None:
+        for event in events:
+            await run.conn.execute("INSERT INTO ledger VALUES (%s, %s)", (run.id, event.id))
+        run.state["seen"] = run.state.get("seen", 0) + len(events)
+        await asyncio.sleep(self.pause_s)
+        if self.errors:
+            self.errors -= 1
+            raise RuntimeError("after the write")
 
 
 @contextlib.asynccontextmanager

@@ -9,14 +9,13 @@ import contextlib
 import sys
 import threading
 
-import psycopg
 import pytest
 
-from fronta import State, Worker, sandbox, store, task
+from fronta import Client, Reason, State, Worker, task
 from fronta import worker as worker_module
 from fronta.model import NewTask
 from fronta.worker import EXIT_LOOP_FAILED
-from tests.conftest import leftover_sandboxes, wait_until
+from tests.conftest import handler_runs, own_sandboxes, wait_until
 from tests.workers import In, long_proc, sleep_task
 
 requires_linux = pytest.mark.skipif(
@@ -27,16 +26,6 @@ WORKER_TASKS = ("attempt-", "renewals", "run-", "stop-", "tick", "listener", "re
 
 def live_worker_tasks() -> list[str]:
     return [t.get_name() for t in asyncio.all_tasks() if t.get_name().startswith(WORKER_TASKS)]
-
-
-async def _row(conn, task_id):
-    row = await store.get_task(conn, task_id)
-    assert row is not None
-    return row
-
-
-async def _state(conn, task_id, state):
-    return (await _row(conn, task_id)).state is state
 
 
 async def _threads_back_to(count):
@@ -56,33 +45,30 @@ async def _cancelled(run: asyncio.Task[int], timeout: float) -> None:
     assert run.cancelled()
 
 
-@pytest.mark.usefixtures("sdk")
-async def test_cancelling_run_settles_a_running_attempt_before_the_pools_close(conn, settings):
+async def test_cancelling_run_settles_a_running_attempt_before_the_client_closes(client, settings):
     threads = threading.active_count()
-    worker = Worker([sleep_task], settings=settings)
+    worker = Worker(Client(settings=settings), [sleep_task])
     run = await _started(worker)
-    task_id = await sleep_task.enqueue(In(sleep_s=60))
-    await wait_until(lambda: _state(conn, task_id, State.RUNNING))
+    task_id = await client.enqueue(sleep_task, In(sleep_s=60), retries=1)
+    await wait_until(lambda: handler_runs(worker, task_id))
     await _cancelled(run, timeout=30)
-    row = await _row(conn, task_id)
-    assert row.state is State.QUEUED  # released through the shutdown protocol, without a charge
-    assert row.failures == 0
-    assert row.token is None
+    row = await client.get_task(task_id)
+    assert (row.state, row.reason) == (State.QUEUED, Reason.SHUTDOWN)  # through the protocol
     assert worker.attempts == {}
     assert live_worker_tasks() == []
-    assert worker._pool is None
+    with pytest.raises(RuntimeError, match="not open"):
+        await worker.client.stats()
     await wait_until(lambda: _threads_back_to(threads), timeout=5)
 
 
-@pytest.mark.usefixtures("sdk")
-async def test_cancelling_run_during_a_blocked_claim_leaves_nothing_behind(settings, monkeypatch):
+async def test_cancelling_run_during_a_blocked_claim_leaves_nothing_behind(client, monkeypatch):
     gate = asyncio.Event()
 
     async def blocked(*_args, **_kwargs):
         await gate.wait()
 
-    monkeypatch.setattr(store, "claim", blocked)
-    worker = Worker([sleep_task], settings=settings)
+    monkeypatch.setattr(client.store, "claim", blocked)
+    worker = Worker(client, [sleep_task])
     run = await _started(worker)
     await asyncio.sleep(0.3)
     await _cancelled(run, timeout=30)
@@ -90,42 +76,38 @@ async def test_cancelling_run_during_a_blocked_claim_leaves_nothing_behind(setti
     assert worker.attempts == {}
 
 
-@pytest.mark.usefixtures("sdk")
-async def test_cancelling_run_abandons_a_transition_stuck_on_an_outage(
-    conn, settings, monkeypatch, caplog
-):
+async def test_cancelling_run_abandons_a_transition_stuck_on_an_outage(client, monkeypatch, caplog):
     async def down(*_args, **_kwargs):
         msg = "simulated outage"
-        raise psycopg.OperationalError(msg)
+        raise client.store.TEMPORARY_ERRORS[0](msg)
 
-    monkeypatch.setattr(store, "complete", down)
+    monkeypatch.setattr(client.store, "complete", down)
     monkeypatch.setattr(worker_module, "_TRANSITION_RETRY_S", 0.1)
     monkeypatch.setattr(worker_module, "_TRANSITION_RETRY_MAX_S", 0.1)
-    worker = Worker([sleep_task], settings=settings)
+    worker = Worker(client, [sleep_task])
     run = await _started(worker)
-    task_id = await sleep_task.enqueue(In(sleep_s=0.2))
-    await wait_until(lambda: _state(conn, task_id, State.RUNNING))
+    task_id = await client.enqueue(sleep_task, In(sleep_s=0.2))
+    await wait_until(lambda: handler_runs(worker, task_id))
     await asyncio.sleep(1.0)  # the attempt is retrying its final write
     with caplog.at_level("ERROR", logger="fronta.worker"):
         await _cancelled(run, timeout=60)
-    assert (await _row(conn, task_id)).state is State.RUNNING  # explicitly left to the reaper
-    assert any("abandoned unsettled attempt" in r.message for r in caplog.records)
+    assert (await client.get_task(task_id)).state is State.RUNNING  # explicitly left to the reaper
+    assert any("did not confirm" in r.message for r in caplog.records)
     assert live_worker_tasks() == []
 
 
-@pytest.mark.usefixtures("sdk")
-async def test_a_repeated_cancellation_still_ends_every_task(conn, settings, monkeypatch):
+async def test_a_repeated_cancellation_still_ends_every_task(client, monkeypatch):
     async def down(*_args, **_kwargs):
         msg = "simulated outage"
-        raise psycopg.OperationalError(msg)
+        raise client.store.TEMPORARY_ERRORS[0](msg)
 
-    monkeypatch.setattr(store, "complete", down)
+    monkeypatch.setattr(client.store, "complete", down)
     monkeypatch.setattr(worker_module, "_TRANSITION_RETRY_S", 0.1)
     monkeypatch.setattr(worker_module, "_TRANSITION_RETRY_MAX_S", 0.1)
-    worker = Worker([sleep_task], settings=settings)
+    worker = Worker(client, [sleep_task])
     run = await _started(worker)
-    task_id = await sleep_task.enqueue(In(sleep_s=60))
-    await wait_until(lambda: _state(conn, task_id, State.RUNNING))
+    task_id = await client.enqueue(sleep_task, In(sleep_s=60), retries=1)
+    await wait_until(lambda: handler_runs(worker, task_id))
     run.cancel()
     await asyncio.sleep(0.5)  # the first cancellation is settling (the release keeps failing)
     run.cancel()  # the second one cuts the settlement short
@@ -134,11 +116,10 @@ async def test_a_repeated_cancellation_still_ends_every_task(conn, settings, mon
     assert run.cancelled()
     assert live_worker_tasks() == []
     assert worker.attempts == {}
-    assert (await _row(conn, task_id)).state is State.RUNNING  # left to the reaper
+    assert (await client.get_task(task_id)).state is State.RUNNING  # left to the reaper
 
 
-@pytest.mark.usefixtures("sdk")
-async def test_repeated_cancellation_awaits_the_handlers_async_cleanup(settings):
+async def test_repeated_cancellation_awaits_the_handlers_async_cleanup(client, settings):
     started, cleaning, finish, cleaned = (asyncio.Event() for _ in range(4))
 
     @task("async_cleanup", input=In)
@@ -156,11 +137,11 @@ async def test_repeated_cancellation_awaits_the_handlers_async_cleanup(settings)
     async def lifespan(worker):
         yield None
         assert cleaned.is_set()
-        assert worker._pool is not None
+        await worker.client.stats()  # still open
 
-    worker = Worker([handler], settings=settings, lifespan=lifespan)
+    worker = Worker(Client(settings=settings), [handler], lifespan=lifespan)
     run = await _started(worker)
-    await handler.enqueue(In())
+    await client.enqueue(handler, In())
     await asyncio.wait_for(started.wait(), 5)
     run.cancel()
     await asyncio.wait_for(cleaning.wait(), 5)
@@ -168,21 +149,19 @@ async def test_repeated_cancellation_awaits_the_handlers_async_cleanup(settings)
     await asyncio.sleep(0.05)
     run.cancel()  # cancellation must not interrupt the final ownership cleanup either
     assert not run.done()
-    assert worker._pool is not None
+    await worker.client.stats()  # still open
     finish.set()
     await asyncio.wait({run}, timeout=10)
     assert run.cancelled()
     assert cleaned.is_set()
     assert live_worker_tasks() == []
     assert not worker.attempts
-    assert worker._pool is None
+    with pytest.raises(RuntimeError, match="not open"):
+        await worker.client.stats()
 
 
-@pytest.mark.usefixtures("sdk")
-async def test_a_failed_background_loop_shuts_the_worker_down_in_order(
-    conn, settings, monkeypatch, caplog
-):
-    original = store.reap
+async def test_a_failed_background_loop_shuts_the_worker_down_in_order(client, monkeypatch, caplog):
+    original = client.store.reap
     fail_now = asyncio.Event()
 
     async def reap(conn_, limit=100):
@@ -191,37 +170,35 @@ async def test_a_failed_background_loop_shuts_the_worker_down_in_order(
         msg = "simulated reaper bug"
         raise RuntimeError(msg)
 
-    monkeypatch.setattr(store, "reap", reap)
-    worker = Worker([sleep_task], settings=settings)
+    monkeypatch.setattr(client.store, "reap", reap)
+    worker = Worker(client, [sleep_task])
     run = await _started(worker)
-    task_id = await sleep_task.enqueue(In(sleep_s=60))
-    await wait_until(lambda: _state(conn, task_id, State.RUNNING))
+    task_id = await client.enqueue(sleep_task, In(sleep_s=60), retries=1)
+    await wait_until(lambda: handler_runs(worker, task_id))
     with caplog.at_level("CRITICAL", logger="fronta.worker"):
         fail_now.set()
         exit_code = await asyncio.wait_for(run, 30)
     assert exit_code == EXIT_LOOP_FAILED
     assert any("background loop reaper died" in r.message for r in caplog.records)
-    row = await _row(conn, task_id)
-    assert row.state is State.QUEUED  # the graceful shutdown released it
-    assert row.failures == 0
+    row = await client.get_task(task_id)
+    assert (row.state, row.reason) == (State.QUEUED, Reason.SHUTDOWN)
     assert live_worker_tasks() == []
 
 
 @requires_linux
-async def test_cancelling_run_kills_a_running_sandbox_and_releases_its_row(conn, settings):
-    worker = Worker([long_proc], settings=settings)
+async def test_cancelling_run_kills_a_running_sandbox_and_ends_its_attempt(client, conn):
+    worker = Worker(client, [long_proc])
     run = await _started(worker)
-    task_id = await store.enqueue(conn, NewTask("long_proc", "{}", long_proc.policy))
-    await wait_until(lambda: _state(conn, task_id, State.RUNNING))
+    task_id = await client.store.enqueue(conn, NewTask("long_proc", "{}", retries=1))
+    await wait_until(lambda: handler_runs(worker, task_id))
     await wait_until(lambda: _marked(task_id), timeout=10)
     await _cancelled(run, timeout=60)
-    row = await _row(conn, task_id)
-    assert row.state is State.QUEUED
-    assert row.failures == 0
-    assert sandbox.find_marked("FRONTA_TASK_ID", str(task_id)) == []
-    assert leftover_sandboxes() == []
+    row = await client.get_task(task_id)
+    assert (row.state, row.reason) == (State.QUEUED, Reason.SHUTDOWN)
+    assert own_sandboxes(task_id) == []
+    assert own_sandboxes() == []
     assert live_worker_tasks() == []
 
 
 async def _marked(task_id):
-    return bool(sandbox.find_marked("FRONTA_TASK_ID", str(task_id)))
+    return bool(own_sandboxes(task_id))

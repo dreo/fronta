@@ -6,35 +6,108 @@ All notable changes to Fronta are documented here. The format follows
 contracts. Backward compatibility with older Fronta releases or schemas is not supported;
 follow each release's database initialization instructions.
 
-## [Unreleased]
+## [0.7.0] - 2026-12-22
 
-Run `fronta db init` after stopping all older workers, consumers and servers: the schema version
-is now 2 and older workers cannot claim from it.
+**This version needs a new, empty database. There is no upgrade path**, and the old API is gone: an application must
+change its calls ([tables below](#removed-or-renamed)). Let the old workers empty the queue, stop all old programs,
+take a new database or drop the schema `fronta` with all its tasks, run `fronta db init`, and start the new programs.
 
-### Fixed
+### Added
 
-- A worker that lost a lease and claimed the same task again no longer loses track of the new
-  attempt when the old one ends. Before, the new attempt was not renewed or counted: its lease
-  expired, its outcome was rejected, and the retries of the task could be used up the same way.
-- `enqueue(..., conn=conn)` works on connections with any row factory. With `dict_row` in
-  autocommit mode, and with `namedtuple_row` in a transaction, it stored the task and then raised
-  an error, so a retry stored it twice.
-- A result that PostgreSQL refuses fails only its own task (`ResultSerializationError`, no retry).
-  Before, every outcome in the same completion batch was lost and charged as an expired lease.
-- A claim no longer locks queued rows of published types that its worker does not accept. Such
-  locks could make the queue look empty to the workers of those types until their next poll.
-- Workers, servers and subscriptions refuse a database whose schema version differs from their
-  release, older or newer. A 0.5.0 database passed the 0.6 check and failed later.
+- **Workflows.** A class of yours decides what comes after each task. `client.run(workflow, id)` opens a run with a
+  small state; `on_events` gets its finished tasks and can add tasks, retry or cancel. State, tasks and your own SQL
+  commit together. `decide_start` can delay or stop each start. [Rules](REFERENCE.md#workflow-runs).
+- **SQLite.** `sqlite:///app.db` for small applications on one machine, also with several worker processes;
+  `sqlite://` for tests. `Worker.run(until_idle=True)` ends when the work is done. [Rules](REFERENCE.md#sqlite),
+  [tests](REFERENCE.md#test-your-application).
+- **Limits in the database.** A task type names a limit; `client.set_limit` or `fronta limit set` gives its numbers,
+  also while tasks wait: starts per second (new), tasks at once, and tasks at once for each `limit_key`. Several
+  types can share one. Many waiting tasks of one key do not slow down the others. [Rules](REFERENCE.md#limits).
+- **Schedules.** `client.set_schedule("clean", "0 3 * * *", clean, Clean(days=30), timezone="Europe/Prague")` starts a
+  task at the times of a cron expression, one at a time. A deployment repeats the call; a changed time counts at
+  once. `jitter=` spreads the starts, `remove_schedule` ends it. No other process is necessary. [Rules](REFERENCE.md#schedules).
+- **Pauses by tag.** `client.pause(tag="external")` or `fronta pause --tag external` stops all types with this tag.
+- **One transaction without a connection of your own:** `client.transaction()`. `batch.enqueue()` and `batch.run()`
+  do the same in a feed. `enqueue_many()` adds many tasks in one commit.
+- **The sandbox opens single hosts:** `Sandbox(network=["api.example.com:443"])`. Memory, CPU time and processes
+  have limits without any setting, for the whole sandbox if the worker has its own cgroup. `max_seconds` replaces the
+  attempt timeout. The error says what was refused or stopped. [Rules](REFERENCE.md#sandboxed-processes).
+- **Machines for agents (experimental).** `fronta.machines` gives each chat a small Linux computer whose files stay:
+  virtual machines at Cloudflare, or Docker. Process tasks with `bwrap` stay beside it, for single programs.
+  [Which one to take](README.md#three-ways-to-run-work), [rules](REFERENCE.md#machines-for-agents).
+- **You can see why.** `reason` says how the last attempt ended, `waiting` why a task does not start. The dashboard
+  first says if the system is healthy, and if not, what blocks; it also shows runs, limits and pauses. REST and
+  MCP have the same, and the terminal has `fronta stats`, `task`, `run`, `limit`, `pause` and `resume`.
+- `list_tasks`, `cancel`, `limits`, `list_runs` and `cancel_run` in Python.
+- The extras `fronta[mcp]`, `fronta[dashboard]`, `fronta[cloudflare]` and `fronta[bubblewrap]`. [What each one is
+  for](REFERENCE.md#server).
 
 ### Changed
 
-- `fronta db init` refuses a database that belongs to a newer release, and drops the claim
-  functions of earlier releases.
+- **A task starts once, if neither the call nor the definition says something else.** `retries=` replaces
+  `max_attempts` (it was 3): `@task(retries=2)` for all calls, or `enqueue(..., retries=2)` for one. A lost worker now
+  also uses a start. A shutdown still uses none: the task goes back to the queue at once, also without retries, so a
+  task that each deploy stops starts again at each deploy without end. `requeue` permits exactly one more.
+- **The tasks of a dead worker come back after at most 20 s**, not 50: the lease is 15 s (`FRONTA_LEASE_S`), and
+  workers look every 3 s. A handler that blocks the event loop for more than 15 s now ends its worker.
+- A worker starts scheduled tasks, retries and the tasks of a rate exactly on time, in place of one look per second.
+- `client.bind(conn)` does not slow down your commits any more: the wake-up comes from a connection of the client,
+  which must be open.
+- A worker that is stopped while its database is gone ends soon after the grace period, with status 72, and names
+  the tasks whose end it could not store. Before, it waited for ever. This needs psycopg 3.3.9, now the minimum.
+- `fronta[server]` has no `/mcp`; install `fronta[mcp]`. The server has no pages about its API any more (they loaded
+  scripts of other hosts); `/api/v1/openapi.json` describes it. A token with spaces is refused at the start.
+- REST and MCP refuse fields and parameters that they do not know, and numbers like `1_0` or `true`. `run_at` must be
+  ISO 8601 text.
+- Workers, the server and feeds refuse a database of any other release.
+- `import fronta` is faster. The formats `iri` and `iri-reference` need the package `rfc3987-syntax`.
+- The program `prlimit` is not necessary any more. `application_name` of the connections has
+  [new values](REFERENCE.md#postgresql-configuration).
 
-### Removed
+### Removed or renamed
 
-- `fronta db init --prune` and versioned claim functions (`claim_v1` is now `claim`): they served
-  mixed-version operation, which is not supported.
+| Before | Now |
+|---|---|
+| `configure(settings)`, `open_pool()`, `close_pool()` | `Client(dsn, settings=...)`, `async with client:` |
+| `await task.enqueue(input)` | `await client.enqueue(task, input)` |
+| `await task.enqueue(input, conn=conn)` | `await client.bind(conn).enqueue(task, input)` |
+| `await task.enqueue(input, conn=batch.conn)` | `await batch.enqueue(task, input)` |
+| `await ctx.enqueue(task, input)` | `await ctx.client.enqueue(task, input)` |
+| `get_task`, `requeue`, `stats`, `subscribe`, `unsubscribe` | methods of the client; `stats()` returns an object |
+| `pause(name)`, `resume(name)` | `client.pause(task=name)`, `client.resume(task=name)` |
+| `Worker(tasks, settings=...)`, `create_app(settings)` | `Worker(client, tasks)`, `create_app(client)` |
+| `@task(max_attempts=3)`, the default | `@task(retries=2)` or `client.enqueue(..., retries=2)`; the default is 0 |
+| `@task(attempt_timeout=...)`, `Policy` | `@task(timeout_s=...)`, or `FRONTA_ATTEMPT_TIMEOUT_S` of the worker for all |
+| `@task(backoff=...)`, `Backoff` | `FRONTA_BACKOFF_S` of the worker |
+| `@task(max_concurrency=4, max_concurrency_per_key=2)` | `@task(limit="name")` and `set_limit("name", running=4, running_per_key=2)` |
+| `concurrency_key=` | `limit_key=` |
+| `failures`; the errors `AttemptTimeout` and `LeaseExpired` | `attempt`; the reasons `timeout` and `worker_lost` |
+| `policy` of a task type in REST and MCP | `tags`, `limit_name` and `retries` |
+| `POST /api/v1/task-types/{type}/pause`, `/resume` | `POST /api/v1/pause`, `/resume` with `{task}` or `{tag}` |
+| `Sandbox(memory_bytes=, cpu_time_s=, tmpfs_bytes=, max_output_bytes=, ro_binds=)` | `Sandbox(memory=, cpu_seconds=, disk=, max_output=, files=)` |
+| `FRONTA_POLL_INTERVAL_S`, `fronta db init --prune` | not necessary |
+| `Executor`, `InputValidationError`, `ResultSerializationError`, `TaskTypeRow` in `fronta` | not necessary: no public call gives, takes or raises them |
+
+### Fixed
+
+- **Sandbox:** a program without a network could reach the hypervisor and services of the host through `AF_VSOCK`, read
+  keys of the worker from the kernel keyring and its `PATH`, and fill half of the memory of the host. Each user of the
+  host could read `Sandbox.env` in the process list.
+- **Tasks that lost an attempt, or ran twice, without their own fault:** after a database outage longer than the
+  lease, after a slow claim, beside a row that another transaction had locked, beside a result that PostgreSQL
+  refused, or after a handler had blocked the event loop. Now each of these costs at most the task itself, and a
+  handler stops before its lease ends, not after.
+- **Connections:** one that fell silent could hang a worker or a client for ever. After an outage, the next try could
+  take minutes; against a server that closed each connection at once, the tries used up all local ports.
+- `batch.ack()` deleted only the events that were still in `batch.events`. Events that your code took out of the list
+  came again.
+- An enqueue on your own connection with another row factory stored the task and then raised, so a repetition stored
+  it twice.
+- The server answered 500 while the database was slow or gone; now it is 503 with `Retry-After`. After a restart of the
+  database, the pool replaces all closed connections at once.
+- Another page could show the dashboard in a frame. Errors in the settings, a wrong address of the database and
+  `repr(Settings())` could print the password of the database.
+- A `run_at` outside of the years 1 to 9999 broke each list that contained the task.
 
 ## [0.6.1] - 2026-11-13
 

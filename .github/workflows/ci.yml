@@ -25,6 +25,7 @@ defaults:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 60  # a hanging test ends the job; GitHub waits for 6 hours
     strategy:
       fail-fast: false
       matrix:
@@ -68,7 +69,7 @@ jobs:
           python-version: ${{ matrix.python }}
       # The sandbox tests run real bubblewrap sandboxes; the runner allows unprivileged user
       # namespaces once the AppArmor restriction is lifted for this session.
-      - run: sudo apt-get update && sudo apt-get install -y bubblewrap util-linux
+      - run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       # The committed lock must match pyproject.toml (it is a highest-resolution lock, so the
       # check runs in that mode on every leg); `highest` installs exactly the lock.
@@ -101,8 +102,8 @@ jobs:
       # Failing tests as annotations: visible on the run page and through the API.
       - if: failure()
         run: grep -E "^(FAILED|ERROR) " gate.log | sed 's/^/::error::/' || true
-      # The artifacts a user installs: the wheel base (SDK + worker) and with the server extra,
-      # and the sdist.
+      # The artifacts a user installs: the wheel base (SDK + worker) and with each extra of the
+      # server, and the sdist.
       - run: uv build --no-sources
       - run: uvx twine check dist/*
         env:
@@ -110,14 +111,20 @@ jobs:
       - run: |
           uv venv --python ${{ matrix.python }} /tmp/base && uv pip install --python /tmp/base/bin/python dist/*.whl
           /tmp/base/bin/fronta --version && /tmp/base/bin/python -c "import fronta, sys; assert not any(m.startswith(('fastapi', 'mcp', 'uvicorn')) for m in sys.modules)"
-          uv venv --python ${{ matrix.python }} /tmp/server && uv pip install --python /tmp/server/bin/python "$(ls dist/*.whl)[server]"
-          /tmp/server/bin/fronta server --help && /tmp/server/bin/python -c "from fronta import Settings; from fronta.server import create_app; create_app(Settings(dsn='postgresql://x', server_token='x'))"
+          (/tmp/base/bin/fronta server 2>&1 || true) | grep -F "pip install 'fronta[server]'"
+          for extra in server dashboard mcp; do
+            uv venv --python ${{ matrix.python }} /tmp/$extra && uv pip install --python /tmp/$extra/bin/python "$(ls dist/*.whl)[$extra]"
+            /tmp/$extra/bin/fronta server --help && /tmp/$extra/bin/python -c "from fronta import Client, Settings; from fronta.server import create_app; create_app(Client(settings=Settings(dsn='postgresql://x', server_token='x')))"
+          done
+          /tmp/server/bin/python -c "from importlib.util import find_spec; assert find_spec('mcp') is None"
+          /tmp/mcp/bin/python -c "import fronta.server.mcp"
           uv venv --python ${{ matrix.python }} /tmp/sdist && uv pip install --python /tmp/sdist/bin/python dist/*.tar.gz
           /tmp/sdist/bin/fronta --version
 
   macos:
     name: macOS / Python 3.13
     runs-on: macos-latest
+    timeout-minutes: 60
     env:
       FRONTA_TEST_DSN: postgresql://fronta@127.0.0.1:5439/fronta
     steps:
@@ -150,5 +157,10 @@ jobs:
       - run: |
           uv venv --python 3.13 /tmp/base && uv pip install --python /tmp/base/bin/python dist/*.whl
           /tmp/base/bin/fronta --version && /tmp/base/bin/python -c "import fronta, sys; assert sys.platform == 'darwin'; assert not any(m.startswith(('fastapi', 'mcp', 'uvicorn')) for m in sys.modules)"
-          uv venv --python 3.13 /tmp/server && uv pip install --python /tmp/server/bin/python "$(ls dist/*.whl)[server]"
-          /tmp/server/bin/fronta server --help && /tmp/server/bin/python -c "from fronta import Settings; from fronta.server import create_app; create_app(Settings(dsn='postgresql://x', server_token='x'))"
+          (/tmp/base/bin/fronta server 2>&1 || true) | grep -F "pip install 'fronta[server]'"
+          for extra in server dashboard mcp; do
+            uv venv --python 3.13 /tmp/$extra && uv pip install --python /tmp/$extra/bin/python "$(ls dist/*.whl)[$extra]"
+            /tmp/$extra/bin/fronta server --help && /tmp/$extra/bin/python -c "from fronta import Client, Settings; from fronta.server import create_app; create_app(Client(settings=Settings(dsn='postgresql://x', server_token='x')))"
+          done
+          /tmp/server/bin/python -c "from importlib.util import find_spec; assert find_spec('mcp') is None"
+          /tmp/mcp/bin/python -c "import fronta.server.mcp"

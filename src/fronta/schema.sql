@@ -1,5 +1,5 @@
--- Fronta V1 schema. Idempotent: every statement is IF NOT EXISTS (or a no-op on rerun). Applied
--- by `fronta db init`.
+-- Fronta schema. Idempotent: every statement is IF NOT EXISTS (or a no-op on rerun). Applied by
+-- `fronta db init`. There is no migration from another version.
 
 CREATE SCHEMA IF NOT EXISTS fronta;
 
@@ -9,7 +9,8 @@ DECLARE existing text;
 BEGIN
     SELECT string_agg(format('%I.%I', n.nspname, c.relname), ', ' ORDER BY c.oid) INTO existing
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = 'fronta' AND c.relname IN ('meta', 'task_types', 'tasks', 'subscriptions', 'events')
+    WHERE n.nspname = 'fronta' AND c.relname IN ('meta', 'limits', 'pauses', 'task_types', 'tasks', 'runs', 'run_events',
+          'pending_cancels', 'subscriptions', 'events')
       AND c.relkind = 'r';
     IF existing IS NULL THEN RETURN; END IF;
     LOOP
@@ -23,89 +24,176 @@ BEGIN
 END;
 $fronta$;
 
--- Never run this release's DDL over the schema of a newer one. This comes after the locks: a read of
--- `meta` before them would hold a lock that defeats every concurrent init.
+-- The schema of another release stays untouched. This comes after the locks: a read of `meta` before
+-- them would hold a lock that defeats every concurrent init.
 DO $fronta$
-DECLARE installed integer;
+DECLARE installed integer := 0;
 BEGIN
-    IF to_regclass('fronta.meta') IS NULL THEN RETURN; END IF;
-    SELECT value::integer INTO installed FROM fronta.meta WHERE key = 'schema_version';
-    IF installed > {version} THEN
-        RAISE EXCEPTION 'Fronta schema version % is newer than version {version} of this release; '
-            'install the Fronta release that matches the database', installed
-            USING ERRCODE = 'object_not_in_prerequisite_state';
+    IF to_regclass('fronta.tasks') IS NULL THEN RETURN; END IF;
+    IF to_regclass('fronta.meta') IS NOT NULL THEN
+        SELECT value::integer INTO installed FROM fronta.meta WHERE key = 'schema_version';
+    END IF;
+    IF installed IS DISTINCT FROM {version} THEN
+        RAISE EXCEPTION 'the database has Fronta schema version %, this release needs version {version}; '
+            '{advice}', coalesce(installed, 0) USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
 END;
 $fronta$;
 
 CREATE TABLE IF NOT EXISTS fronta.meta (key text PRIMARY KEY, value text NOT NULL);
 
-CREATE TABLE IF NOT EXISTS fronta.task_types (
-    name                    text PRIMARY KEY CHECK (octet_length(name) BETWEEN 1 AND 255),
-    executor                text NOT NULL CHECK (executor IN ('asyncio', 'process')),
-    input_schema            jsonb NOT NULL,
-    output_schema           jsonb,                                           -- NULL = any JSON value
-    policy                  jsonb NOT NULL,                                  -- snapshot source for enqueue
-    max_concurrency         integer CHECK (max_concurrency > 0),             -- authoritative limits,
-    max_concurrency_per_key integer CHECK (max_concurrency_per_key > 0),     -- enforced by the claim
-    fingerprint             text NOT NULL,
-    updated_at              timestamptz NOT NULL DEFAULT now()
+CREATE TABLE IF NOT EXISTS fronta.limits (
+    name            text PRIMARY KEY CHECK (octet_length(name) BETWEEN 1 AND 255),
+    rate            double precision CHECK (rate > 0),                       -- starts in `per_s` seconds
+    per_s           double precision NOT NULL CHECK (per_s > 0),
+    burst           integer CHECK (burst >= 1),                              -- set if `rate` is set
+    running         integer CHECK (running >= 1),                            -- tasks at once
+    running_per_key integer CHECK (running_per_key >= 1),                    -- tasks at once for each limit_key
+    empty_at        timestamptz NOT NULL DEFAULT '-infinity',                -- the bucket of `rate` was empty then
+    updated_at      timestamptz NOT NULL DEFAULT now()
+) WITH (fillfactor = 50);
+
+CREATE TABLE IF NOT EXISTS fronta.pauses (
+    kind       text NOT NULL CHECK (kind IN ('task', 'tag')),
+    name       text NOT NULL CHECK (octet_length(name) BETWEEN 1 AND 255),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (kind, name)
 );
+
+CREATE TABLE IF NOT EXISTS fronta.task_types (
+    name          text PRIMARY KEY CHECK (octet_length(name) BETWEEN 1 AND 255),
+    executor      text NOT NULL CHECK (executor IN ('asyncio', 'process')),
+    input_schema  jsonb NOT NULL,
+    output_schema jsonb,                                                     -- NULL = any JSON value
+    tags          text[] NOT NULL,
+    limit_name    text,                                                      -- its row in `limits` can be missing
+    retries       integer NOT NULL,                                          -- if an enqueue by name gives none
+    paused        boolean NOT NULL,                                          -- derived from `pauses`
+    fingerprint   text NOT NULL,
+    updated_at    timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS task_types_limit_idx ON fronta.task_types (limit_name) WHERE limit_name IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS fronta.tasks (
     id                  bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     type                text NOT NULL CHECK (octet_length(type) BETWEEN 1 AND 255),
     state               text NOT NULL CHECK (state IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')),
+    reason              text,                                                -- why the last attempt stopped
     priority            integer NOT NULL DEFAULT 0,
     key                 text CHECK (octet_length(key) BETWEEN 1 AND 1024),
-    concurrency_key     text CHECK (octet_length(concurrency_key) BETWEEN 1 AND 1024),
+    limit_key           text CHECK (octet_length(limit_key) BETWEEN 1 AND 1024),
     input               jsonb NOT NULL,
     result              jsonb,
     error               jsonb,
     progress            jsonb,
-    attempt             integer NOT NULL DEFAULT 0,                          -- claims so far
-    failures            integer NOT NULL DEFAULT 0,                          -- attempts that ended failed
-    max_attempts        integer NOT NULL CHECK (max_attempts >= 1),          -- policy snapshot
-    attempt_timeout_s   double precision NOT NULL CHECK (attempt_timeout_s > 0 AND attempt_timeout_s <= 2592000),
-    backoff_base_s      double precision NOT NULL CHECK (backoff_base_s >= 0 AND backoff_base_s <= backoff_cap_s),
-    backoff_factor      double precision NOT NULL CHECK (backoff_factor BETWEEN 1 AND 10),
-    backoff_cap_s       double precision NOT NULL CHECK (backoff_cap_s >= 0 AND backoff_cap_s <= 2592000),
-    token               uuid,                                                -- execution token while running
+    metadata            jsonb,
+    attempt             integer NOT NULL DEFAULT 0,                          -- starts so far
+    max_attempts        integer NOT NULL CHECK (max_attempts >= 1),          -- 1 + retries; requeue: attempt + 1
+    run_id              bigint,                                              -- the run that owns it, and
+    workflow            text,                                                --   the workflow of this run
+    gate                text NOT NULL DEFAULT '',                            -- the workflow whose decide_start permits a start; '': none
+    parked              boolean NOT NULL DEFAULT false,                      -- waits for a slot of its limit_key
+    token               uuid,                                                -- execution token, only while running
     lease_until         timestamptz,
     worker              text,
     cancel_requested_at timestamptz,
     created_at          timestamptz NOT NULL DEFAULT now(),
     run_at              timestamptz NOT NULL DEFAULT now(),
-    started_at          timestamptz,
+    claimed_at          timestamptz,                                         -- only with a gate, because then
+    started_at          timestamptz,                                         --   this one waits for decide_start
     finished_at         timestamptz
 ) WITH (fillfactor = 90);
 
 -- Heartbeats rewrite `lease_until` every few seconds. It is deliberately not indexed and the table
 -- keeps 10% free space per page, so those updates stay heap-only (no index entries, no dead index
 -- tuples, a third of the WAL). The reaper finds the few running rows through tasks_state_idx.
-ALTER TABLE fronta.tasks SET (fillfactor = 90);
-DROP INDEX IF EXISTS fronta.tasks_lease_idx;
 
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_active_key_uidx ON fronta.tasks (type, key)
     WHERE key IS NOT NULL AND state IN ('queued', 'running');
-CREATE INDEX IF NOT EXISTS tasks_queue_idx ON fronta.tasks (priority DESC, run_at, id) WHERE state = 'queued';
--- A worker accepting one type can seek directly into that type's claim order, even behind a
--- large higher-priority backlog belonging to other workers. Keep the global index for fleets
--- accepting multiple types, which must retain priority/run_at/id order across those types.
-CREATE INDEX IF NOT EXISTS tasks_type_queue_idx ON fronta.tasks (type, priority DESC, run_at, id)
-    WHERE state = 'queued';
-CREATE INDEX IF NOT EXISTS tasks_running_key_idx ON fronta.tasks (type, concurrency_key) WHERE state = 'running';
+-- The claim order of each type. Types that cannot start (paused, limit reached) cost a claim nothing,
+-- and the waiting tasks of a key without a free slot are parked: they leave this index. Each gate is a
+-- queue of its own, so tasks whose workflow no worker has cost the others nothing.
+CREATE INDEX IF NOT EXISTS tasks_type_queue_idx ON fronta.tasks (type, gate, priority DESC, run_at, id)
+    WHERE state = 'queued' AND NOT parked;
+CREATE INDEX IF NOT EXISTS tasks_limit_key_idx ON fronta.tasks (type, limit_key, gate, priority DESC, run_at, id)
+    WHERE state = 'queued' AND NOT parked AND limit_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS tasks_parked_idx ON fronta.tasks (type, limit_key, gate, priority DESC, run_at, id)
+    WHERE state = 'queued' AND parked;
+CREATE INDEX IF NOT EXISTS tasks_running_key_idx ON fronta.tasks (type, limit_key) WHERE state = 'running';
+CREATE INDEX IF NOT EXISTS tasks_run_idx ON fronta.tasks (run_id, state, id) WHERE run_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS tasks_finished_idx ON fronta.tasks (finished_at)
     WHERE state IN ('succeeded', 'failed', 'cancelled');
+-- The last failures. A task that succeeds costs it nothing.
+CREATE INDEX IF NOT EXISTS tasks_failed_idx ON fronta.tasks (finished_at, id) WHERE state = 'failed';
 CREATE INDEX IF NOT EXISTS tasks_type_state_idx ON fronta.tasks (type, state, id);
-CREATE INDEX IF NOT EXISTS tasks_state_idx ON fronta.tasks (state, id);
+-- Nearly all tasks succeed. A query that uses this index repeats its condition in its text.
+CREATE INDEX IF NOT EXISTS tasks_state_idx ON fronta.tasks (state, id) WHERE state <> 'succeeded';
 CREATE INDEX IF NOT EXISTS tasks_key_idx ON fronta.tasks (key, id) WHERE key IS NOT NULL;  -- list by key over history
+
+-- The active task of a key, as {id, run_id}. An insert that met the key can come here after its task ended: then the
+-- last one that ended, and an error if that one is deleted. VOLATILE: each query sees what is committed
+-- now, also inside a statement that began earlier.
+CREATE OR REPLACE FUNCTION fronta.key_owner(p_type text, p_key text) RETURNS bigint[]
+LANGUAGE plpgsql VOLATILE AS $fronta$
+DECLARE
+    v_owner bigint[];
+BEGIN
+    SELECT ARRAY[id, run_id] INTO v_owner FROM fronta.tasks
+    WHERE type = p_type AND key = p_key AND state IN ('queued', 'running');
+    IF NOT FOUND THEN                        -- rare, and it reads the whole history of the key
+        SELECT ARRAY[id, run_id] INTO STRICT v_owner FROM fronta.tasks
+        WHERE type = p_type AND key = p_key ORDER BY finished_at DESC LIMIT 1;  -- NULL: active, first
+    END IF;
+    RETURN v_owner;
+END
+$fronta$;
+
+CREATE TABLE IF NOT EXISTS fronta.runs (
+    id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    workflow     text NOT NULL CHECK (octet_length(workflow) BETWEEN 1 AND 255),
+    key          text NOT NULL CHECK (octet_length(key) BETWEEN 1 AND 1024),  -- `Run.id`
+    state        jsonb NOT NULL DEFAULT '{}',
+    cancelled_at timestamptz,                                                -- closed: no tasks, no events
+    failures     integer NOT NULL DEFAULT 0,                                 -- deliveries in a row that failed,
+    error        jsonb,                                                      --   the last error, and
+    not_before   timestamptz,                                                --   the time of the next try
+    created_at   timestamptz NOT NULL DEFAULT clock_timestamp(),             -- the transaction can be old
+    updated_at   timestamptz NOT NULL DEFAULT clock_timestamp(),             -- last opened or delivered
+    UNIQUE (workflow, key)
+);
+CREATE INDEX IF NOT EXISTS runs_workflow_idx ON fronta.runs (workflow, id);  -- lists
+CREATE INDEX IF NOT EXISTS runs_cancelled_idx ON fronta.runs (cancelled_at) WHERE cancelled_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS runs_failing_idx ON fronta.runs (workflow, updated_at) WHERE failures > 0;
+
+-- A finished task of a run, until `on_events` has seen it; a retry deletes the row, so a task has one at
+-- most. A completion only adds rows here and never locks the run: workflow code cannot hold it up.
+CREATE TABLE IF NOT EXISTS fronta.run_events (
+    workflow text NOT NULL,
+    run_id   bigint NOT NULL,
+    seq      bigint GENERATED ALWAYS AS IDENTITY,
+    task_id  bigint NOT NULL,
+    PRIMARY KEY (workflow, run_id, seq)
+) WITH (autovacuum_vacuum_scale_factor = 0.01, autovacuum_vacuum_threshold = 1000,
+    autovacuum_vacuum_cost_delay = 0);
+CREATE INDEX IF NOT EXISTS run_events_task_idx ON fronta.run_events (task_id);  -- the purge of tasks
+
+-- The cancels that an open transaction has recorded (`run.cancel_task`, `run.cancel`). Its commit applies and
+-- deletes them, see apply_cancels(), so no other transaction sees one. No foreign key: its lock on the task would
+-- make the workers wait for the application.
+CREATE TABLE IF NOT EXISTS fronta.pending_cancels (
+    xid     xid8 NOT NULL DEFAULT pg_current_xact_id(),
+    task_id bigint NOT NULL,
+    PRIMARY KEY (xid, task_id)
+);
 
 CREATE TABLE IF NOT EXISTS fronta.subscriptions (
     name text PRIMARY KEY CHECK (octet_length(name) BETWEEN 1 AND 255),
     states text[] NOT NULL DEFAULT '{succeeded,failed,cancelled}'
         CHECK (states <@ ARRAY['queued','running','succeeded','failed','cancelled']::text[]),
     types text[],
+    backfill jsonb,
+    generation uuid NOT NULL DEFAULT gen_random_uuid(),
     created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS fronta.events (
@@ -115,29 +203,18 @@ CREATE TABLE IF NOT EXISTS fronta.events (
     type text NOT NULL,
     state text NOT NULL,
     attempt integer NOT NULL,
-    created_at timestamptz NOT NULL DEFAULT now()
-);
+    reason text,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp()                -- the transaction can be old
+) WITH (autovacuum_vacuum_scale_factor = 0.01, autovacuum_vacuum_threshold = 1000,
+    autovacuum_vacuum_cost_delay = 0);
 CREATE UNIQUE INDEX IF NOT EXISTS events_subscription_seq_uidx
     ON fronta.events (subscription, seq);
 -- Expiry checks must not scan a large backlog that is still within retention.
 CREATE INDEX IF NOT EXISTS events_created_at_idx ON fronta.events (created_at);
-ALTER TABLE fronta.events SET (autovacuum_vacuum_scale_factor = 0.01,
-    autovacuum_vacuum_threshold = 1000, autovacuum_vacuum_cost_delay = 0);
 
-ALTER TABLE fronta.task_types ADD COLUMN IF NOT EXISTS paused boolean NOT NULL DEFAULT false;
-ALTER TABLE fronta.tasks ADD COLUMN IF NOT EXISTS metadata jsonb;
-ALTER TABLE fronta.subscriptions ADD COLUMN IF NOT EXISTS backfill jsonb;
-ALTER TABLE fronta.subscriptions ADD COLUMN IF NOT EXISTS generation uuid NOT NULL DEFAULT gen_random_uuid();
-
--- Earlier releases named the claim function after a version (`claim_v1`, before that `claim_tasks`).
-DO $fronta$
-DECLARE obsolete regprocedure;
-BEGIN
-    FOR obsolete IN
-        SELECT p.oid::regprocedure FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-        WHERE n.nspname = 'fronta' AND (p.proname ~ '^claim_v[0-9]+$' OR p.proname = 'claim_tasks')
-    LOOP
-        EXECUTE 'DROP FUNCTION ' || obsolete;
-    END LOOP;
-END;
+-- Publishers and deliveries lock the registration before they write or lock events, so no event comes after its
+-- deletion. One statement: a claim can wait for this row, and a pause for that claim (see limits.sql).
+CREATE OR REPLACE FUNCTION fronta.unregister(p_name text) RETURNS void LANGUAGE sql VOLATILE AS $fronta$
+    DELETE FROM fronta.subscriptions WHERE name = p_name;
+    DELETE FROM fronta.events WHERE subscription = p_name;
 $fronta$;

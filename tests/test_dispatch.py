@@ -5,6 +5,7 @@ and a claim that reached the worker late renews or steps aside before anything r
 from __future__ import annotations
 
 import asyncio
+import time
 from collections import Counter
 from dataclasses import replace
 from typing import Any
@@ -12,29 +13,24 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from psycopg import sql
 
-from fronta import Backoff, Settings, State, Worker, store, task
+from fronta import Client, Reason, Settings, State, Worker, task
 from fronta import worker as worker_module
-from fronta.model import Completion, NewTask, Policy
+from fronta.model import Claim, Completion, NewTask
 from fronta.worker import _Completions
-from tests.conftest import FAST, wait_until
+from tests.conftest import CLAIM_TOKEN, FAST, completion, request_cancel, settle, wait_until
 from tests.workers import In, limited_task, sleep_task
 
-LOCK_TYPE_ROW = "SELECT 1 FROM fronta.task_types WHERE name = 'limited' FOR UPDATE"
+STOP_CLAIMS = "SELECT fronta.stop_claims()"  # as a pause or a deployment that is not finished
 
 
-async def _row(conn, task_id):
-    row = await store.get_task(conn, task_id)
-    assert row is not None
-    return row
+async def _state(client, task_id, state):
+    return (await client.get_task(task_id)).state is state
 
 
-async def _state(conn, task_id, state):
-    return (await _row(conn, task_id)).state is state
-
-
-async def _finished(conn, task_id):
-    return (await _row(conn, task_id)).finished_at is not None
+async def _finished(client, task_id):
+    return (await client.get_task(task_id)).finished_at is not None
 
 
 async def _remaining_lease(conn, task_id) -> float:
@@ -46,183 +42,264 @@ async def _remaining_lease(conn, task_id) -> float:
     return float((await cur.fetchone())[0])
 
 
-async def test_a_claim_skips_a_locked_type_and_later_returns_a_full_lease(conn, dsn):
-    await store.publish_task_type(conn, limited_task.spec)
-    await store.enqueue(conn, NewTask("limited", "{}", Policy()))
+@pytest.mark.postgres
+async def test_a_claim_that_waits_for_a_change_returns_a_full_lease(client, conn, dsn):
+    await client.set_limit("service", running=2)
+    await client.store.publish_types(conn, [limited_task.spec])
+    await client.store.enqueue(conn, NewTask("limited", "{}"))
     async with await psycopg.AsyncConnection.connect(dsn) as holder:
-        await holder.execute(LOCK_TYPE_ROW)
-        assert (
-            await asyncio.wait_for(
-                store.claim(
-                    conn, types=["limited"], worker="w", lease_s=2, deadline_s=10, count=16
-                ),
-                0.5,
-            )
-            == []
+        await holder.execute(STOP_CLAIMS)
+        claiming = asyncio.create_task(
+            client.store.claim(conn, types=["limited"], worker="w", lease_s=2, count=16)
         )
-    rows = await store.claim(
-        conn, types=["limited"], worker="w", lease_s=2, deadline_s=10, count=16
-    )
+        await asyncio.sleep(1)
+        assert not claiming.done()
+    rows = (await asyncio.wait_for(claiming, 1)).tasks
     assert len(rows) == 1
     assert await _remaining_lease(conn, rows[0].id) > 1.5
 
 
-async def test_a_heartbeat_delayed_by_a_row_lock_carries_a_full_lease(conn, dsn):
-    await store.publish_task_type(conn, sleep_task.spec)
-    task_id = await store.enqueue(conn, NewTask("sleep", "{}", Policy()))
+@pytest.mark.postgres
+async def test_a_renewal_does_not_wait_for_a_locked_row(client, conn, dsn):
+    await client.store.publish_types(conn, [sleep_task.spec])
+    task_id = await client.store.enqueue(conn, NewTask("sleep", "{}"))
     row = (
-        await store.claim(conn, types=["sleep"], worker="w", lease_s=2.0, deadline_s=5, count=1)
+        (
+            await client.store.claim(
+                conn, types=["sleep"], worker="w", lease_s=2.0, count=1, token=CLAIM_TOKEN
+            )
+        ).tasks
         or [None]
     )[0]
     assert row is not None
     async with await psycopg.AsyncConnection.connect(dsn) as holder:
         await holder.execute("SELECT 1 FROM fronta.tasks WHERE id = %s FOR UPDATE", (task_id,))
-        beating = asyncio.create_task(store.heartbeat(conn, [(task_id, row.token)], 2.0))
-        await asyncio.sleep(1.5)
-        assert not beating.done()
+        lease, lost = (task_id, CLAIM_TOKEN), (task_id, uuid4())
+        async with asyncio.timeout(1):
+            assert await client.store.renew(conn, [lease, lost], 60) == {lease: None}
+        assert await _remaining_lease(conn, task_id) < 2
         await holder.rollback()
-        assert await beating == {row.token: None}
-    assert await _remaining_lease(conn, task_id) > 1.5
+        assert await client.store.renew(conn, [lease], 60) == {lease: False}
+    assert await _remaining_lease(conn, task_id) > 58
 
 
-@pytest.mark.parametrize("operation", ["complete", "orphans"])
-async def test_completion_locks_follow_renewal_id_order(conn, dsn, operation):
-    await store.publish_task_type(conn, sleep_task.spec)
+@pytest.mark.postgres
+@pytest.mark.parametrize("operation", ["complete", "release_claim"])
+async def test_a_completion_settles_the_row_of_a_renewal_after_its_commit(
+    client, conn, dsn, operation
+):
+    """It waits for the row, in the order of the ids, and loses no result."""
+    await client.store.publish_types(conn, [sleep_task.spec])
     for _ in range(2):
-        await store.enqueue(conn, NewTask("sleep", "{}", Policy()))
+        await client.store.enqueue(conn, NewTask("sleep", "{}"))
     rows = sorted(
-        await store.claim(conn, types=["sleep"], worker="w", lease_s=30, deadline_s=1, count=2),
+        (
+            await client.store.claim(
+                conn, types=["sleep"], worker="w", lease_s=30, count=2, token=CLAIM_TOKEN
+            )
+        ).tasks,
         key=lambda row: row.id,
     )
-    low, high = rows
     async with await psycopg.AsyncConnection.connect(dsn) as holder:
-        # Renewal creates a new row version before the completion's snapshot. The completion
-        # must follow that version after waiting; targeting the new ctid would silently miss it.
-        assert await store.heartbeat(holder, [(low.id, low.token)], 30) == {low.token: None}
+        # The renewal holds the first row until its commit, with a new row version.
+        lease = (rows[0].id, CLAIM_TOKEN)
+        assert await client.store.renew(holder, [lease], 30) == {lease: False}
         write = asyncio.create_task(
-            store.complete(conn, [Completion(r.id, r.token, "succeed", "null") for r in rows[::-1]])
+            client.store.complete(conn, [completion(r, "succeed", "null") for r in rows[::-1]])
             if operation == "complete"
-            else store.release_orphans(conn, "w", [])
+            else client.store.release_claim(conn, CLAIM_TOKEN)
         )
-        try:
-
-            async def waiting():
-                row = await (
-                    await holder.execute(
-                        "SELECT wait_event_type = 'Lock' FROM pg_stat_activity WHERE pid = %s",
-                        (conn.info.backend_pid,),
-                    )
-                ).fetchone()
-                return row[0]
-
-            await wait_until(waiting)
-            # A reverse-order writer already owns high here and would deadlock against a
-            # renewal that owns low. The ordered writer waits for low before touching high.
-            await holder.execute(
-                "SELECT 1 FROM fronta.tasks WHERE id = %s FOR UPDATE NOWAIT", (high.id,)
-            )
-        finally:
-            await holder.commit()
-            await asyncio.wait_for(write, 5)
+        await asyncio.sleep(0.2)
+        assert not write.done()
+        await holder.commit()
+        assert len(await asyncio.wait_for(write, 5)) == 2
     expected = State.SUCCEEDED if operation == "complete" else State.QUEUED
     for row in rows:
-        assert (await _row(conn, row.id)).state is expected
+        assert (await client.get_task(row.id)).state is expected
 
 
-@pytest.mark.usefixtures("sdk")
+@pytest.mark.postgres
 async def test_a_worker_behind_a_long_type_lock_runs_the_task_once_with_a_fresh_lease(
-    conn, dsn, settings, run_worker
+    client, dsn, settings, run_worker
 ):
     """The lock outlives the lease (1 s): claims give up at half a lease and retry; the eventual
     claim runs the task exactly once while the worker's own reaper keeps running."""
-    async with run_worker(Worker([limited_task], settings=settings)):
+    await client.set_limit("service", running=2)
+    async with run_worker(Worker(client, [limited_task])):
         async with await psycopg.AsyncConnection.connect(dsn) as holder:
-            await holder.execute(LOCK_TYPE_ROW)
-            task_id = await limited_task.enqueue(In(n=1, sleep_s=0.3))
+            await holder.execute(STOP_CLAIMS)
+            task_id = await client.enqueue(limited_task, In(n=1, sleep_s=0.3))
             await asyncio.sleep(2.5 * settings.lease_s)
-            assert (await _row(conn, task_id)).state is State.QUEUED  # nothing started stale
+            assert (await client.get_task(task_id)).state is State.QUEUED  # nothing started stale
             await holder.rollback()
-        await wait_until(lambda: _state(conn, task_id, State.SUCCEEDED), timeout=15)
-    row = await _row(conn, task_id)
+        await wait_until(lambda: _state(client, task_id, State.SUCCEEDED), timeout=15)
+    row = await client.get_task(task_id)
     assert row.attempt == 1
-    assert row.failures == 0
     assert row.result["n"] == 1
 
 
-@pytest.mark.usefixtures("sdk")
 async def test_a_claimed_row_starts_before_slower_sibling_claims_return(
-    conn, dsn, run_worker, monkeypatch
+    client, conn, dsn, run_worker, monkeypatch
 ):
     """Two parallel claims: the second stalls longer than a lease; the first's row must not wait."""
-    original = store.claim
+    tuned = Client(settings=Settings(dsn=dsn, **{**FAST, "pool_size": 3}))  # two claims in parallel
+    original = tuned.store.claim
     calls = {"n": 0}
 
     async def claim(*args, **kwargs):
         calls["n"] += 1
         if calls["n"] == 2:
             await asyncio.sleep(3.0)
-            return []
+            return Claim([])
         return await original(*args, **kwargs)
 
-    monkeypatch.setattr(store, "claim", claim)
-    await store.publish_task_type(conn, sleep_task.spec)
-    task_id = await sleep_task.enqueue(In(n=2, sleep_s=0.3))
-    settings = Settings(dsn=dsn, **{**FAST, "pool_size": 3})  # two claims in parallel
-    async with run_worker(Worker([sleep_task], settings=settings)):
-        await wait_until(lambda: _state(conn, task_id, State.SUCCEEDED), timeout=10)
-    row = await _row(conn, task_id)
-    assert row.failures == 0  # never reaped: its attempt ran while the sibling was still stalled
-    assert row.attempt == 1
+    monkeypatch.setattr(tuned.store, "claim", claim)
+    await client.store.publish_types(conn, [sleep_task.spec])
+    task_id = await client.enqueue(sleep_task, In(n=2, sleep_s=0.3))
+    async with run_worker(Worker(tuned, [sleep_task])):
+        await wait_until(lambda: _state(client, task_id, State.SUCCEEDED), timeout=10)
+    row = await client.get_task(task_id)
+    assert row.attempt == 1  # never reaped: its attempt ran while the sibling was still stalled
 
 
-@pytest.mark.usefixtures("sdk")
 async def test_a_claim_returned_after_its_lease_expired_does_not_run(
-    conn, dsn, run_worker, monkeypatch
+    client, dsn, run_worker, monkeypatch
 ):
     """The row reaches the worker after the reaper requeued it: the stale attempt renews first,
     learns the lease is gone and never runs the handler; the requeued row runs once."""
     runs: list[int] = []
 
-    @task("late_dispatch", input=In, attempt_timeout=30, backoff=Backoff(0.1, 2.0, 0.2))
+    @task("late_dispatch", input=In)
     async def late(ctx: Any, inp: In) -> int:
         runs.append(ctx.attempt)
         return inp.n
 
-    original = store.claim
+    tuned = Client(settings=Settings(dsn=dsn, **{**FAST, "pool_size": 2}))  # one claim at a time
+    original = tuned.store.claim
     delayed = {"done": False}
 
     async def claim(*args, **kwargs):
         row = await original(*args, **kwargs)
-        if row and not delayed["done"]:
+        if row.tasks and not delayed["done"]:
             delayed["done"] = True
-            await asyncio.sleep(3.0)  # the 1 s lease expires and the reaper acts meanwhile
+            await asyncio.sleep(tuned.settings.lease_s + 2)  # the reaper acts meanwhile
         return row
 
-    monkeypatch.setattr(store, "claim", claim)
-    settings = Settings(dsn=dsn, **{**FAST, "pool_size": 2})  # one claim at a time
-    async with run_worker(Worker([late], settings=settings)):
-        task_id = await late.enqueue(In(n=5))
-        await wait_until(lambda: _state(conn, task_id, State.SUCCEEDED), timeout=20)
-    row = await _row(conn, task_id)
-    assert row.failures == 1  # the stale claim was reaped ...
-    assert row.attempt == 2  # ... and the row claimed again
+    monkeypatch.setattr(tuned.store, "claim", claim)
+    async with run_worker(Worker(tuned, [late])):
+        task_id = await client.enqueue(late, In(n=5), retries=1)
+        await wait_until(lambda: _state(client, task_id, State.SUCCEEDED), timeout=20)
+    row = await client.get_task(task_id)
+    assert row.attempt == 2  # the stale claim was reaped and the row claimed again
     assert runs == [2]  # only the fresh attempt ever ran the handler
     assert row.result == 5
+
+
+def _late_claims(store, monkeypatch, seconds):
+    """The first claim reaches the database late: the worker must take its lease for an old one."""
+    original = store.claim
+    late = []
+
+    async def claim(*args, **kwargs):
+        if not late:
+            late.append(True)
+            await asyncio.sleep(seconds)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(store, "claim", claim)
+
+
+async def test_a_claim_that_took_longer_than_a_lease_runs_its_tasks(
+    client, settings, run_worker, monkeypatch
+):
+    ids = [await client.enqueue(sleep_task, In()) for _ in range(3)]
+    _late_claims(client.store, monkeypatch, 1.2 * settings.lease_s)
+    async with run_worker(Worker(client, [sleep_task])):
+        for task_id in ids:
+            await wait_until(lambda i=task_id: _finished(client, i))
+    rows = [await client.get_task(i) for i in ids]
+    assert [(r.state, r.attempt) for r in rows] == [(State.SUCCEEDED, 1)] * 3
+
+
+@pytest.mark.parametrize("event", ["signal", "outage"])
+async def test_a_late_claim_goes_back_when_its_handler_must_not_start(
+    client, settings, run_worker, monkeypatch, event
+):
+    """The shutdown signal or an outage comes while the worker renews the leases of the claim."""
+    starts = []
+
+    @task("not_started", input=In)
+    async def handler(ctx, _inp):
+        starts.append(ctx.attempt)
+
+    original = client.store.renew
+    worker = Worker(client, [handler])
+    renewing = asyncio.Event()
+
+    async def renew(*args):
+        first = not renewing.is_set()
+        renewing.set()
+        if event == "signal":
+            worker.request_shutdown()
+        elif first:
+            raise client.store.TEMPORARY_ERRORS[0]("simulated outage")
+        return await original(*args)
+
+    task_id = await client.enqueue(handler, In())
+    _late_claims(client.store, monkeypatch, 1.2 * settings.lease_s)
+    monkeypatch.setattr(client.store, "renew", renew)
+    async with run_worker(worker):
+        await asyncio.wait_for(renewing.wait(), 10)
+        if event == "outage":
+            await wait_until(lambda: _finished(client, task_id))
+    row = await client.get_task(task_id)
+    if event == "signal":
+        assert (row.state, row.attempt, starts) == (State.QUEUED, 0, [])
+    else:  # it went back without a charge, and the next claim started it
+        assert (row.state, row.attempt, starts) == (State.SUCCEEDED, 1, [1])
+
+
+async def test_a_handler_never_starts_with_an_old_lease_after_the_loop_was_blocked(
+    client, settings, run_worker
+):
+    """The first handler of the batch blocks the event loop before the second one starts."""
+    slow = Client(settings=settings.model_copy(update={"lease_s": 2.0, "heartbeat_s": 0.4}))
+    started = {}
+
+    @task("blocks_loop", input=In)
+    async def blocks(_ctx, inp):
+        time.sleep(inp.sleep_s)  # the fault under test
+
+    @task("started_late", input=In)
+    async def second(ctx, _inp):
+        started[ctx.task_id] = time.time()
+        await asyncio.sleep(0)
+
+    blocker = await client.enqueue(blocks, In(sleep_s=1.5), priority=1)
+    ids = [await client.enqueue(second, In()) for _ in range(2)]
+    async with run_worker(Worker(slow, [blocks, second])):
+        for task_id in ids:
+            await wait_until(lambda i=task_id: _finished(client, i))
+    assert (await client.get_task(blocker)).state is State.SUCCEEDED
+    for task_id in ids:
+        row = await client.get_task(task_id)
+        assert (row.state, row.attempt) == (State.SUCCEEDED, 1)
+        assert started[task_id] - row.started_at.timestamp() < 1.0
 
 
 # Folded batch regressions
 
 
-async def batch_claims(conn, count=16, types=None):
-    return await store.claim(
-        conn, types=types or ["sleep"], worker="batch", lease_s=30, deadline_s=1, count=count
-    )
+async def batch_claims(client, conn, count=16, types=None):
+    return (
+        await client.store.claim(conn, types or ["sleep"], "batch", 30, count, token=CLAIM_TOKEN)
+    ).tasks
 
 
-async def batch_seed(conn, definition=sleep_task, count=16):
-    await store.publish_task_type(conn, definition.spec)
+async def batch_seed(client, conn, definition=sleep_task, count=16):
+    await client.store.publish_types(conn, [definition.spec])
     return [
-        await store.enqueue(conn, NewTask(definition.name, "{}", Policy(max_attempts=2)))
+        await client.store.enqueue(conn, NewTask(definition.name, "{}", retries=1))
         for _ in range(count)
     ]
 
@@ -236,32 +313,27 @@ async def batch_all_done(conn, ids):
     return rows[0] == len(ids)
 
 
-async def test_mixed_completions_fence_every_row_and_retry_idempotently(conn):
-    ids = await batch_seed(conn, count=10)
-    rows = await batch_claims(conn)
+async def test_mixed_completions_fence_every_row_and_retry_idempotently(client, conn):
+    ids = await batch_seed(client, conn, count=9)
+    rows = await batch_claims(client, conn)
     for i in (3, 5, 6):
-        await store.request_cancel(conn, ids[i])
-    (await store.complete(conn, [Completion(ids[9], rows[9].token, "succeed", '"already"')])).get(
-        ids[9]
-    )
-    kinds = [
+        await request_cancel(client, conn, ids[i])
+    await settle(client, conn, rows[8], "succeed", '"already"')
+    ends = [
         "succeed",
-        "fail",
-        "fail_final",
-        "cancel",
+        Reason.ERROR,
+        Reason.NON_RETRYABLE,
+        Reason.CANCELLED,
         "release",
         "release",
-        "fail",
-        "cancel",
+        Reason.TIMEOUT,
         "succeed",
         "succeed",
     ]
-    outcomes = [
-        Completion(r.id, r.token if i != 8 else uuid4(), kinds[i], '{"value":1}')
-        for i, r in enumerate(rows)
-    ]
-    applied = await store.complete(conn, outcomes)
-    assert applied == dict(
+    outcomes = [completion(r, e, '{"value":1}') for r, e in zip(rows, ends, strict=False)]
+    outcomes[7] = replace(outcomes[7], token=uuid4())
+    applied = await client.store.complete(conn, outcomes)
+    assert {task.id: task.state for task in applied} == dict(
         zip(
             ids[:7],
             [
@@ -276,35 +348,40 @@ async def test_mixed_completions_fence_every_row_and_retry_idempotently(conn):
             strict=True,
         )
     )
-    assert await store.complete(conn, outcomes) == {}
-    fresh = [await store.get_task(conn, i) for i in ids]
-    assert [r.failures for r in fresh] == [0, 1, 1, 0, 0, 0, 1, 0, 0, 0]
+    assert await client.store.complete(conn, outcomes) == []
+    fresh = [await client.get_task(i) for i in ids]
+    assert [(r.attempt, r.reason) for r in fresh[:7]] == [
+        (1, None),
+        (1, Reason.ERROR),
+        (1, Reason.NON_RETRYABLE),
+        (1, Reason.CANCELLED),
+        (0, None),
+        (0, Reason.CANCELLED),
+        (1, Reason.CANCELLED),
+    ]
     assert fresh[0].result == {"value": 1}
-    assert fresh[9].result == "already"
-    assert fresh[7].state is fresh[8].state is State.RUNNING
+    assert fresh[8].result == "already"
+    assert fresh[7].state is State.RUNNING
 
 
-async def test_batch_obeys_caller_rollback(conn, dsn):
-    ids = await batch_seed(conn, count=4)
-    rows = await batch_claims(conn)
+@pytest.mark.postgres
+async def test_batch_obeys_caller_rollback(client, conn, dsn):
+    ids = await batch_seed(client, conn, count=4)
+    rows = await batch_claims(client, conn)
     async with await psycopg.AsyncConnection.connect(dsn) as caller, caller.transaction():
         assert (
-            len(
-                await store.complete(
-                    caller, [Completion(r.id, r.token, "succeed", "1") for r in rows]
-                )
-            )
+            len(await client.store.complete(caller, [completion(r, "succeed", "1") for r in rows]))
             == 4
         )
         raise psycopg.Rollback
-    assert all([(await store.get_task(conn, i)).state is State.RUNNING for i in ids])
+    assert all([(await client.get_task(i)).state is State.RUNNING for i in ids])
 
 
 @pytest.mark.parametrize("response_lost", [False, True])
 async def test_worker_batch_retries_outage_and_uncertain_commit(
-    conn, dsn, monkeypatch, run_worker, response_lost
+    client, conn, monkeypatch, run_worker, response_lost
 ):
-    original = store.complete
+    original = client.store.complete
     attempted = asyncio.Event()
     release = asyncio.Event()
     calls = 0
@@ -317,33 +394,32 @@ async def test_worker_batch_retries_outage_and_uncertain_commit(
                 await original(c, batch)
             attempted.set()
             await release.wait()
-            raise psycopg.OperationalError("injected lost connection")
+            raise client.store.TEMPORARY_ERRORS[0]("injected lost connection")
         return await original(c, batch)
 
-    monkeypatch.setattr(store, "complete", flaky)
-    settings = Settings(dsn=dsn, **FAST)
-    ids = await batch_seed(conn, count=5)
-    worker = Worker([sleep_task], settings=settings)
+    monkeypatch.setattr(client.store, "complete", flaky)
+    ids = await batch_seed(client, conn, count=5)
+    worker = Worker(client, [sleep_task])
     async with run_worker(worker):
         await asyncio.wait_for(attempted.wait(), 5)
         await asyncio.sleep(1.2)
         assert worker.attempts  # slots and attempt controllers remain owned until acknowledgment
         if not response_lost:
             for i in ids:
-                row = await store.get_task(conn, i)
-                assert row.state is State.RUNNING
-                assert row.failures == 0  # renewed while waiting for the completion connection
+                row = await client.get_task(i)
+                assert row.state is State.RUNNING  # renewed while waiting for the connection
         release.set()
         await wait_until(lambda: batch_all_done(conn, ids), timeout=10)
     assert calls >= 2
-    assert [(await store.get_task(conn, i)).attempt for i in ids] == [1] * len(ids)
+    assert [(await client.get_task(i)).attempt for i in ids] == [1] * len(ids)
 
 
+@pytest.mark.postgres
 async def test_a_result_the_database_refuses_fails_only_its_own_task(
-    conn, dsn, monkeypatch, run_worker
+    client, conn, monkeypatch, run_worker
 ):
     """Stands for any value the codec accepts and `jsonb` refuses: here a number out of range."""
-    original = store.complete
+    original = client.store.complete
     sizes = []
 
     async def poisoned(c, batch):
@@ -358,59 +434,108 @@ async def test_a_result_the_database_refuses_fails_only_its_own_task(
             ],
         )
 
-    monkeypatch.setattr(store, "complete", poisoned)
-    ids = await batch_seed(conn, count=5)
-    async with run_worker(Worker([sleep_task], settings=Settings(dsn=dsn, **FAST))):
+    monkeypatch.setattr(client.store, "complete", poisoned)
+    ids = await batch_seed(client, conn, count=5)
+    async with run_worker(Worker(client, [sleep_task])):
         for i in ids:
-            await wait_until(lambda i=i: _finished(conn, i), timeout=10)
-    rows = [await store.get_task(conn, i) for i in ids]
+            await wait_until(lambda i=i: _finished(client, i), timeout=10)
+    rows = [await client.get_task(i) for i in ids]
     assert max(sizes) > 1  # the refused value shared its batch
     assert [r.state for r in rows] == [State.FAILED] + [State.SUCCEEDED] * 4
-    assert [r.failures for r in rows] == [1, 0, 0, 0, 0]
+    assert (rows[0].attempt, rows[0].reason) == (1, Reason.INVALID_RESULT)
     assert rows[0].error["type"] == "ResultSerializationError"
 
 
-async def test_rows_committed_before_a_lost_connection_are_not_written_again(conn, monkeypatch):
-    original = store.complete
-    ids = await batch_seed(conn, count=3)
-    rows = await store.claim(conn, types=["sleep"], worker="w", lease_s=30, deadline_s=1, count=3)
-    outage = [psycopg.OperationalError("injected lost connection")]
+@pytest.mark.postgres
+async def test_a_refused_result_inside_a_transaction_fails_only_its_own_task(client, conn):
+    """The transaction goes on and commits the other outcomes together with its own writes."""
+    ids = await batch_seed(client, conn, count=3)
+    rows = await batch_claims(client, conn)
+    data = ["1", "1" + "0" * 140_000, "1"]
+    async with client.store.long() as tx:
+        await client.store.enqueue(tx, NewTask("sleep", "{}"))
+        applied = await client.store.complete(
+            tx,
+            [completion(r, "succeed", d) for r, d in zip(rows, data, strict=True)],
+        )
+    states = [State.SUCCEEDED, State.FAILED, State.SUCCEEDED]
+    assert [(task.id, task.state) for task in applied] == list(zip(ids, states, strict=True))
+    stored = {t.id: t.state for t in await client.list_tasks()}
+    assert [stored.pop(i) for i in ids] == states
+    assert list(stored.values()) == [State.QUEUED]
 
-    async def flaky(c, batch):
-        if len(batch) == 1 and batch[0].id == ids[1] and outage:
-            raise outage.pop()
-        return await original(c, batch)
 
-    monkeypatch.setattr(store, "complete", flaky)
+@pytest.mark.postgres
+async def test_a_connection_lost_while_a_refused_batch_is_split_loses_no_outcome(client, conn, dsn):
+    """The rows are written one by one, but together: a repeated batch reports all of them."""
+    ids = await batch_seed(client, conn, count=3)
+    rows = await batch_claims(client, conn)
     data = ["1" + "0" * 140_000, "1", "1"]  # the first is refused: the batch is split
-    batch = [Completion(r.id, r.token, "succeed", d) for r, d in zip(rows, data, strict=True)]
-    applied = {}
-    with pytest.raises(psycopg.OperationalError):
-        await worker_module._complete(conn, batch, applied)
-    assert applied == {ids[0]: State.FAILED}
-    await worker_module._complete(conn, batch, applied)
-    assert applied == {ids[0]: State.FAILED, ids[1]: State.SUCCEEDED, ids[2]: State.SUCCEEDED}
+    batch = [completion(r, "succeed", d) for r, d in zip(rows, data, strict=True)]
+    # The second row waits for a lock of the holder. A lock of the row would not do: a completion
+    # skips the rows that others hold.
+    await conn.execute(
+        "CREATE FUNCTION public.wait_for_holder() RETURNS trigger LANGUAGE plpgsql"
+        " AS 'BEGIN PERFORM pg_advisory_xact_lock_shared(7); RETURN NEW; END'"
+    )
+    await conn.execute(
+        sql.SQL(
+            "CREATE TRIGGER wait_for_holder BEFORE UPDATE ON fronta.tasks FOR EACH ROW"
+            " WHEN (OLD.id = {}) EXECUTE FUNCTION public.wait_for_holder()"
+        ).format(ids[1])
+    )
+    try:
+        async with (  # the holder ends first: else a failure waits for the end of `doomed`
+            await psycopg.AsyncConnection.connect(dsn, autocommit=True) as doomed,
+            await psycopg.AsyncConnection.connect(dsn) as holder,
+        ):
+            await holder.execute("SELECT pg_advisory_xact_lock(7)")
+            write = asyncio.create_task(client.store.complete(doomed, batch))
+
+            async def first_row_written():
+                row = await (
+                    await conn.execute(
+                        "SELECT count(*) FROM fronta.tasks t WHERE id = %s AND NOT EXISTS (SELECT"
+                        " FROM fronta.tasks s WHERE s.id = t.id FOR UPDATE SKIP LOCKED)",
+                        (ids[0],),
+                    )
+                ).fetchone()
+                return row[0] == 1
+
+            await wait_until(first_row_written)
+            await conn.execute("SELECT pg_terminate_backend(%s)", (doomed.info.backend_pid,))
+            with pytest.raises(client.store.TEMPORARY_ERRORS):
+                await write
+        applied = await client.store.complete(conn, batch)
+    finally:
+        await conn.execute("DROP FUNCTION public.wait_for_holder() CASCADE")
+    assert [(task.id, task.state) for task in applied] == [
+        (ids[0], State.FAILED),
+        (ids[1], State.SUCCEEDED),
+        (ids[2], State.SUCCEEDED),
+    ]
 
 
-async def test_batched_retry_events_and_attempts(conn, dsn, run_worker):
+async def test_batched_retry_events_and_attempts(client, conn, run_worker):
     seen = Counter()
 
-    @task("retry_batch", input=In, max_attempts=2, backoff=Backoff(0, 2, 0))
+    @task("retry_batch", input=In)
     async def retry(ctx, inp):
         seen[ctx.task_id] += 1
         if ctx.attempt == 1:
             raise ValueError("retry")
         return inp.n
 
-    await store.publish_task_type(conn, retry.spec)
-    ids = [await store.enqueue(conn, NewTask(retry.name, "{}", retry.policy)) for _ in range(100)]
-    settings = Settings(dsn=dsn, **FAST)
-    async with run_worker(Worker([retry], settings=settings)):
+    await client.store.publish_types(conn, [retry.spec])
+    ids = [
+        await client.store.enqueue(conn, NewTask(retry.name, "{}", retries=1)) for _ in range(100)
+    ]
+    async with run_worker(Worker(client, [retry])):
         await wait_until(lambda: batch_all_done(conn, ids), timeout=20)
     assert seen == dict.fromkeys(ids, 2)
 
 
-async def test_batch_cap_never_reserves_more_than_free_worker_slots(conn, dsn, run_worker):
+async def test_batch_cap_never_reserves_more_than_free_worker_slots(client, conn, run_worker):
     active = peak = 0
     worker = None
 
@@ -426,12 +551,9 @@ async def test_batch_cap_never_reserves_more_than_free_worker_slots(conn, dsn, r
         finally:
             active -= 1
 
-    await store.publish_task_type(conn, handler.spec)
-    ids = [await store.enqueue(conn, NewTask("slots", "{}", handler.policy)) for _ in range(100)]
-    worker = Worker(
-        [handler],
-        settings=Settings(dsn=dsn, **FAST),
-    )
+    await client.store.publish_types(conn, [handler.spec])
+    ids = [await client.store.enqueue(conn, NewTask("slots", "{}")) for _ in range(100)]
+    worker = Worker(client, [handler])
     async with run_worker(worker):
         await wait_until(lambda: batch_all_done(conn, ids), timeout=10)
     assert peak == 5
@@ -452,10 +574,12 @@ async def test_sparse_completion_writes_immediately_and_coalesces_inflight_sibli
         return {c.id: State.SUCCEEDED for c in batch}
 
     completions = _Completions(write)
-    first = asyncio.create_task(completions.complete(Completion(1, uuid4(), "succeed", "null")))
+    first = asyncio.create_task(
+        completions.complete(Completion(1, uuid4(), "succeed", data="null"))
+    )
     await asyncio.wait_for(entered.wait(), 0.5)
     siblings = [
-        asyncio.create_task(completions.complete(Completion(i, uuid4(), "succeed", "null")))
+        asyncio.create_task(completions.complete(Completion(i, uuid4(), "succeed", data="null")))
         for i in range(2, 10)
     ]
     await asyncio.sleep(0)
@@ -467,28 +591,45 @@ async def test_sparse_completion_writes_immediately_and_coalesces_inflight_sibli
 
 
 @pytest.mark.parametrize("jitter", [0.8, 1, 1.2])
-async def test_poll_backoff_resets_on_dispatch_and_wake(settings, monkeypatch, jitter):
-
-    worker = Worker([sleep_task], settings=settings.model_copy(update={"poll_interval_s": 0.2}))
-    waits = []
-    claims = 0
+async def test_the_pauses_between_the_looks_of_a_worker(settings, monkeypatch, jitter):
+    worker = Worker(Client(settings=settings), [sleep_task])
+    steps = [  # when the next task can start, and the pause
+        *((None, pause * jitter) for pause in (0.05, 0.1, 0.2, 0.4, 1, 1)),
+        # Exact, but at least 10 ms. Each time in vain doubles this, because others are faster.
+        *((0, pause) for pause in (0.01, 0.02, 0.04, 0.08, 0.16, 0.2, 0.2)),
+        (0.5, 0.5),  # a single time stays exact
+        "task",
+        (0, 0.01),
+        (5, 0.05 * jitter),
+        (5, 0.1 * jitter),
+        "hint",
+        (5, 0.05 * jitter),
+    ]
+    pauses, expected = [], [step[1] for step in steps if isinstance(step, tuple)]
 
     async def claim(_types, _count):
-        nonlocal claims
-        claims += 1
-        return claims == 4
+        if steps[0] == "task":
+            del steps[0]
+            return Claim([object()])
+        return Claim([])
+
+    async def next_wake(_types, _looked):
+        return steps[0][0]
 
     async def wait(coro, timeout):
         coro.close()
-        waits.append(timeout)
-        if len(waits) == 6:
-            return True  # a hint resets the backoff
-        if len(waits) == 9:
+        pauses.append(timeout)
+        del steps[0]
+        if steps[:1] == ["hint"]:
+            del steps[0]
+            return True
+        if not steps:
             worker._stopping.set()
         raise TimeoutError
 
-    monkeypatch.setattr(worker, "_claim_batch_and_dispatch", claim)
+    monkeypatch.setattr(worker, "_claim_and_dispatch", claim)
+    monkeypatch.setattr(worker, "_next_wake", next_wake)
     monkeypatch.setattr(worker_module.random, "uniform", lambda _lo, _hi: jitter)
     monkeypatch.setattr(worker_module.asyncio, "wait_for", wait)
     await worker._claim_loop()
-    assert waits == [min(0.2, t * jitter) for t in [0.05, 0.1, 0.2, 0.05, 0.1, 0.2, 0.05, 0.1, 0.2]]
+    assert pauses == pytest.approx(expected)

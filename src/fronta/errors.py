@@ -33,12 +33,32 @@ class NonRetryableError(FrontaError):
     """Raised by a handler to fail the task without retry."""
 
 
+class RunClosed(FrontaError):
+    """The run was cancelled: it takes no new tasks and no retries."""
+
+
+class KeyInUse(FrontaError):
+    """An active task has the `key`: it is not of this run, or this transaction cancels it."""
+
+
+class CancelNeedsFronta(FrontaError):
+    """A cancel in `client.bind(conn).run()`: only a transaction that Fronta commits can cancel."""
+
+
+class StateTooLarge(FrontaError):
+    """The state of a run exceeds its cap (UTF-8 bytes of the JSON encoding)."""
+
+
 class UnknownTaskType(FrontaError):
     """The task type has not been published by any worker."""
 
 
 class TaskNotFound(FrontaError):
     """No task with this id."""
+
+
+class RunNotFound(FrontaError):
+    """No run with this `RunRow.id`."""
 
 
 class NotCancellable(FrontaError):
@@ -57,6 +77,10 @@ class InvalidInput(FrontaError, ValueError):
 
 class SandboxError(FrontaError):
     """The sandbox cannot be set up on this host (probe failed) or a spawn failed."""
+
+
+class MachineError(FrontaError):
+    """A machine gave no result: it does not start, or the connection to it was lost."""
 
 
 class NotRequeueable(FrontaError):

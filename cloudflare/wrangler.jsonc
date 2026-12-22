@@ -1,0 +1,24 @@
+// The Worker behind `fronta.machines.cloudflare`. How to deploy it: REFERENCE.md, "Machines for agents".
+{
+  "name": "fronta-machines", // one Worker for each application
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  "vars": {
+    // Hosts that a machine can reach, only with HTTPS. A host that takes uploads is a way out for
+    // the files of a chat.
+    "HOSTS": ["pypi.org", "files.pythonhosted.org"], // also "*.example.com"
+    "INSTANCE": { "vcpu": 1, "memoryMib": 1024, "diskMb": 4000 }, // you pay for the CPU only in use
+    "SAVE_S": 30, // after the last command, /work is saved to the bucket
+    "IDLE_S": 600, // after the last command, the machine stops
+    "JURISDICTION": "" // "eu": the machines run in the EU; for the files, also give the bucket this jurisdiction. Never change it later: the machines of the old value are not found any more
+  },
+  "containers": [
+    { "class_name": "Machine", "scheduling_policy": "durable_object", "images": { "machine": { "dockerfile": "./Dockerfile" } } }
+  ],
+  "durable_objects": { "bindings": [{ "class_name": "Machine", "name": "MACHINE" }] },
+  "exports": { "Machine": { "type": "durable-object", "storage": "sqlite" } },
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "fronta-machines" }] // for the EU, add "jurisdiction": "eu"
+}
