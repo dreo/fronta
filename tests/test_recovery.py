@@ -19,7 +19,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from fronta import Client, Reason, Settings, State, Worker, hints, postgres, task
 from fronta.model import Applied, NewTask
 from fronta.worker import EXIT_NOT_STORED
-from tests.conftest import FAST, REPO, request_cancel, wait_until, worker_env
+from tests.conftest import FAST, REPO, lease_renewed, request_cancel, wait_until, worker_env
 from tests.workers import In, sleep_task
 
 
@@ -63,6 +63,7 @@ async def test_fencing_rejects_the_stale_completion_of_a_stopped_worker(
     task_id = await client.enqueue(sleep_task, In(n=1, sleep_s=3), retries=1)
     stale = subprocess_worker()
     await wait_until(lambda: running_on(client, task_id, ""), timeout=20)
+    await lease_renewed(conn, task_id)
     first = await client.get_task(task_id)
     stale.send_signal(signal.SIGSTOP)
     async with run_worker(Worker(client, [sleep_task])) as fresh:

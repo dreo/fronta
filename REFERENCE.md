@@ -861,7 +861,7 @@ In a terminal: `systemd-run --user --scope -p Delegate=yes fronta worker tasks:w
 
 Without a cgroup, a process over `cpu_seconds` ends with the exit code 152. And `memory` then also counts memory
 that a program only reserves: Node.js with four or more worker threads ends with `Failed to reserve virtual memory
-for CodeRange` and needs a higher `memory` or None.
+for CodeRange` and needs a higher `memory` or None. Each thread counts with its stack, 8 MiB on every host.
 
 ### What the sandbox does not do
 

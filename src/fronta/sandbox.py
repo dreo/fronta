@@ -419,7 +419,12 @@ def _proxy_env(sandbox: Sandbox) -> dict[str, str]:
 
 def _limit(pid: int, sandbox: Sandbox, *, in_cgroup: bool) -> None:
     """Set the rlimits of the process that will start the program, which inherits them."""
-    limits = {resource.RLIMIT_CORE: (0, 0)}  # the host would store the core file
+    limits = {
+        resource.RLIMIT_CORE: (0, 0),  # the host would store the core file
+        # Each thread reserves this size, and `memory` can count it: 200 threads did not start on a
+        # host with 16 MiB. A program can raise it.
+        resource.RLIMIT_STACK: (8 << 20, sys.maxsize),
+    }
     if sandbox.cpu_seconds is not None:
         seconds = math.ceil(sandbox.cpu_seconds)
         limits[resource.RLIMIT_CPU] = (seconds, seconds + 1)  # SIGXCPU, then SIGKILL

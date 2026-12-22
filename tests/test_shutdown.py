@@ -16,7 +16,7 @@ from fronta import Reason, Sandbox, State, Worker, process_task, sandbox, task
 from fronta import worker as worker_module
 from fronta.model import NewTask
 from fronta.worker import EXIT_FATAL, EXIT_NOT_STORED
-from tests.conftest import own_sandboxes, request_cancel, wait_until
+from tests.conftest import lease_renewed, own_sandboxes, request_cancel, wait_until
 from tests.workers import In, blocker_task, long_proc, sleep_task, stubborn_task
 
 requires_linux = pytest.mark.skipif(
@@ -39,6 +39,8 @@ async def test_graceful_signal_finishes_quick_attempts_and_stops_the_rest(
     proc = subprocess_worker("tests.subworkers:crash_worker")
     await wait_until(lambda: is_running(client, slow), timeout=20)
     await wait_until(lambda: is_running(client, once), timeout=20)
+    for task_id in (quick, slow, once):
+        await lease_renewed(conn, task_id)
     proc.send_signal(sig)
     assert proc.wait(timeout=settings.grace_s + 20) == 0
     finished = await client.get_task(quick)

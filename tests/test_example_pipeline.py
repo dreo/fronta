@@ -1,7 +1,9 @@
 """The pipeline of `examples/pipeline` on a temporary SQLite file."""
 
 import shutil
+import tempfile
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
@@ -78,10 +80,14 @@ async def test_the_cleanup_deletes_old_documents(client):
 
 
 @pytest.mark.skipif(not shutil.which("bwrap"), reason="the sandbox needs bubblewrap")
-async def test_the_sandbox_reads_only_the_inbox(client, folder, tmp_path):
-    (tmp_path / "secret.html").write_text("password")
-    paths = [pipeline.Document(path=str(p)) for p in (folder / "b.html", tmp_path / "secret.html")]
-    inside, outside = await client.enqueue_many(pipeline.convert, paths)
-    await fronta.Worker(client, [pipeline.converter(folder)]).run(until_idle=True)
+async def test_the_sandbox_reads_only_the_inbox(client):
+    with tempfile.TemporaryDirectory(dir="/var/tmp") as name:  # it has its own /tmp
+        inbox, secret = Path(name) / "in", Path(name) / "secret.html"
+        inbox.mkdir()
+        (inbox / "b.html").write_text("<style>x</style><b>one</b>")
+        secret.write_text("password")
+        paths = [pipeline.Document(path=str(p)) for p in (inbox / "b.html", secret)]
+        inside, outside = await client.enqueue_many(pipeline.convert, paths)
+        await fronta.Worker(client, [pipeline.converter(inbox)]).run(until_idle=True)
     assert (await client.get_task(inside)).result["stdout"] == "one\n"
     assert "No such file" in (await client.get_task(outside)).error["stderr"]

@@ -491,9 +491,10 @@ class _Completions:
             # Futures deliver an unexpected write failure to their attempt controllers.
 
     async def close(self) -> None:
-        if self._task is not None:
-            self._task.cancel()
-            await asyncio.gather(self._task, return_exceptions=True)
+        task, self._task = self._task, None  # the worker can run again, on another event loop
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 there

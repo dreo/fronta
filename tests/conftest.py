@@ -259,6 +259,18 @@ def own_sandboxes(task_id: int | None = None, *, worker_pid: int | None = None) 
     return [pid for pid, env in sandbox._proc_environs() if own in env and task in env]
 
 
+async def lease_renewed(conn: psycopg.AsyncConnection[Any], task_id: int) -> None:
+    """Wait until the worker has renewed the lease: then it runs the task, and not only the database
+    says so. Or until the task has ended."""
+    query = "SELECT lease_until FROM fronta.tasks WHERE id = %s"
+    first = await (await conn.execute(query, (task_id,))).fetchone()
+
+    async def changed() -> bool:
+        return await (await conn.execute(query, (task_id,))).fetchone() != first
+
+    await wait_until(changed)
+
+
 async def wait_until(
     predicate: Callable[[], Awaitable[bool]], timeout: float = 10.0, interval: float = 0.05
 ) -> None:
