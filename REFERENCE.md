@@ -899,7 +899,7 @@ for CodeRange` and needs a higher `memory` or None. Each thread counts with its 
 
 **Experimental.** A small Linux computer for each key, for example for each chat of an agent. It starts with the
 first command. It stops when nobody uses it, and its folder `/work` is there again at the next command, also months
-later. [Which way to run a program](README.md#programs-and-agents) compares it with a process task.
+later. [Which way to run a program](README.md#three-ways-to-run-work) compares it with a process task.
 
 ```python
 from fronta.machines.docker import DockerMachines
