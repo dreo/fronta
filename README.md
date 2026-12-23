@@ -82,7 +82,7 @@ async def main() -> None:
         one = Document(customer="small", name="cv.pdf")
         await client.enqueue(summarize, one, limit_key="small")
 
-        await fronta.Worker(client, [summarize]).run(until_idle=True)  # until no task is left
+        await fronta.Worker(client, [summarize]).run(until_idle=True)  # until all are done
 
 
 START = time.monotonic()
@@ -155,16 +155,16 @@ something is wrong, please [open an issue](https://github.com/dreo/fronta/issues
 ## How it works
 
 ```text
-  YOUR APPLICATION            YOUR DATABASE                    YOUR WORKERS
+ YOUR APPLICATION           YOUR DATABASE                   YOUR WORKERS
 
-  .---------------.        .-----------------------.
-  | save document |        | documents, users, ... |
-  |       +       |  one   |-----------------------|     50 starts per second, in total
-  | save its task | -----> | waiting tasks         |     .--------------------------.
-  '---------------' commit |                       |     |                          |
-                           | big    [4][5][6][7].. | --> | [1][2][3]  3 at once     | --> AI
-                           | small                 | --> | [1]        did not wait  |     service
-                           '-----------------------'     '--------------------------'
+ .---------------.        .-----------------------.
+ | save document |        | documents, users, ... |
+ |       +       |  one   |-----------------------|    50 starts per second, in total
+ | save its task | -----> | waiting tasks         |    .-------------------------.
+ '---------------' commit |                       |    |                         |
+                          | big    [4][5][6][7].. | -> | [1][2][3]  3 at once    | -> AI
+                          | small                 | -> | [1]        did not wait |    service
+                          '-----------------------'    '-------------------------'
 ```
 
 - A **task** is an `async def` function with a name and a Pydantic model as its input.
@@ -253,11 +253,11 @@ async def save(session: AsyncSession, customer: str, text: str) -> None:
 **3. Create the tables, set the limit, and start the workers:**
 
 ```bash
-export FRONTA_DSN=postgresql://user:password@localhost/app    # or sqlite:///app.db
+export FRONTA_DSN=postgresql://user:password@localhost/app  # or sqlite:///app.db
 
-fronta db init                                                # once
-fronta limit set ai --rate 50 --running-per-key 3             # once; change it whenever you like
-fronta worker tasks:worker                                    # as many as you need
+fronta db init                                     # once
+fronta limit set ai --rate 50 --running-per-key 3  # once; change it whenever you like
+fronta worker tasks:worker                         # as many as you need
 ```
 
 On PostgreSQL, the tables of Fronta are in a schema of their own (`fronta`), so they do not mix with yours. Do not
@@ -320,7 +320,11 @@ async def cleanup(ctx: fronta.Context, job: Cleanup) -> None: ...
 
 
 await client.set_schedule(
-    "nightly-cleanup", "0 3 * * *", cleanup, Cleanup(older_than_days=30), timezone="Europe/Prague"
+    "nightly-cleanup",
+    "0 3 * * *",
+    cleanup,
+    Cleanup(older_than_days=30),
+    timezone="Europe/Prague",
 )
 ```
 
