@@ -24,7 +24,6 @@ CREATE TABLE IF NOT EXISTS fronta_pauses (
 
 CREATE TABLE IF NOT EXISTS fronta_task_types (
     name          TEXT PRIMARY KEY NOT NULL,
-    executor      TEXT NOT NULL CHECK (executor IN ('asyncio', 'process')),
     input_schema  TEXT NOT NULL,
     output_schema TEXT,                                         -- NULL = any JSON value
     tags          TEXT NOT NULL,
@@ -124,6 +123,16 @@ END;
 
 -- The cancels that the open transaction has recorded; its commit applies and deletes them (see `apply_cancels`).
 CREATE TABLE IF NOT EXISTS fronta_pending_cancels (task_id INTEGER PRIMARY KEY) STRICT;
+
+-- The live text of `ctx.stream`. `run` is the time when the task started, in microseconds, and `start` is
+-- the place in all text of the run, in bytes.
+CREATE TABLE IF NOT EXISTS fronta_stream (
+    task_id INTEGER NOT NULL,
+    run     INTEGER NOT NULL,
+    start   INTEGER NOT NULL,
+    text    TEXT NOT NULL,
+    PRIMARY KEY (task_id, run, start)
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS fronta_subscriptions (
     name          TEXT PRIMARY KEY NOT NULL,

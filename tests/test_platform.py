@@ -1,20 +1,20 @@
-"""Host-platform behavior shared by the worker and Linux process sandbox."""
+"""What depends on the platform: the identity of processes, and Linux as the host of a sandbox."""
 
 from __future__ import annotations
 
 import os
 import socket
-import sys
 from unittest.mock import Mock
 
 import pytest
 
-from fronta import SandboxError, Worker, sandbox
-from tests.workers import echo_proc
+from fronta import Sandbox, SandboxError, Worker, gvisor, processes, program
+from fronta.program import Host, Program
+from tests.workers import sleep_task
 
 
 @pytest.mark.parametrize("matches", [False, True])
-def test_sandbox_identity_is_checked_after_opening_pidfd(monkeypatch, matches):
+def test_a_process_is_pinned_before_its_mark_is_checked(monkeypatch, matches):
     handle = Mock()
     acquired = []
 
@@ -22,51 +22,57 @@ def test_sandbox_identity_is_checked_after_opening_pidfd(monkeypatch, matches):
         acquired.append(pid)
         return handle
 
-    def marker_checked(pid, marker):
-        assert acquired == [pid]  # the numeric PID must be pinned before inspecting /proc
-        assert marker == b"FRONTA_SANDBOX_ID=ours\0"
+    def checked(pid, mark):
+        assert acquired == [pid]
+        assert mark == b"FRONTA_WORKER_ID=ours\0"
         return matches
 
-    monkeypatch.setattr(sandbox.Pidfd, "open", opened)
-    monkeypatch.setattr(sandbox, "_environ_has", marker_checked)
-    result = sandbox._open_marked(123, b"FRONTA_SANDBOX_ID=ours\0")
-    assert result is (handle if matches else None)
-    assert handle.close.call_count == (0 if matches else 1)
-    handle.send_signal.assert_not_called()
+    monkeypatch.setattr(processes.Pidfd, "open", opened)
+    monkeypatch.setattr(processes, "_environ_has", checked)
+    processes._kill_marked(123, b"FRONTA_WORKER_ID=ours\0")
+    assert handle.send_signal.call_count == matches
+    handle.close.assert_called_once()
 
 
 def test_worker_ids_are_unique_without_proc(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sandbox, "_starttime", lambda _pid: None)
+    monkeypatch.setattr(processes, "_starttime", lambda _pid: None)
 
-    first = sandbox.worker_id()
-    second = sandbox.worker_id()
+    first = processes.worker_id()
+    second = processes.worker_id()
 
     assert first != second
     assert first.startswith(f"{socket.gethostname()}:{os.getpid()}:nonce-")
-    monkeypatch.setattr(sandbox, "_starttime", lambda _pid: "123")
-    assert sandbox.is_worker_alive(first) is None
-
-
-def test_process_tasks_report_the_linux_requirement(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sandbox.sys, "platform", "darwin")
-
-    with pytest.raises(SandboxError, match=r"process tasks need Linux.*darwin"):
-        sandbox.require_linux()
+    monkeypatch.setattr(processes, "_starttime", lambda _pid: "123")
+    assert processes.is_worker_alive(first) is None
 
 
 def test_a_missing_worker_pid_is_dead(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sandbox, "_starttime", lambda _pid: None)
+    monkeypatch.setattr(processes, "_starttime", lambda _pid: None)
 
     def missing(_pid: int, _signal: int) -> None:
         raise ProcessLookupError
 
-    monkeypatch.setattr(sandbox.os, "kill", missing)
+    monkeypatch.setattr(processes.os, "kill", missing)
 
     worker = f"{socket.gethostname()}:999999:1"
-    assert sandbox.is_worker_alive(worker) is False
+    assert processes.is_worker_alive(worker) is False
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS platform contract")
-async def test_worker_with_process_tasks_refuses_to_start_on_macos(client) -> None:
-    with pytest.raises(SandboxError, match=r"process tasks need Linux.*darwin"):
-        await Worker(client, [echo_proc]).run()
+async def test_a_sandbox_refuses_to_start_on_macos(client, monkeypatch) -> None:
+    monkeypatch.setattr(gvisor.sys, "platform", "darwin")
+    with pytest.raises(SandboxError, match=r"a sandbox needs Linux; this is darwin"):
+        await Worker(client, [sleep_task], sandboxes=[Sandbox()]).run()
+
+
+@pytest.mark.parametrize(
+    ("argv", "exit_code", "error"),
+    [
+        (["/bin/sh", "-c", "sleep 600 & echo out; exit 3"], 3, b""),
+        (["/no/such/program"], 127, b"cannot start '/no/such/program': No such file or directory"),
+        (["/etc/passwd"], 126, b"cannot start '/etc/passwd': Permission denied"),
+    ],
+)
+async def test_a_program_without_the_help_of_linux(monkeypatch, argv, exit_code, error) -> None:
+    monkeypatch.setattr(program.sys, "platform", "darwin")
+    result = await Program(argv, None, Host(processes.worker_id(), kill_timeout_s=1)).run()
+    assert (result.exit_code, result.stderr.strip()) == (exit_code, error)

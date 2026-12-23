@@ -43,7 +43,7 @@ def stack(dsn, settings) -> Iterator[str]:
     port = free_port()
     targets = ["tests.subworkers:e2e_worker"]
     if LINUX:
-        targets.append("tests.subworkers:e2e_process_worker")
+        targets.append("tests.subworkers:e2e_program_worker")
     workers = [
         subprocess.Popen(  # noqa: S603  # our own CLI, fixed argv
             [fronta_cli(), "worker", target], cwd=REPO, env=env, stderr=subprocess.PIPE
@@ -81,7 +81,7 @@ async def test_end_to_end(client, stack):
         # The worker published its definitions.
         expected_types = {"sleep", "progress", "state"}
         if LINUX:
-            expected_types.add("echo_proc")
+            expected_types.add("echo_program")
         await wait_until(lambda: _has_types(api, expected_types), timeout=30)
 
         # Enqueue via the SDK (an application process), REST and MCP.
@@ -158,7 +158,7 @@ async def _has_types(api, names):
 async def _enqueue_process(api):
     if not LINUX:
         return None
-    response = await api.post("/api/v1/tasks", json={"type": "echo_proc", "input": {"n": 2}})
+    response = await api.post("/api/v1/tasks", json={"type": "echo_program", "input": {"n": 2}})
     assert response.status_code == 201
     return response.json()["id"]
 
@@ -169,7 +169,7 @@ async def _assert_process_result(api, task_id):
     row = (await api.get(f"/api/v1/tasks/{task_id}")).json()
     assert row["result"]["exit_code"] == 0
     assert '{"n":2' in row["result"]["stdout"]
-    assert "FRONTA_DSN" not in row["result"]["stdout"]
+    assert f"FRONTA_TASK_ID={task_id}\n" in row["result"]["stdout"]
 
 
 async def _succeeded(api, task_id):

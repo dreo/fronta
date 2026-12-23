@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from ipaddress import IPv4Address, IPv6Address
@@ -116,11 +117,6 @@ class Waiting(StrEnum):
     NO_STARTS = "no_starts"
     """Only for a task type: nothing holds it, but a task is due for more than a minute, and none
     has started in the last minute. So no worker has this type, or none has a free place."""
-
-
-class Executor(StrEnum):
-    ASYNCIO = "asyncio"
-    PROCESS = "process"
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,7 +243,6 @@ class TaskTypeRow:
     """One row of `fronta.task_types`."""
 
     name: str
-    executor: Executor
     input_schema: dict[str, Any]
     output_schema: dict[str, Any] | None
     tags: list[str]
@@ -263,7 +258,6 @@ class TaskTypeSpec:
     """What a worker publishes for one definition."""
 
     name: str
-    executor: Executor
     input_schema: dict[str, Any]
     output_schema: dict[str, Any] | None
     tags: tuple[str, ...] = ()
@@ -275,7 +269,6 @@ class TaskTypeSpec:
         """sha256 of the canonical JSON of the published fields; stable across processes."""
         canonical = json.dumps(
             {
-                "executor": self.executor.value,
                 "input_schema": self.input_schema,
                 "output_schema": self.output_schema,
                 "tags": self.tags,
@@ -564,8 +557,10 @@ KIB = 1024
 MIB = 1024 * KIB
 GIB = 1024 * MIB
 
-DEFAULT_RO_BINDS = ("/usr", "/etc/alternatives", "/etc/ld.so.cache")
+DEFAULT_FILES = ("/usr", "/etc/alternatives", "/etc/ld.so.cache")
 """The minimal host paths needed to execute a binary on a merged-usr Linux."""
+
+_OWN_PATHS = ("/proc", "/sys", "/dev", "/work", "/run/fronta")
 
 MAX_PORT = 65535
 MAX_HOST_NAME = 253
@@ -619,28 +614,24 @@ def _check_network(network: object) -> tuple[str, ...] | Literal["full"] | None:
 
 @dataclass(frozen=True, slots=True)
 class Sandbox:
-    """Boundary and limits of a process task. `None` takes a limit away.
+    """The boundary and the limits of a program in `ctx.execute`. `None` takes a limit away.
 
     `network`: None for no network, "full" for the network of the host, or a list of the only
     targets: `"api.example.com:443"`, `"*.example.org:443"` (each name below example.org) or an
     address. The program reaches them through the proxy in `HTTP_PROXY` and `HTTPS_PROXY`. A name
     opens only public addresses; a private one must be on the list itself (`"10.0.0.5:443"`).
-    `max_seconds` replaces the attempt timeout of the worker for this process.
-    `memory` and `cpu_seconds` count for the whole sandbox if the worker has a delegated cgroup,
-    otherwise for each process. `max_pids` counts the processes and threads of the program.
-    `files` are host paths that the program can read. `disk` bounds each of `/work`, `/tmp` and
-    `/dev/shm`, `max_output` each of stdout and stderr, in bytes.
+    `files` are paths of the host that the program can read. `memory` (bytes) and `cpu_seconds`
+    count for the whole sandbox; the worker looks about 20 times in a second, so a program can use
+    more for a moment. `max_processes` is about the number of processes at one time. `disk` bounds
+    each of `/tmp`, `/dev/shm` and, without a `folder`, `/work`, in bytes. They are in the memory.
     """
 
     network: Literal["full"] | Sequence[str] | None = None
-    max_seconds: float | None = None
-    cpu_seconds: float | None = 3600
+    files: Sequence[str] = DEFAULT_FILES
     memory: int | None = 2 * GIB
-    max_pids: int | None = 256
-    files: Sequence[str] = DEFAULT_RO_BINDS
-    env: Mapping[str, str] = field(default_factory=dict)
+    cpu_seconds: float | None = 3600
+    max_processes: int | None = 256
     disk: int = 256 * MIB
-    max_output: int = 256 * KIB
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "network", _check_network(self.network))
@@ -649,29 +640,81 @@ class Sandbox:
             raise ValueError(msg)
         object.__setattr__(self, "files", tuple(self.files))
         for path in self.files:
-            if not PurePosixPath(path).is_absolute():
-                msg = f"files entries must be absolute paths, got {path!r}"
+            if not PurePosixPath(path).is_absolute() or path != os.path.normpath(path):
+                msg = f"files must be absolute paths without '..', got {path!r}"
                 raise ValueError(msg)
-        for name in ("max_seconds", "cpu_seconds", "memory", "max_pids", "disk", "max_output"):
+            if path == "/" or path.startswith(_OWN_PATHS):
+                msg = f"{path!r} cannot be one of the files: the sandbox has its own"
+                raise ValueError(msg)
+        for name in ("memory", "cpu_seconds", "max_processes", "disk"):
             value = getattr(self, name)
-            if value is None and name not in {"disk", "max_output"}:
+            if value is None and name != "disk":
                 continue
             if value is None or not 0 < value < math.inf:
                 msg = f"{name} must be positive, got {value!r}"
                 raise ValueError(msg)
-        for key in self.env:
-            if key.startswith("FRONTA_") or "=" in key or not key:
-                msg = f"invalid sandbox env name {key!r} (FRONTA_* names are reserved)"
-                raise ValueError(msg)
 
-    def identity(self) -> tuple[Any, ...]:
-        """Hashable configuration key: one startup probe per distinct value."""
-        return (
-            self.network,
-            self.cpu_seconds,
-            self.memory,
-            self.max_pids,
-            self.files,
-            tuple(sorted(self.env.items())),
-            self.disk,
-        )
+
+type StoppedBy = Literal["time", "memory", "cpu", "processes"]
+
+
+@dataclass(frozen=True, slots=True)
+class ProgramResult:
+    """What is left of a program of `ctx.execute`. All its processes have ended."""
+
+    exit_code: int
+    """128 + N: the signal N ended it. 127: there is no such program."""
+    stdout: bytes
+    stderr: bytes
+    truncated: bool = False
+    """There was more output than `max_output`; this is the end of it."""
+    stopped_by: StoppedBy | None = None
+    """The limit that Fronta stopped it for."""
+    problems: tuple[str, ...] = ()
+    """What the network list of the sandbox refused, in words."""
+
+
+class StreamChunk(NamedTuple):
+    """A part of what a task has written with `ctx.stream`."""
+
+    text: str
+    position: str
+    """Of its end, for `client.stream(id, after=position)` after a lost connection."""
+    restarted: bool = False
+    """The task has started again and writes everything anew: forget the text before."""
+    skipped: int = 0
+    """Bytes that are missing before this text: the task wrote more than Fronta keeps."""
+
+
+class StreamPart(NamedTuple):
+    """One write for one running task. Written twice, it is stored once."""
+
+    task_id: int
+    token: UUID
+    start: int
+    """Its place in all text since the task started, in bytes of UTF-8."""
+    text: str
+    keep_from: int
+    """The store forgets the text before this place, and all of earlier starts."""
+
+
+class StreamPlace(NamedTuple):
+    """How far somebody has read."""
+
+    task_id: int
+    run: int
+    """When the task started, in microseconds: an attempt can have the number of an earlier one."""
+    end: int
+
+
+class StreamNews(NamedTuple):
+    """What is new after a place."""
+
+    known: bool
+    """False: there is no such task."""
+    ended: bool
+    """The task has ended, and `parts` is the rest."""
+    run: int
+    """When it started last; 0 while it waits for a start. Only this one has parts then."""
+    parts: list[tuple[int, int, str]]
+    """Run, start and text, in this order."""

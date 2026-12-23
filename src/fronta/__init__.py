@@ -1,27 +1,21 @@
-"""Fronta: a task queue on PostgreSQL or SQLite, for asyncio functions and sandboxed programs."""
+"""Fronta: background tasks of applications that keep their state in PostgreSQL or SQLite."""
 
 from importlib.metadata import version
 
 from fronta.client import Batch, Client, Feed, Transaction
 from fronta.config import Settings
-from fronta.definitions import (
-    Context,
-    ProcessTaskDefinition,
-    TaskDefinition,
-    process_task,
-    task,
-)
+from fronta.definitions import Context, TaskDefinition, task
 from fronta.errors import (
     CancelNeedsFronta,
     ConfigurationError,
     FrontaError,
     InvalidInput,
     KeyInUse,
-    MachineError,
     NonRetryableError,
     NotCancellable,
     NotRequeueable,
     PayloadTooLarge,
+    ProgramFailed,
     ProgressTooLarge,
     RunClosed,
     RunNotFound,
@@ -34,12 +28,14 @@ from fronta.model import (
     FailedTask,
     LimitRow,
     PauseRow,
+    ProgramResult,
     Reason,
     RunEvent,
     RunRow,
     Sandbox,
     State,
     Stats,
+    StreamChunk,
     SubscriptionStats,
     TaskEvent,
     TaskRow,
@@ -65,13 +61,13 @@ __all__ = [
     "InvalidInput",
     "KeyInUse",
     "LimitRow",
-    "MachineError",
     "NonRetryableError",
     "NotCancellable",
     "NotRequeueable",
     "PauseRow",
     "PayloadTooLarge",
-    "ProcessTaskDefinition",
+    "ProgramFailed",
+    "ProgramResult",
     "ProgressTooLarge",
     "Reason",
     "Run",
@@ -87,6 +83,7 @@ __all__ = [
     "StateTooLarge",
     "Stats",
     "Stop",
+    "StreamChunk",
     "SubscriptionStats",
     "TaskDefinition",
     "TaskEvent",
@@ -101,6 +98,5 @@ __all__ = [
     "Workflow",
     "WorkflowStats",
     "__version__",
-    "process_task",
     "task",
 ]

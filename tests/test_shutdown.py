@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import signal
-import sys
 import threading
 import time
 from collections import Counter
@@ -12,15 +11,26 @@ from typing import Any
 
 import pytest
 
-from fronta import Reason, Sandbox, State, Worker, process_task, sandbox, task
+from fronta import Reason, State, Worker, processes, task
 from fronta import worker as worker_module
 from fronta.model import NewTask
 from fronta.worker import EXIT_FATAL, EXIT_NOT_STORED
-from tests.conftest import handler_runs, lease_renewed, own_sandboxes, request_cancel, wait_until
-from tests.workers import In, blocker_task, long_proc, sleep_task, stubborn_task
-
-requires_linux = pytest.mark.skipif(
-    sys.platform != "linux", reason="sandbox process management requires Linux"
+from tests.conftest import (
+    handler_runs,
+    lease_renewed,
+    needs_linux,
+    own_programs,
+    request_cancel,
+    wait_until,
+)
+from tests.workers import (
+    In,
+    blocker_task,
+    hostile_program,
+    long_program,
+    program_task,
+    sleep_task,
+    stubborn_task,
 )
 
 
@@ -222,7 +232,7 @@ async def test_the_watchdog_thread_ends_with_the_worker(client, run_worker):
     await wait_until(lambda: _threads_back_to(before), timeout=5)
 
 
-@requires_linux
+@needs_linux
 async def test_a_failing_scavenger_does_not_stop_the_reaper(
     client, conn, run_worker, monkeypatch, caplog
 ):
@@ -230,7 +240,7 @@ async def test_a_failing_scavenger_does_not_stop_the_reaper(
         msg = "simulated /proc failure"
         raise OSError(msg)
 
-    monkeypatch.setattr(sandbox, "scavenge_orphans", broken)
+    monkeypatch.setattr(processes, "scavenge_orphans", broken)
     await client.store.publish_types(conn, [sleep_task.spec])
     task_id = await client.store.enqueue(conn, NewTask("sleep", "{}", retries=1))
     stale = (
@@ -241,7 +251,7 @@ async def test_a_failing_scavenger_does_not_stop_the_reaper(
     )[0]
     assert stale is not None
     with caplog.at_level("WARNING", logger="fronta.worker"):
-        async with run_worker(Worker(client, [long_proc, sleep_task])):
+        async with run_worker(Worker(client, [long_program, sleep_task])):
             await wait_until(lambda: _reaped_and_rerun(client, task_id), timeout=20)
     assert any("scavenger failed" in record.message for record in caplog.records)
 
@@ -351,11 +361,11 @@ async def test_a_worker_cancelled_during_a_claim_gives_the_tasks_back(client, mo
     assert (row.state, row.attempt) == (State.QUEUED, 0)
 
 
-@requires_linux
-async def test_a_second_signal_during_phase_two_settles_a_process_runner_and_its_sandbox(
+@needs_linux
+async def test_a_second_signal_during_phase_two_ends_a_hostile_program(
     client, conn, settings, monkeypatch, caplog
 ):
-    """A hostile sandbox plus a release stuck on an outage: the second signal must end it all."""
+    """A hostile program plus a release stuck on an outage: the second signal must end it all."""
 
     async def down(*_args, **_kwargs):
         msg = "simulated outage"
@@ -364,21 +374,15 @@ async def test_a_second_signal_during_phase_two_settles_a_process_runner_and_its
     monkeypatch.setattr(client.store, "complete", down)
     monkeypatch.setattr(worker_module, "_TRANSITION_RETRY_S", 0.1)
     monkeypatch.setattr(worker_module, "_TRANSITION_RETRY_MAX_S", 0.1)
-    hostile = process_task(
-        "hostile_shutdown",
-        ["/bin/sh", "-c", "trap '' TERM; setsid sleep 600 & sleep 600"],
-        input=In,
-        sandbox=Sandbox(max_pids=20),
-    )
-    worker = Worker(client, [hostile])
+    worker = Worker(client, [hostile_program])
     run = asyncio.create_task(worker.run())
     await asyncio.wait_for(worker.started.wait(), 15)
-    task_id = await client.store.enqueue(conn, NewTask("hostile_shutdown", "{}"))
+    task_id = await client.store.enqueue(conn, NewTask("hostile_program", "{}"))
     await wait_until(lambda: _state_is(client, task_id, State.RUNNING), timeout=10)
     await wait_until(lambda: _has_task_marker(task_id), timeout=10)
     with caplog.at_level("ERROR", logger="fronta.worker"):
         worker.request_shutdown()
-        await asyncio.sleep(settings.grace_s + 0.5)  # phase 1 over, phase 2 stops the sandbox
+        await asyncio.sleep(settings.grace_s + 0.5)  # phase 1 over, phase 2 stops the program
         started = time.monotonic()
         worker.request_shutdown()
         assert await asyncio.wait_for(run, 90) == EXIT_NOT_STORED
@@ -390,8 +394,8 @@ async def test_a_second_signal_during_phase_two_settles_a_process_runner_and_its
         if t.get_name().startswith(("attempt-", "renewals", "run-"))
     ]
     assert live == []
-    assert own_sandboxes(task_id) == []
-    assert own_sandboxes() == []
+    assert own_programs(task_id) == []
+    assert own_programs() == []
     assert any("did not confirm" in r.message for r in caplog.records)
 
 
@@ -430,7 +434,7 @@ async def test_an_immediate_shutdown_cuts_a_stuck_unstarted_release_short(
 
 
 async def _has_task_marker(task_id):
-    return bool(own_sandboxes(task_id))
+    return bool(own_programs(task_id))
 
 
 # Folded batch regressions
@@ -461,18 +465,18 @@ async def batch_all_done(conn, ids):
     return rows[0] == len(ids)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="bubblewrap process sandboxes require Linux")
-async def test_process_batch_settles_sandboxes_before_acknowledging_outcomes(
+@needs_linux
+async def test_a_batch_of_programs_is_dead_before_acknowledging_outcomes(
     client, conn, monkeypatch, run_worker
 ):
-    definition = process_task("process_batch", ["/bin/sh", "-c", "sleep 1; cat"], input=In)
+    definition = program_task("batch", ["/bin/sh", "-c", "sleep 1; cat"])
     ids = await batch_seed(client, conn, definition, 12)
     original = client.store.complete
     written = []
 
     async def checked_write(c, batch):
         for outcome in batch:
-            assert not await asyncio.to_thread(own_sandboxes, outcome.id)
+            assert not await asyncio.to_thread(own_programs, outcome.id)
         written.extend(batch)
         return await original(c, batch)
 

@@ -65,12 +65,21 @@ class Settings(BaseSettings):
     run_retention_s: float = Field(90 * 86400.0, ge=0, allow_inf_nan=False)
     purge_interval_s: float = Field(600.0, gt=0, allow_inf_nan=False)
     purge_batch: int = Field(1000, ge=1)
+    stream_retention_s: float = Field(
+        3600.0,
+        ge=0,
+        allow_inf_nan=False,
+        description="The text of `ctx.stream` stays this long after the end of its task.",
+    )
 
     # Caps
     payload_cap: int = Field(MIB, ge=KIB)
     result_cap: int = Field(MIB, ge=KIB)
     progress_cap: int = Field(64 * KIB, ge=64)
     error_cap: int = Field(64 * KIB, ge=KIB)
+    stream_cap: int = Field(
+        MIB, ge=64 * KIB, description="The newest text of `ctx.stream` that stays for each task."
+    )
     run_state_cap: int = Field(64 * KIB, ge=64)
     list_page_size: int = Field(50, ge=1)
     list_page_max: int = Field(200, ge=1)
@@ -92,7 +101,7 @@ class Settings(BaseSettings):
     )
 
     # Sandbox
-    bwrap_path: str = "bwrap"
+    runsc_path: str = Field("runsc", min_length=1, description="The program of gVisor.")
 
     @property
     def renew_timeout_s(self) -> float:

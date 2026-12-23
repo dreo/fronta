@@ -1,0 +1,42 @@
+services:
+  worker:
+    build: .
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 60s # longer than FRONTA_GRACE_S and the end of the programs
+    environment:
+      FRONTA_DSN: postgresql://postgres:postgres@db/postgres
+    volumes: [chats:/srv/chats]
+    networks: [agents]
+    depends_on:
+      db: { condition: service_healthy }
+    # What gVisor needs in a container: 16 system calls more, and no AppArmor profile of Docker.
+    security_opt: ["no-new-privileges:true", "seccomp=./seccomp.json", "apparmor=unconfined"]
+    cap_drop: [ALL]
+    mem_limit: 10g # 4 agents with 2 GB each, and the worker
+    pids_limit: 4000
+    cpus: 4
+
+  key-proxy:
+    image: nginx:1.31-alpine
+    restart: unless-stopped
+    environment:
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:?set it in the file .env}
+      UPSTREAM: ${UPSTREAM:-https://api.anthropic.com}
+    volumes: ["./key-proxy.conf:/etc/nginx/templates/default.conf.template:ro"]
+    networks: { agents: { ipv4_address: 10.89.7.2 } }
+
+  # Only for the tasks of this worker. The data of your application does not belong here.
+  db:
+    image: postgres:18
+    restart: unless-stopped
+    environment: { POSTGRES_PASSWORD: postgres } # reachable only in this network
+    volumes: [db:/var/lib/postgresql]
+    networks: [agents]
+    healthcheck: { test: pg_isready -U postgres, interval: 2s }
+
+networks:
+  # The proxy has a fixed address, which the sandbox can open. All others get one above .128.
+  agents: { ipam: { config: [{ subnet: 10.89.7.0/24, ip_range: 10.89.7.128/25 }] } }
+
+volumes: { chats: {}, db: {} }

@@ -329,13 +329,14 @@ async def test_a_commit_that_has_begun_gives_its_answer_or_says_that_nobody_know
     address, monkeypatch
 ):
     commit = sqlite_file._commit
+    # An answer needs more than the limit and less than twice the limit, also on a slow disk.
+    for limit_s, commit_s, answers in ((1.5, 1.7, True), (0.2, 0.6, False)):
 
-    def slowly(db):
-        time.sleep(0.6)
-        commit(db)
+        def slowly(db, seconds=commit_s):
+            time.sleep(seconds)
+            commit(db)
 
-    monkeypatch.setattr(sqlite_file, "_commit", slowly)
-    for limit_s, answers in ((0.4, True), (0.2, False)):
+        monkeypatch.setattr(sqlite_file, "_commit", slowly)
         settings = Settings(dsn=address, **{**FAST, "statement_timeout_s": limit_s})
         async with Client(settings=settings) as client:
             unknown = pytest.raises(Unavailable, match="nobody knows")

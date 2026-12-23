@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import sys
 import threading
 
 import pytest
@@ -15,12 +14,9 @@ from fronta import Client, Reason, State, Worker, task
 from fronta import worker as worker_module
 from fronta.model import NewTask
 from fronta.worker import EXIT_LOOP_FAILED
-from tests.conftest import handler_runs, own_sandboxes, wait_until
-from tests.workers import In, long_proc, sleep_task
+from tests.conftest import handler_runs, needs_linux, own_programs, wait_until
+from tests.workers import In, long_program, sleep_task
 
-requires_linux = pytest.mark.skipif(
-    sys.platform != "linux", reason="sandbox process management requires Linux"
-)
 WORKER_TASKS = ("attempt-", "renewals", "run-", "stop-", "tick", "listener", "reaper", "purger")
 
 
@@ -185,20 +181,20 @@ async def test_a_failed_background_loop_shuts_the_worker_down_in_order(client, m
     assert live_worker_tasks() == []
 
 
-@requires_linux
-async def test_cancelling_run_kills_a_running_sandbox_and_ends_its_attempt(client, conn):
-    worker = Worker(client, [long_proc])
+@needs_linux
+async def test_cancelling_run_kills_a_running_program_and_ends_its_attempt(client, conn):
+    worker = Worker(client, [long_program])
     run = await _started(worker)
-    task_id = await client.store.enqueue(conn, NewTask("long_proc", "{}", retries=1))
+    task_id = await client.store.enqueue(conn, NewTask("long_program", "{}", retries=1))
     await wait_until(lambda: handler_runs(worker, task_id))
     await wait_until(lambda: _marked(task_id), timeout=10)
     await _cancelled(run, timeout=60)
     row = await client.get_task(task_id)
     assert (row.state, row.reason) == (State.QUEUED, Reason.SHUTDOWN)
-    assert own_sandboxes(task_id) == []
-    assert own_sandboxes() == []
+    assert own_programs(task_id) == []
+    assert own_programs() == []
     assert live_worker_tasks() == []
 
 
 async def _marked(task_id):
-    return bool(own_sandboxes(task_id))
+    return bool(own_programs(task_id))

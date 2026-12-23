@@ -138,7 +138,6 @@ async def test_list_task_types_returns_the_published_definitions(api):
     assert response.status_code == 200
     (row,) = response.json()
     assert row["name"] == "sleep"
-    assert row["executor"] == "asyncio"
     assert row["input_schema"]["properties"]["n"]["type"] == "integer"
     assert row["output_schema"]["properties"]["n"]["type"] == "integer"
     assert (row["limit_name"], row["tags"], row["paused"]) == (None, [], False)

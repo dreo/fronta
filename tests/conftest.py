@@ -34,7 +34,7 @@ import pytest_asyncio
 import uvicorn
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-from fronta import Client, Reason, Settings, State, Worker, sandbox
+from fronta import Client, Reason, Settings, State, Worker, processes
 from fronta.model import Completion
 from fronta.worker import EXIT_FATAL
 from tests import sqlite_conn
@@ -143,7 +143,7 @@ def dsn(request: pytest.FixtureRequest) -> str:
         conn.execute(
             "TRUNCATE fronta.tasks, fronta.task_types, fronta.events, fronta.runs,"
             " fronta.run_events, fronta.subscriptions, fronta.limits, fronta.pauses,"
-            " fronta.pending_cancels RESTART IDENTITY"
+            " fronta.pending_cancels, fronta.stream RESTART IDENTITY"
         )
     return test_dsn
 
@@ -249,14 +249,26 @@ async def running_all(workers: list[Worker[Any]]) -> AsyncIterator[list[Worker[A
         yield workers
 
 
-def own_sandboxes(task_id: int | None = None, *, worker_pid: int | None = None) -> list[int]:
-    """The sandboxed processes of one worker process, by default this one: of a task, or all.
+RUNSC = shutil.which(os.environ.get("FRONTA_RUNSC_PATH", "runsc"))
+needs_gvisor = pytest.mark.skipif(
+    RUNSC is None and not (os.environ.get("CI") and sys.platform == "linux"),
+    reason="needs gVisor: install runsc or set FRONTA_RUNSC_PATH",
+)
+needs_linux = pytest.mark.skipif(sys.platform != "linux", reason="looks into /proc")
 
-    Other test runs on this host have sandboxes too, also for a task with the same id.
+
+def own_programs(task_id: int | None = None, *, worker_pid: int | None = None) -> list[int]:
+    """The processes of programs of one worker process, by default this one: of a task, or all.
+
+    Other test runs on this host have programs too, also for a task with the same id.
     """
-    own = f"{sandbox.WORKER_ENV}={socket.gethostname()}:{worker_pid or os.getpid()}:".encode()
+    owner = f"{processes.WORKER_ENV}={socket.gethostname()}:{worker_pid or os.getpid()}:".encode()
     task = b"" if task_id is None else f"FRONTA_TASK_ID={task_id}\0".encode()
-    return [pid for pid, env in sandbox._proc_environs() if own in env and task in env]
+    found = processes._processes()
+    own = {pid for pid, one in found.items() if owner in one.environ and task in one.environ}
+    while more := {pid for pid, one in found.items() if one.parent in own} - own:
+        own |= more
+    return sorted(own)
 
 
 async def handler_runs(worker: Worker[Any], task_id: int) -> bool:

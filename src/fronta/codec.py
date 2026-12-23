@@ -10,6 +10,8 @@ import json
 import traceback
 from typing import TYPE_CHECKING, Any
 
+from fronta.errors import ProgramFailed
+
 if TYPE_CHECKING:
     from fronta.model import JSON
 
@@ -130,6 +132,8 @@ def encode_capped(value: JSON, cap: int, what: str) -> str:
 def error_metadata(exc: BaseException, cap: int) -> dict[str, Any]:
     """Structured error for a failed attempt: type, message, traceback — truncated to `cap`.
 
+    A program that failed also leaves its exit code and the end of its output.
+
     Always returns a storable value: formatting failures of the exception itself (a broken
     `__str__`, unencodable text) degrade to a placeholder instead of raising.
     """
@@ -142,11 +146,12 @@ def error_metadata(exc: BaseException, cap: int) -> dict[str, Any]:
         tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     except Exception as failure:  # same: the traceback is optional metadata
         tb = f"<traceback unavailable: {type(failure).__qualname__}>"
-    return truncate(
-        {"type": name, "message": sanitize(message), "traceback": sanitize(tb)},
-        cap,
-        keep_tail=("traceback",),
-    )
+    error: dict[str, Any] = {"type": name, "message": sanitize(message), "traceback": sanitize(tb)}
+    if isinstance(exc, ProgramFailed):
+        error["exit_code"] = exc.exit_code
+        error["stdout"] = sanitize(exc.stdout.decode(errors="replace"))
+        error["stderr"] = sanitize(exc.stderr.decode(errors="replace"))
+    return truncate(error, cap, keep_tail=("traceback", "stdout", "stderr"))
 
 
 def truncate(error: dict[str, Any], cap: int, keep_tail: tuple[str, ...] = ()) -> dict[str, Any]:

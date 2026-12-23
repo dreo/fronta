@@ -318,7 +318,7 @@ async def test_bind_needs_an_open_client_on_its_own_event_loop(client, conn, dsn
     thread = threading.Thread(target=asyncio.run, args=(elsewhere(),))
     thread.start()
     await asyncio.to_thread(thread.join)
-    assert raised == ["bind() works only on the event loop that opened the client"]
+    assert raised == ["the client works only on the event loop that opened it"]
     assert await client.list_tasks() == []
 
 

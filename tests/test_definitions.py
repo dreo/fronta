@@ -18,22 +18,17 @@ from pydantic import BaseModel, Field, ValidationError
 from fronta import (
     Client,
     ConfigurationError,
-    InvalidInput,
-    Sandbox,
     Settings,
     Worker,
-    process_task,
     task,
 )
 from fronta.cli import main
-from fronta.model import Executor
 from tests.conftest import fronta_cli
 from tests.workers import In, Out, limited_task, sleep_task
 
 
 def test_task_decorator_builds_a_definition_with_defaults():
     assert sleep_task.name == "sleep"
-    assert sleep_task.executor is Executor.ASYNCIO
     assert sleep_task.input_model is In
     assert sleep_task.output_model is Out
     assert (sleep_task.limit, sleep_task.tags) == (None, ())
@@ -43,22 +38,6 @@ def test_task_decorator_builds_a_definition_with_defaults():
 def test_a_definition_has_only_the_number_of_retries_and_a_time_limit(name):
     with pytest.raises(TypeError, match=name):
         task("t", input=In, **{name: 1})
-    with pytest.raises(TypeError, match=name):
-        process_task("p", ["/bin/true"], input=In, **{name: 1})
-
-
-def test_process_task_carries_argv_and_sandbox():
-    definition = process_task("p", ["/bin/true"], input=In, sandbox=Sandbox(max_pids=4))
-    assert definition.executor is Executor.PROCESS
-    assert definition.argv == ("/bin/true",)
-    assert definition.sandbox.max_pids == 4
-    assert definition.handler is None
-
-
-@pytest.mark.parametrize("argv", ["/usr/bin/jq .", b"/usr/bin/jq"])
-def test_a_command_line_is_no_argv(argv):
-    with pytest.raises(InvalidInput, match=r"list with one text for each argument.*jq"):
-        process_task("p", argv, input=In)
 
 
 async def handle(_ctx, job):
@@ -157,7 +136,7 @@ def test_a_plain_function_is_refused_when_its_module_is_imported(handler):
 
 @pytest.mark.parametrize("wrong", ["sleep", handle, None, In])
 async def test_what_is_no_task_definition_is_named_at_once(wrong, sqlite_dsn):
-    message = r"a task is the object that `@fronta\.task` or `fronta\.process_task` returns, got"
+    message = r"a task is the object that `@fronta\.task` returns, got"
     with pytest.raises(TypeError, match=message):
         Worker(Client(), [wrong])
     async with Client(sqlite_dsn) as client:
@@ -173,15 +152,6 @@ async def test_what_is_no_task_definition_is_named_at_once(wrong, sqlite_dsn):
 def test_a_wrong_limit_name_or_tag_is_rejected(kwargs):
     with pytest.raises(ValueError, match=r"limit|tag"):
         task("t", input=In, **kwargs)(sleep_task.handler)
-
-
-def test_sandbox_rejects_reserved_env_relative_binds_and_non_positive_limits():
-    with pytest.raises(ValueError, match="reserved"):
-        Sandbox(env={"FRONTA_X": "1"})
-    with pytest.raises(ValueError, match="absolute"):
-        Sandbox(files=("usr",))
-    with pytest.raises(ValueError, match="positive"):
-        Sandbox(memory=0)
 
 
 def test_fingerprint_is_stable_and_changes_with_the_published_fields():
@@ -207,7 +177,7 @@ async def _nothing(ctx, inp) -> None: ...
 
 async def test_the_retries_of_the_definition_count_unless_a_call_gives_its_own(client):
     steady = task("steady", input=In, retries=4)(_nothing)
-    program = process_task("program", ["true"], input=In, retries=2)
+    other = task("other", input=In, retries=2)(_nothing)
 
     async def starts(*ids: int) -> list[int]:
         return [(await client.get_task(id)).max_attempts for id in ids]
@@ -216,10 +186,10 @@ async def test_the_retries_of_the_definition_count_unless_a_call_gives_its_own(c
         ids = [await tx.enqueue(steady, In()), await tx.enqueue(steady, In(), retries=0)]
         ids += await tx.enqueue_many(steady, [In(), In()])
     assert await starts(*ids) == [5, 1, 5, 5]
-    ids = [await client.enqueue(program, In()), await client.enqueue(steady, In(), retries=9)]
+    ids = [await client.enqueue(other, In()), await client.enqueue(steady, In(), retries=9)]
     ids += await client.enqueue_many(steady, [In()], retries=1)
     async with client.run(Flow(), "one") as run:
-        ids += [await run.enqueue(steady, In()), *await run.enqueue_many(program, [In()])]
+        ids += [await run.enqueue(steady, In()), *await run.enqueue_many(other, [In()])]
     assert await starts(*ids) == [3, 10, 2, 5, 3]
 
 
@@ -273,7 +243,6 @@ async def test_worker_start_publishes_schemas_and_limits(client, conn, run_worke
     async with run_worker(Worker(client, [sleep_task, limited_task])):
         rows = {row.name: row for row in await client.store.get_task_types(conn)}
     assert set(rows) == {"sleep", "limited"}
-    assert rows["sleep"].executor is Executor.ASYNCIO
     assert rows["sleep"].input_schema == sleep_task.spec.input_schema
     assert rows["sleep"].output_schema == sleep_task.spec.output_schema
     assert rows["sleep"].fingerprint == sleep_task.spec.fingerprint

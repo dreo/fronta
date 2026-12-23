@@ -63,13 +63,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.11.18"
           python-version: ${{ matrix.python }}
-      # The sandbox tests run real bubblewrap sandboxes; the runner allows unprivileged user
-      # namespaces once the AppArmor restriction is lifted for this session.
-      - run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      # The sandbox tests run gVisor. Its package would reload Docker, which runs PostgreSQL here.
+      # The runner allows unprivileged user namespaces once AppArmor does not restrict them.
+      - run: |
+          curl -fsSLO https://storage.googleapis.com/gvisor/releases/release/20261221.0/x86_64/gvisor.tar.zstd
+          echo "d0c91b4fc45192c864f18097fbe455f475c7841c361fa1509686769693525e5eb4f3d30e1ddebc2fa3bd49aca3b9ef954c2459c108c12a290df95ba237db116f  gvisor.tar.zstd" | sha512sum -c
+          sudo tar -C /usr/local/bin -xf gvisor.tar.zstd && rm gvisor.tar.zstd && runsc --version
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       # The committed lock must match pyproject.toml (it is a highest-resolution lock, so the
       # check runs in that mode on every leg); `highest` installs exactly the lock.
@@ -131,7 +134,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: "0.11.18"
           python-version: "3.13"

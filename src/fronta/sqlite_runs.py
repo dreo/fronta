@@ -129,7 +129,7 @@ def _apply_cancels(
         is None
     }
     values = {"now": time.time()}
-    changed = [
+    changed: list[tuple[Any, ...]] = [
         (task_id, *row)
         for task_id in sorted(set(ids))
         if (row := db.execute(_CANCEL, {**values, "id": row_id(task_id)}).fetchone())

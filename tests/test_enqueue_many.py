@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 
 import psycopg
 import pytest
 from psycopg.rows import dict_row, namedtuple_row, scalar_row
 
-from fronta import InvalidInput, PayloadTooLarge, State, Worker
+from fronta import InvalidInput, PayloadTooLarge, State, Worker, transactions
 from tests.conftest import wait_until
 from tests.workers import In, sleep_task
 
@@ -283,7 +284,9 @@ async def test_bind_takes_any_connection_and_never_commits(client, conn, dsn, op
 
 
 @pytest.mark.postgres
-async def test_one_call_wakes_the_workers_once_after_the_commit(client, dsn):
+async def test_one_call_wakes_the_workers_once_after_the_commit(client, dsn, monkeypatch):
+    # Otherwise a commit that takes longer than this gets a second hint, also on a slow disk.
+    monkeypatch.setattr(transactions, "_WAKE_ANYWAY_S", math.inf)
     async with (
         await psycopg.AsyncConnection.connect(dsn, autocommit=True) as listener,
         await psycopg.AsyncConnection.connect(dsn) as caller,

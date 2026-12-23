@@ -17,13 +17,14 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 
-from fronta import Client, Reason, Sandbox, Settings, State, Worker, process_task, proxy, sandbox
-from tests.conftest import FAST, own_sandboxes, wait_until
-from tests.workers import In
+from fronta import Client, Reason, Sandbox, Settings, State, Worker, proxy
+from tests.conftest import FAST, needs_gvisor, own_programs, wait_until
+from tests.workers import In, program_task
 
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="process tasks require Linux")
+pytestmark = needs_gvisor
 
 PUBLIC = "93.184.215.14"
+FORBIDDEN = "urllib.error.HTTPError: HTTP Error 403: Forbidden"
 
 ASK = """
 import socket
@@ -124,9 +125,9 @@ def web_is_public(monkeypatch):
     monkeypatch.setattr(proxy, "_is_public", lambda address: address == "127.0.0.1")
 
 
-def program(code, network, **kwargs):
+def program(code, network, **options):
     argv = ["/usr/bin/python3", "-c", code]
-    return process_task("program", argv, input=In, sandbox=Sandbox(network=network, **kwargs))
+    return program_task("program", argv, Sandbox(network=network), **options)
 
 
 async def run_code(client, run_worker, code, network, timeout=30):
@@ -187,7 +188,7 @@ async def test_a_name_reaches_a_private_address_only_if_the_address_is_listed(
     assert row.state is State.FAILED
     assert row.error["message"] == (
         f"exit code 1; {target} is at 127.0.0.1, a private or local address; only"
-        f" '{web.address}' on the network list opens it"
+        f" '{web.address}' on the network list opens it; {FORBIDDEN}"
     )
     assert web.requests == []
     row = await run_code(client, run_worker, code, [target, web.address])
@@ -206,7 +207,9 @@ async def test_the_error_of_the_task_names_the_refused_host(client, run_worker, 
     code = fetch(f"http://{other.address}/")
     row = await run_code(client, run_worker, code, [web.address])
     assert (row.state, row.reason) == (State.FAILED, Reason.ERROR)
-    assert row.error["message"] == f"exit code 1; {other.address} is not on the network list"
+    assert row.error["message"] == (
+        f"exit code 1; {other.address} is not on the network list; {FORBIDDEN}"
+    )
     assert "HTTP Error 403" in row.error["stderr"]
 
 
@@ -217,7 +220,7 @@ for number in range(8):
     status(f"CONNECT {{number}}.{"x" * 50}.{"y" * 50}.{"z" * 50}.test:1 HTTP/1.1\\r\\n\\r\\n")
 import time; time.sleep(60)
 """
-    task = program(code, ["a.test:1"], max_seconds=1)
+    task = program(code, ["a.test:1"], timeout_s=1)
     async with client:
         async with run_worker(Worker(client, [task])):
             task_id = await client.enqueue(task, In())
@@ -234,7 +237,9 @@ import time; time.sleep(60)
 async def test_a_redirect_opens_no_other_host(client, run_worker, web, other):
     web.redirect = f"http://{other.address}/"
     row = await run_code(client, run_worker, fetch(f"http://{web.address}/"), [web.address])
-    assert row.error["message"] == f"exit code 1; {other.address} is not on the network list"
+    assert row.error["message"] == (
+        f"exit code 1; {other.address} is not on the network list; {FORBIDDEN}"
+    )
 
 
 @pytest.mark.parametrize("network", [None, ["example.com:443"]])
@@ -556,39 +561,7 @@ async def test_the_connections_end_with_the_sandbox(client, run_worker, web):
         await client.cancel(task_id)
         await wait_until(ended)
         assert served() == []
-        assert own_sandboxes() == []
-
-
-async def test_a_program_never_starts_after_a_stop_that_came_before_its_start(
-    client, run_worker, web, monkeypatch
-):
-    """The sandbox is complete when bwrap waits; only then the worker lets the program go."""
-    original, preparing, stopped = sandbox.listen_inside, asyncio.Event(), asyncio.Event()
-
-    async def slow(*args):
-        listener = await original(*args)
-        if armed:
-            preparing.set()
-            await stopped.wait()
-        return listener
-
-    armed = False
-    monkeypatch.setattr(sandbox, "listen_inside", slow)
-    task = program(fetch(f"http://{web.address}/"), [web.address])
-    async with run_worker(Worker(client, [task])):
-        armed = True
-        task_id = await client.enqueue(task, In())
-        await asyncio.wait_for(preparing.wait(), 10)
-        await client.cancel(task_id)
-        await asyncio.sleep(0.3)  # less than the grace period: only the stop has come, no kill
-        stopped.set()
-
-        async def cancelled():
-            return (await client.get_task(task_id)).state is State.CANCELLED
-
-        await wait_until(cancelled, timeout=20)
-    assert web.requests == []
-    assert own_sandboxes() == []
+        assert own_programs() == []
 
 
 # -------------------------------------------------------------------------------- the list

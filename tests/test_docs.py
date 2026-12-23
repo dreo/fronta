@@ -6,31 +6,61 @@ import ast
 import asyncio
 import contextlib
 import inspect
+import os
 import re
 import subprocess
 import sys
 from functools import partial
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import psycopg
 import pytest
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from fronta import Worker
-from tests.conftest import REPO, running, wait_until
+from tests.conftest import REPO, fronta_cli, needs_gvisor, wait_until
 
 README, REFERENCE = ((REPO / name).read_text() for name in ("README.md", "REFERENCE.md"))
 
 # What a reader knows, or what the text says in words.
 IMPORTS = """
-import asyncio, contextlib, tempfile
+import asyncio, contextlib, json, multiprocessing, tempfile
 from collections.abc import AsyncIterator
+from concurrent.futures import ProcessPoolExecutor
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 import fronta, psycopg
 from pydantic import BaseModel
 from words import Text, word_count
+"""
+AROUND_THE_README = """
+from contextlib import asynccontextmanager
+from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
+from tasks import Document, summarize
+
+class Question(BaseModel):
+    text: str
+
+class Message(BaseModel):
+    chat_id: str
+    text: str
+
+async def ask_model(text):
+    for word in "one", " two":
+        yield word
+
+AGENT_SANDBOX = fronta.Sandbox()
+"""
+MY_APP = """
+async def load_text(id: int) -> str:
+    return "a long story"
+
+async def ask_the_model(text: str) -> str:
+    return "a story"
+
+async def save_summary(id: int, summary: str) -> None: ...
 """
 EARLIER = """
 class Mail(BaseModel):
@@ -38,6 +68,9 @@ class Mail(BaseModel):
 
 class Page(BaseModel):
     url: str
+
+class Turn(BaseModel):
+    chat: str
 
 @fronta.task("send_mail", input=Mail)
 async def send_mail(ctx, mail): ...
@@ -64,15 +97,43 @@ class Document(Base):
     body: Mapped[str] = mapped_column(primary_key=True)
 
 
+class OtherBase(DeclarativeBase):
+    pass
+
+
+class UploadedDocument(OtherBase):
+    __tablename__ = "documents"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    text: Mapped[str]
+
+
 def blocks(text: str) -> list[str]:
     return re.findall(r"^```python\n(.*?)^```$", text, re.MULTILINE | re.DOTALL)
+
+
+def named(text: str) -> dict[str, str]:
+    """The examples that are a file: their first line is its name."""
+    return {name[1]: code for code in blocks(text) if (name := re.match(r"# (\w+\.py)", code))}
+
+
+def write_files(folder) -> None:
+    for name, code in (named(README) | named(REFERENCE) | {"my_app.py": MY_APP}).items():
+        (folder / name).write_text(code)
 
 
 def _for_the_store(client, codes: list[str]) -> list[str]:
     """On SQLite with `?` for `%s`, as the text says, and without the errors of psycopg."""
     if not client.settings.dsn.startswith("sqlite:"):
         return codes
-    return [code.replace("(%s)", "(?)") for code in codes if "psycopg.errors" not in code]
+    codes = [code for code in codes if "psycopg.errors" not in code]
+    return [re.sub(r"\(%s(, %s)*\)", lambda m: m[0].replace("%s", "?"), code) for code in codes]
+
+
+def _engine(dsn: str) -> AsyncEngine:
+    if dsn.startswith("sqlite:"):
+        return create_async_engine(dsn.replace("sqlite:", "sqlite+aiosqlite:"))
+    connect = partial(psycopg.AsyncConnection.connect, dsn)
+    return create_async_engine("postgresql+psycopg://", async_creator=connect)
 
 
 async def execute(code: str, names: dict[str, Any]) -> None:
@@ -107,50 +168,125 @@ async def consuming(code: str, names: dict[str, Any], client):
 
 @pytest.fixture
 async def names(tmp_path, monkeypatch, dsn, conn):
-    """After the first two steps of the README: `words.py` in an empty directory."""
-    code, change = blocks(README)[:2]
-    (tmp_path / "words.py").write_text(re.sub("(?m)^client = .*\n", change, code))
+    """What the examples have around them: their files and the tables of the application."""
+    write_files(tmp_path)
     monkeypatch.syspath_prepend(tmp_path)
     monkeypatch.setenv("FRONTA_DSN", dsn)
     for table in ("documents (body text)", "customers (mail text UNIQUE)"):
         await conn.execute(f"DROP TABLE IF EXISTS {table.split()[0]}")
         await conn.execute(f"CREATE TABLE {table}")
-    names: dict[str, Any] = {"__name__": "example"}
+    names: dict[str, Any] = {"__name__": "example", "AsyncSession": AsyncSession}
     await execute(IMPORTS, names)
     yield names
-    del sys.modules["words"]
+    for module in ("words", "tasks", "my_app"):
+        sys.modules.pop(module, None)
 
 
-async def test_the_first_example_needs_no_server(tmp_path):
-    (tmp_path / "words.py").write_text(blocks(README)[0])
+async def _output(folder, *command: str, **env: str) -> list[str]:
     process = await asyncio.create_subprocess_exec(
-        sys.executable, "words.py", cwd=tmp_path, stdout=asyncio.subprocess.PIPE
+        *command, cwd=folder, env={**os.environ, **env}, stdout=asyncio.subprocess.PIPE
     )
-    assert (await process.communicate())[0] == b"{'words': 2}\n"
+    output, _ = await asyncio.wait_for(process.communicate(), 30)
+    assert process.returncode == 0
+    return output.decode().splitlines()
 
 
-async def test_readme(names, client, conn, capsys):
-    for code in _for_the_store(client, blocks(README)[2:]):
-        names["client"] = client
-        async with running(Worker(client, [names["word_count"]])):
-            await execute(code, names)
-        if test := names.pop("test_word_count", None):
-            await test()
-    assert "words: 5" in capsys.readouterr().out
-    documents = await conn.execute("SELECT body FROM documents")
-    assert await documents.fetchall() == [("hello world",)]
+async def test_the_first_program_shows_that_nobody_waits_for_the_big_customer(tmp_path):
+    (tmp_path / "demo.py").write_text(named(README)["demo.py"])
+    lines = await _output(tmp_path, sys.executable, "demo.py")
+    order = [re.sub(r"^\d+ s  | is ready$", "", line) for line in lines]
+    assert set(order[:4]) == {"big: 1.pdf", "big: 2.pdf", "big: 3.pdf", "small: cv.pdf"}
+    assert len(order) == 10
+
+
+async def test_the_commands_of_the_readme(names, tmp_path, dsn, client):
+    shell = re.findall(r"(?m)^fronta ((?:db|limit|worker) .*?) +#", README)
+    init, limit, worker = (line.split() for line in shell)
+    for arguments in (init, limit):
+        await _output(tmp_path, fronta_cli(), *arguments, FRONTA_DSN=dsn)
+    (ai,) = await client.limits()
+    assert (ai.rate, ai.running_per_key) == (50, 3)
+    await execute("from tasks import Document, summarize", names)
+    task_id = await client.enqueue(names["summarize"], names["Document"](id=1))
+    env = {**os.environ, "FRONTA_DSN": dsn}
+    process = await asyncio.create_subprocess_exec(fronta_cli(), *worker, cwd=tmp_path, env=env)
+
+    async def done():
+        return (await client.get_task(task_id)).state == "succeeded"
+
+    try:
+        await wait_until(done, timeout=30)
+    finally:
+        process.terminate()
+        await asyncio.wait_for(process.wait(), 30)
+
+
+async def test_readme(names, dsn, client, conn):
+    number = "INTEGER" if dsn.startswith("sqlite:") else "serial"
+    await conn.execute("DROP TABLE documents")
+    await conn.execute(f"CREATE TABLE documents (id {number} PRIMARY KEY, text text)")
+    names |= {"client": client, "UploadedDocument": UploadedDocument}
+    await execute(AROUND_THE_README, names)
+    files = named(README).values()
+    for code in _for_the_store(client, [c for c in blocks(README) if c not in files]):
+        await execute(code, names)
+    await client.set_limit("ai", rate=50, running_per_key=3)
+    assert await names["upload"]("ada", "a short story") == {"id": 1}
+    engine = _engine(dsn)
+    async with AsyncSession(engine) as session:
+        await names["save"](session, "ada", "a long story")
+    await engine.dispose()
+    documents = [names["Document"](id=n) for n in (3, 4, 5)]
+    for _ in "12":  # a second call changes nothing
+        await names["start_report"]("customer-42", documents)
+
+    (cleanup,) = await client.list_tasks(type="cleanup")
+    assert cleanup.run_at.astimezone(ZoneInfo("Europe/Prague")).hour == 3
+    await client.remove_schedule("nightly-cleanup")
+    tasks = [names["summarize"], names["send_report"]]
+    await Worker(client, tasks, workflows=[names["Report"]()]).run(until_idle=True)
+    done = [(t.type, (await client.get_task(t.id)).input) for t in await client.list_tasks()]
+    assert sorted(done, key=str) == [
+        ("cleanup", {"older_than_days": 30}),
+        ("send_report", {"id": "customer-42"}),
+        *(("summarize", {"id": n}) for n in (1, 2, 3, 4, 5)),
+    ]
+    assert {t.state for t in await client.list_tasks()} == {"succeeded", "cancelled"}
+    rows = await (await conn.execute("SELECT * FROM documents ORDER BY id")).fetchall()
+    assert rows == [(1, "a short story"), (2, "a long story")]
+
+    question = await client.enqueue(names["answer"], names["Question"](text="?"))
+    await Worker(client, [names["answer"]]).run(until_idle=True)
+    response = await names["live"](question)
+    assert "".join([text async for text in response.body_iterator]) == "one two"
+
+    test: dict[str, Any] = {"__name__": "test_tasks"}
+    await execute(named(README)["test_tasks.py"], test)
+    await test["test_a_document_gets_its_summary"]()
+
+
+@needs_gvisor
+async def test_the_code_of_a_stranger_in_the_readme(client):
+    (code,) = (code for code in blocks(README) if "run_python" in code)
+    names: dict[str, Any] = {"__name__": "example"}
+    await execute(IMPORTS.replace("from words import Text, word_count", ""), names)
+    await execute(code, names)
+    good, bad = await client.enqueue_many(
+        names["run_python"],
+        [names["Script"](code=c) for c in ("print(6 * 7)", "print(open('/etc/shadow').read())")],
+    )
+    await Worker(client, [names["run_python"]]).run(until_idle=True)
+    assert (await client.get_task(good)).result == "42\n"
+    assert "FileNotFoundError" in (await client.get_task(bad)).error["message"]
 
 
 async def test_reference(names, dsn, client):
-    if dsn.startswith("sqlite:"):
-        engine = create_async_engine(dsn.replace("sqlite:", "sqlite+aiosqlite:"))
-    else:
-        connect = partial(psycopg.AsyncConnection.connect, dsn)
-        engine = create_async_engine("postgresql+psycopg://", async_creator=connect)
-    names |= {"client": client, "engine": engine, "AsyncSession": AsyncSession}
+    engine = _engine(dsn)
+    names |= {"client": client, "engine": engine}
     names["Document"] = Document
     await execute(EARLIER, names)
-    for code in _for_the_store(client, blocks(REFERENCE)):
+    files = named(REFERENCE).values()
+    for code in _for_the_store(client, [c for c in blocks(REFERENCE) if c not in files]):
         if "subscribe(" in code:
             async with consuming(code, names, client):
                 for n in "123":
@@ -164,6 +300,15 @@ async def test_reference(names, dsn, client):
         if test := names.pop("test_page_is_fetched_again", None):
             await test()
     await engine.dispose()
+
+    text = names["Text"](text="one two")
+    live, size = [await client.enqueue(names[name], text) for name in ("tell", "count")]
+    await Worker(client, [names["tell"]]).run(until_idle=True)
+    await Worker(client, [names["count"]], lifespan=names["processes"]).run(until_idle=True)
+    messages = [message async for message in names["send_to_browser"](live)]
+    assert re.findall("data: (.*)", "".join(messages)) == ['"one two "']
+    assert (await client.get_task(size)).result == 7
+
     order = names["Order"](id="7")
     await names["ask"](order)
     assert [await names["answer"](order, text) for text in ("yes", "no")] == [True, False]
@@ -181,9 +326,7 @@ async def test_reference(names, dsn, client):
 
 
 async def test_the_examples_pass_a_strict_type_check(tmp_path):
-    for code in blocks(README):
-        if name := re.match(r"# (\w+\.py)", code):
-            (tmp_path / name[1]).write_text(code)
+    write_files(tmp_path)
     command = [sys.executable, "-m", "mypy", "--strict", "--config-file=", tmp_path, "examples"]
     process = await asyncio.create_subprocess_exec(*command, cwd=REPO, stdout=subprocess.PIPE)
     output, _ = await process.communicate()
@@ -197,7 +340,10 @@ def test_links():
 
     texts = {"README.md": README, "REFERENCE.md": REFERENCE}
     for name, text in texts.items():
-        for file, anchor in re.findall(r"\]\(([\w./]*)(?:#([\w-]+))?\)", text):
+        # PyPI also shows the README, so its links to other files are complete addresses.
+        ours = r"https://github\.com/dreo/fronta/(?:blob|tree)/main/"
+        local = re.sub(rf"(?m)^\[\w+\]: {ours}(\S+)$", r"[](\1)", text)
+        for file, anchor in re.findall(r"\]\(([\w./]*)(?:#([\w-]+))?\)", local):
             assert (REPO / file).exists(), file
             if anchor:
                 assert anchor in anchors(texts[file or name]), f"{file}#{anchor} in {name}"

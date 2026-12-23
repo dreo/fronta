@@ -38,6 +38,7 @@ from fronta.model import (
     check_name,
 )
 from fronta.store import key_cancelled
+from fronta.stream import StreamReaders
 from fronta.transactions import OpenTransactions
 from fronta.workflow import Run, check_run_id, workflow_name
 
@@ -55,6 +56,7 @@ if TYPE_CHECKING:
         LimitRow,
         RunDetail,
         RunRow,
+        StreamChunk,
         TaskEvent,
         TaskRow,
         TaskSummary,
@@ -381,6 +383,7 @@ class Client:
         self._listeners: set[Callable[[Hint], None]] = set()  # the workers of this process
         self._loop: asyncio.AbstractEventLoop | None = None  # while it is open
         self._bound: OpenTransactions | None = None  # a new one for each time that it is open
+        self._streams: StreamReaders | None = None  # the same
 
     @cached_property
     def settings(self) -> Settings:
@@ -419,6 +422,7 @@ class Client:
                 await self.store.open()
                 self._loop = asyncio.get_running_loop()
                 self._bound = OpenTransactions(self.store.in_transaction, self._wake)
+                self._streams = StreamReaders(self.store)
             self._users += 1
         return self
 
@@ -435,7 +439,9 @@ class Client:
                 self._users -= 1
                 if self._users == 0 and self._bound is not None:
                     self._bound.close()
-                    self._loop = self._bound = None
+                    if self._streams is not None:
+                        await self._streams.close()
+                    self._loop = self._bound = self._streams = None
                     await self.store.close(immediate=immediate)
 
     def _check_open(self) -> OpenTransactions:
@@ -443,7 +449,7 @@ class Client:
             msg = "the client is not open: use `async with client:` or `await client.open()`"
             raise RuntimeError(msg)
         if asyncio.get_running_loop() is not self._loop:
-            msg = "bind() works only on the event loop that opened the client"
+            msg = "the client works only on the event loop that opened it"
             raise RuntimeError(msg)
         return self._bound
 
@@ -657,6 +663,22 @@ class Client:
             msg = f"no task {id}"
             raise TaskNotFound(msg)
         return row
+
+    async def stream(self, id: int, *, after: str | None = None) -> AsyncIterator[StreamChunk]:
+        """What the task writes with `ctx.stream`: first the text until now, then live, to its end.
+
+        It ends when the task has ended. After a lost connection, `after` (the `position` of the
+        last chunk) continues there. Many readers in one process cost the database one query.
+        """
+        self._check_open()
+        assert self._streams is not None  # noqa: S101  # the client is open
+        chunks = self._streams.read(id, after)
+        while True:
+            async with self._advised():
+                chunk = await anext(chunks, None)
+            if chunk is None:
+                return
+            yield chunk
 
     async def list_tasks(  # noqa: PLR0913  # one parameter for each filter
         self,

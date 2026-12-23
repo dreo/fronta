@@ -1,8 +1,10 @@
 """Domain exceptions.
 
 They live in one bottom-layer module because they form the public API surface (`fronta.X`) and are
-raised and handled across layers (codec -> executors -> worker/server).
+raised and handled across layers (codec -> handlers -> worker/server).
 """
+
+from __future__ import annotations
 
 
 class FrontaError(Exception):
@@ -76,11 +78,33 @@ class InvalidInput(FrontaError, ValueError):
 
 
 class SandboxError(FrontaError):
-    """The sandbox cannot be set up on this host (probe failed) or a spawn failed."""
+    """The sandbox does not work on this host, so the program did not run or was stopped."""
 
 
-class MachineError(FrontaError):
-    """A machine gave no result: it does not start, or the connection to it was lost."""
+class ProgramFailed(FrontaError):
+    """A program of `ctx.execute` ended with another exit code than 0, or a limit stopped it."""
+
+    def __init__(
+        self,
+        exit_code: int,
+        stdout: bytes = b"",
+        stderr: bytes = b"",
+        stopped_by: str | None = None,
+        problems: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(exit_code, stdout, stderr, stopped_by, problems)
+        self.exit_code = exit_code
+        self.stdout = stdout
+        self.stderr = stderr
+        self.stopped_by = stopped_by
+        self.problems = problems
+
+    def __str__(self) -> str:
+        why = f"exit code {self.exit_code}"
+        if self.stopped_by is not None:
+            why = f"stopped by its limit: {self.stopped_by}"
+        lines = self.stderr.decode(errors="replace").strip().splitlines()
+        return "; ".join([why, *self.problems, *(line[:500] for line in lines[-1:])])
 
 
 class NotRequeueable(FrontaError):
