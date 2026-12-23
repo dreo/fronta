@@ -35,17 +35,18 @@ from pydantic import BaseModel
 from words import Text, word_count
 """
 AROUND_THE_README = """
-class Receipt(BaseModel):
-    email: str
-    item: str
+from contextlib import asynccontextmanager
+from fastapi import FastAPI
+from tasks import Document, summarize
+"""
+MY_APP = """
+async def load_text(id: int) -> str:
+    return "a long story"
 
-@fronta.task("send_receipt", input=Receipt)
-async def send_receipt(ctx, receipt): ...
+async def ask_the_model(text: str) -> str:
+    return "a story"
 
-async def ask_the_model(document_id):
-    return "short"
-
-from tasks import Welcome, send_welcome
+async def save_summary(id: int, summary: str) -> None: ...
 """
 EARLIER = """
 class Mail(BaseModel):
@@ -79,9 +80,14 @@ class Document(Base):
     body: Mapped[str] = mapped_column(primary_key=True)
 
 
-class User(Base):
-    __tablename__ = "users"
-    email: Mapped[str] = mapped_column(primary_key=True)
+class OtherBase(DeclarativeBase):
+    pass
+
+
+class UploadedDocument(OtherBase):
+    __tablename__ = "documents"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    text: Mapped[str]
 
 
 def blocks(text: str) -> list[str]:
@@ -91,6 +97,11 @@ def blocks(text: str) -> list[str]:
 def named(text: str) -> dict[str, str]:
     """The examples that are a file: their first line is its name."""
     return {name[1]: code for code in blocks(text) if (name := re.match(r"# (\w+\.py)", code))}
+
+
+def write_files(folder) -> None:
+    for name, code in (named(README) | named(REFERENCE) | {"my_app.py": MY_APP}).items():
+        (folder / name).write_text(code)
 
 
 def _for_the_store(client, codes: list[str]) -> list[str]:
@@ -141,73 +152,95 @@ async def consuming(code: str, names: dict[str, Any], client):
 @pytest.fixture
 async def names(tmp_path, monkeypatch, dsn, conn):
     """What the examples have around them: their files and the tables of the application."""
-    for name, code in (named(README) | named(REFERENCE)).items():
-        (tmp_path / name).write_text(code)
+    write_files(tmp_path)
     monkeypatch.syspath_prepend(tmp_path)
     monkeypatch.setenv("FRONTA_DSN", dsn)
-    tables = ("documents (body text)", "customers (mail text UNIQUE)", "users (email text)")
-    for table in (*tables, "orders (email text, item text)"):
+    for table in ("documents (body text)", "customers (mail text UNIQUE)"):
         await conn.execute(f"DROP TABLE IF EXISTS {table.split()[0]}")
         await conn.execute(f"CREATE TABLE {table}")
     names: dict[str, Any] = {"__name__": "example", "AsyncSession": AsyncSession}
     await execute(IMPORTS, names)
     yield names
-    for module in ("words", "tasks"):
+    for module in ("words", "tasks", "my_app"):
         sys.modules.pop(module, None)
 
 
-async def test_the_quick_start_needs_no_server(tmp_path):
-    (tmp_path / "tasks.py").write_text(named(README)["tasks.py"])
-    first = await asyncio.create_subprocess_exec(sys.executable, "tasks.py", cwd=tmp_path)
-    assert await asyncio.wait_for(first.wait(), 30) == 0
-    command = [fronta_cli(), "worker", "tasks:worker"]
-    env = {**os.environ, "PYTHONUNBUFFERED": "1"}
-    pipe = asyncio.subprocess.PIPE
-    second = await asyncio.create_subprocess_exec(*command, cwd=tmp_path, stdout=pipe, env=env)
+async def _output(folder, *command: str, **env: str) -> list[str]:
+    process = await asyncio.create_subprocess_exec(
+        *command, cwd=folder, env={**os.environ, **env}, stdout=asyncio.subprocess.PIPE
+    )
+    output, _ = await asyncio.wait_for(process.communicate(), 30)
+    assert process.returncode == 0
+    return output.decode().splitlines()
+
+
+async def test_the_first_program_shows_that_nobody_waits_for_the_big_customer(tmp_path):
+    (tmp_path / "demo.py").write_text(named(README)["demo.py"])
+    lines = await _output(tmp_path, sys.executable, "demo.py")
+    order = [re.sub(r"^\d+ s  | is ready$", "", line) for line in lines]
+    assert set(order[:4]) == {"big: 1.pdf", "big: 2.pdf", "big: 3.pdf", "small: cv.pdf"}
+    assert len(order) == 10
+
+
+async def test_the_commands_of_the_readme(names, tmp_path, dsn, client):
+    shell = re.findall(r"(?m)^fronta ((?:db|limit|worker) .*?) +#", README)
+    init, limit, worker = (line.split() for line in shell)
+    for arguments in (init, limit):
+        await _output(tmp_path, fronta_cli(), *arguments, FRONTA_DSN=dsn)
+    (ai,) = await client.limits()
+    assert (ai.rate, ai.running_per_key) == (50, 3)
+    await execute("from tasks import Document, summarize", names)
+    task_id = await client.enqueue(names["summarize"], names["Document"](id=1))
+    env = {**os.environ, "FRONTA_DSN": dsn}
+    process = await asyncio.create_subprocess_exec(fronta_cli(), *worker, cwd=tmp_path, env=env)
+
+    async def done():
+        return (await client.get_task(task_id)).state == "succeeded"
+
     try:
-        line = await asyncio.wait_for(second.stdout.readline(), 30)
+        await wait_until(done, timeout=30)
     finally:
-        second.terminate()
-        await asyncio.wait_for(second.wait(), 30)
-    assert line == b"sending a mail to ada@example.com\n"
-    assert f"prints: {line.decode()}" in README
+        process.terminate()
+        await asyncio.wait_for(process.wait(), 30)
 
 
 async def test_readme(names, dsn, client, conn):
-    names |= {"client": client, "User": User}
+    number = "INTEGER" if dsn.startswith("sqlite:") else "serial"
+    await conn.execute("DROP TABLE documents")
+    await conn.execute(f"CREATE TABLE documents (id {number} PRIMARY KEY, text text)")
+    names |= {"client": client, "UploadedDocument": UploadedDocument}
     await execute(AROUND_THE_README, names)
     files = named(README).values()
     for code in _for_the_store(client, [c for c in blocks(README) if c not in files]):
         await execute(code, names)
-    await names["buy"]("ada@example.com", "a book")
+    await client.set_limit("ai", rate=50, running_per_key=3)
+    assert await names["upload"]("ada", "a short story") == {"id": 1}
     engine = _engine(dsn)
     async with AsyncSession(engine) as session:
-        await names["sign_up"](session, "ada@example.com")
+        await names["save"](session, "ada", "a long story")
     await engine.dispose()
-    documents = [names["Document"](id=n) for n in range(3)]
+    documents = [names["Document"](id=n) for n in (3, 4, 5)]
     for _ in "12":  # a second call changes nothing
         await names["start_report"]("customer-42", documents)
 
     (cleanup,) = await client.list_tasks(type="cleanup")
     assert cleanup.run_at.astimezone(ZoneInfo("Europe/Prague")).hour == 3
     await client.remove_schedule("nightly-cleanup")
-    tasks = [names[n] for n in ("send_receipt", "send_welcome", "summarize", "send_report")]
+    tasks = [names["summarize"], names["send_report"]]
     await Worker(client, tasks, workflows=[names["Report"]()]).run(until_idle=True)
     done = [(t.type, (await client.get_task(t.id)).input) for t in await client.list_tasks()]
     assert sorted(done, key=str) == [
         ("cleanup", {"older_than_days": 30}),
-        ("send_receipt", {"email": "ada@example.com", "item": "a book"}),
         ("send_report", {"id": "customer-42"}),
-        ("send_welcome", {"email": "ada@example.com"}),
-        *(("summarize", {"id": n}) for n in (0, 1, 2, 7)),
+        *(("summarize", {"id": n}) for n in (1, 2, 3, 4, 5)),
     ]
     assert {t.state for t in await client.list_tasks()} == {"succeeded", "cancelled"}
-    for table, row in (("orders", ("ada@example.com", "a book")), ("users", ("ada@example.com",))):
-        assert await (await conn.execute(f"SELECT * FROM {table}")).fetchall() == [row]  # noqa: S608
+    rows = await (await conn.execute("SELECT * FROM documents ORDER BY id")).fetchall()
+    assert rows == [(1, "a short story"), (2, "a long story")]
 
     test: dict[str, Any] = {"__name__": "test_tasks"}
     await execute(named(README)["test_tasks.py"], test)
-    await test["test_send_welcome"]()
+    await test["test_a_document_gets_its_summary"]()
 
 
 @pytest.mark.skipif(shutil.which("bwrap") is None, reason="needs bwrap")
@@ -263,8 +296,7 @@ async def test_reference(names, dsn, client):
 
 
 async def test_the_examples_pass_a_strict_type_check(tmp_path):
-    for name, code in (named(README) | named(REFERENCE)).items():
-        (tmp_path / name).write_text(code)
+    write_files(tmp_path)
     command = [sys.executable, "-m", "mypy", "--strict", "--config-file=", tmp_path, "examples"]
     process = await asyncio.create_subprocess_exec(*command, cwd=REPO, stdout=subprocess.PIPE)
     output, _ = await process.communicate()
