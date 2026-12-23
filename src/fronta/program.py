@@ -167,7 +167,7 @@ class Program:
         if isinstance(self.argv, str | bytes) or not self.argv:
             msg = f"a program is a list of its name and arguments, got {self.argv!r}"
             raise ValueError(msg)
-        self.argv = [os.fspath(word) for word in self.argv]
+        self.argv = argv = [os.fspath(word) for word in self.argv]
         if self.sandbox is not None and not isinstance(self.sandbox, Sandbox):
             msg = f"sandbox must be a `fronta.Sandbox` or None, got {self.sandbox!r}"
             raise TypeError(msg)
@@ -178,7 +178,7 @@ class Program:
             if "\0" in name + value:
                 msg = f"the variable {name!r} has a NUL character"
                 raise ValueError(msg)
-        if any("\0" in word for word in self.argv):
+        if any("\0" in word for word in argv):
             msg = "an argument of the program has a NUL character"
             raise ValueError(msg)
         if self.timeout_s is not None and not 0 < self.timeout_s < math.inf:
