@@ -366,46 +366,73 @@ worker = fronta.Worker(client, [summarize, send_report], workflows=[Report()])
 Fronta saves `run.state` together with the new tasks, so each result counts once, also if a worker crashes. The
 [reference][workflows] shows more, for example a person who must approve.
 
-### Run code that you do not trust
+### Show the result while the task writes it
 
-A user or an AI model wrote some Python code. Run it in a sandbox (only on Linux, after `apt install bubblewrap`):
+An AI model answers word by word. The task runs in a worker, but the browser of the user is connected to your web
+application. `ctx.stream` brings the text from one to the other, through your database:
+
+```python
+@fronta.task("answer", input=Question)
+async def answer(ctx: fronta.Context, question: Question) -> None:
+    text = ""
+    async for piece in ask_model(question.text):
+        await ctx.stream(piece)
+        text += piece
+    ...  # save the complete text in your own table
+
+
+@app.get("/answers/{task_id}")
+async def live(task_id: int) -> StreamingResponse:  # check first that this user may see it
+    return StreamingResponse(chunk.text async for chunk in client.stream(task_id))
+```
+
+New text comes after about 0.3 s, and a user who opens the page later sees all of it. A task that writes without end
+does not harm the database: Fronta writes in small batches and keeps only the newest text. [More about it][live].
+
+### Run a program, also one that you do not trust
+
+A task can run any program: `ffmpeg`, a script, or code that a user or an AI model wrote. This one runs in a sandbox:
 
 ```python
 class Script(BaseModel):
     code: str
 
 
-run_python = fronta.process_task(
-    "run_python",
-    ["/usr/bin/python3", "-I", "-c", "import json, sys; exec(json.load(sys.stdin)['code'])"],
-    input=Script,
-    sandbox=fronta.Sandbox(max_seconds=10, memory=256 << 20, network=["pypi.org:443"]),
-)
+SANDBOX = fronta.Sandbox(memory=256 << 20, network=["pypi.org:443"])
+
+
+@fronta.task("run_python", input=Script, timeout_s=10)
+async def run_python(ctx: fronta.Context, script: Script) -> str:
+    result = await ctx.execute(["/usr/bin/python3", "-I", "-"], stdin=script.code, sandbox=SANDBOX)
+    return result.stdout.decode()
 ```
 
-It is a task like each other: `Script(code="print(6 * 7)")` gives the result `{"stdout": "42\n", "exit_code": 0, ...}`.
-The program sees `/usr`, but not your files, your environment or your database, and it reaches only the hosts in the
-list. The sandbox shares the kernel of the computer: read [what it does not protect from][sandbox].
+The program sees the system in `/usr`, but not your files, your secrets or your database, and it reaches only the hosts
+in the list. When the task ends, is cancelled or takes too long, all processes of the program are dead.
 
-### Give each AI agent its own computer
+The sandbox is [gVisor](https://gvisor.dev), which gives each program its own kernel. It needs Linux and no root, and
+works on a small virtual server and in Docker. For programs of your own, `sandbox=None` starts an ordinary process.
 
-*Experimental.* An agent that works with a shell needs files that stay. Give each chat a small Linux machine:
+### Run an AI agent like Claude Code or Codex
+
+Such an agent runs commands and reads what strangers wrote, so it belongs in the sandbox. Give each chat a folder: its
+files and the memory of the agent stay there, for the next message in two hours or in two months.
 
 ```python
-from fronta.machines.docker import DockerMachines
-
-machines = DockerMachines("my-agent-image")  # in production: CloudflareMachines(url, token)
-
-
-async def shopping_list(chat_id: str) -> str:
-    await machines.run(chat_id, "echo milk >> list.txt")
-    # ... the user comes back two months later:
-    result = await machines.run(chat_id, "cat list.txt")
-    return result.output  # "milk\n"
+@fronta.task("chat", input=Message, timeout_s=900)
+async def chat(ctx: fronta.Context, message: Message) -> str:
+    result = await ctx.execute(
+        ["claude", "--print", "--dangerously-skip-permissions", "--resume", message.chat_id],
+        stdin=message.text,
+        folder=f"/srv/chats/{message.chat_id}",  # the agent sees it as /work
+        sandbox=AGENT_SANDBOX,
+        on_stdout=ctx.stream,
+    )
+    return result.stdout.decode()
 ```
 
-The machine starts with the first command and stops when nobody uses it. Its files stay. It is a Docker container on
-your laptop or your server, or a small virtual machine at Cloudflare. See [how to set it up][machines].
+A chat that nobody continues costs only the space of its folder. [`examples/agents`][agents] is complete: a worker in
+Docker Compose, live output, and a proxy that keeps your API key out of the sandbox. [Rules for agents][agent-rules].
 
 ## Install
 
@@ -420,9 +447,7 @@ Python. That is enough for tasks, workers, limits, schedules and workflows. Only
 |---|---|
 | the dashboard and the REST API | `pip install 'fronta[server]'` |
 | the same, and MCP for AI assistants | `pip install 'fronta[mcp]'` |
-| computers for agents at Cloudflare | `pip install 'fronta[cloudflare]'` |
-| computers for agents on your own server | no extra, only [Docker](https://docs.docker.com/get-started/) |
-| the sandbox for untrusted programs | no extra, only `apt install bubblewrap` |
+| the sandbox for programs (only on Linux) | no extra, only [gVisor](https://gvisor.dev/docs/user_guide/install/) |
 
 ## Performance
 
@@ -443,7 +468,7 @@ runs). See [all results and the method][results], and [the comparison and its sc
 ## Documentation
 
 - [Reference][reference]: all functions, rules, settings and promises
-- [Examples][examples]: two complete applications with tests
+- [Examples][examples]: three complete applications
 - [Changelog][changelog]
 
 **Work on Fronta:** `uv sync --all-extras`, then `make check` (fast) or `make checkall` (all tests, with PostgreSQL in
@@ -464,7 +489,9 @@ Fronta has the [MIT license][license]. The dashboard contains [Alpine.js][notice
 [reference]: https://github.com/dreo/fronta/blob/main/REFERENCE.md
 [workflows]: https://github.com/dreo/fronta/blob/main/REFERENCE.md#workflow-runs
 [sandbox]: https://github.com/dreo/fronta/blob/main/REFERENCE.md#what-the-sandbox-does-not-do
-[machines]: https://github.com/dreo/fronta/blob/main/REFERENCE.md#machines-for-agents
+[live]: https://github.com/dreo/fronta/blob/main/REFERENCE.md#live-output
+[agent-rules]: https://github.com/dreo/fronta/blob/main/REFERENCE.md#agents
+[agents]: https://github.com/dreo/fronta/tree/main/examples/agents
 [server]: https://github.com/dreo/fronta/blob/main/REFERENCE.md#server
 [examples]: https://github.com/dreo/fronta/tree/main/examples
 [shop]: https://github.com/dreo/fronta/blob/main/examples/shop/shop.py

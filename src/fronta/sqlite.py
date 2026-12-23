@@ -27,7 +27,6 @@ from fronta.cleanup import finish_cleanup
 from fronta.errors import ConfigurationError, InvalidInput, NotRequeueable, TaskNotFound
 from fronta.model import (
     Claim,
-    Executor,
     Hint,
     LimitRow,
     PauseRow,
@@ -58,7 +57,7 @@ from fronta.sqlite_file import (
     row_id,
 )
 from fronta.sqlite_runs import SqliteRuns, backlog
-from fronta.store import key_in_use
+from fronta.store import STREAM_ROWS, STREAM_TASKS, key_in_use, stream_news
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable, Sequence
@@ -69,13 +68,16 @@ if TYPE_CHECKING:
         Completion,
         NewLimit,
         NewTask,
+        StreamNews,
+        StreamPart,
+        StreamPlace,
         TaskFilter,
         TaskTypeSpec,
     )
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 """The number of `fronta.postgres.SCHEMA_VERSION`: a release has one."""
 
 _LISTEN_RETRY_S = 1.0
@@ -98,7 +100,6 @@ _PYTHON_VALUES: dict[str, Callable[[Any], Any]] = {
     **dict.fromkeys(("started_at", "finished_at", "updated_at"), _time),
     "state": State,
     "reason": Reason,
-    "executor": Executor,
     "paused": bool,
 }
 
@@ -734,6 +735,19 @@ class SqliteStore(SqliteFeeds, SqliteRuns):
     async def stats(self, tx: Handle) -> dict[str, Any]:
         return await tx.read(_stats)
 
+    async def write_stream(self, tx: Handle, parts: list[StreamPart]) -> None:
+        await tx.write(partial(_write_stream, parts=parts))
+
+    async def read_streams(self, tx: Handle, places: list[StreamPlace]) -> list[StreamNews]:
+        return await tx.read(partial(_read_streams, places=places))
+
+    async def purge_streams(self, tx: Handle, retention_s: float) -> int:
+        params = (time.time() - retention_s, STREAM_TASKS)
+        if not await _finds(tx, _OLD_STREAMS, params):
+            return 0
+        purge = "DELETE FROM fronta_stream WHERE task_id IN (" + _OLD_STREAMS + ")"  # noqa: S608
+        return await tx.write(lambda db: db.execute(purge, params).rowcount)
+
     async def purge_tasks(self, tx: Handle, retention_s: float, batch: int) -> int:
         # The event of a run brings the result of its task.
         old = """
@@ -804,7 +818,6 @@ def _publish(db: sqlite3.Connection, spec: TaskTypeSpec) -> Published:
     columns = _TASK_TYPE_COLUMNS
     values = {
         "name": spec.name,
-        "executor": spec.executor,
         "input_schema": json.dumps(spec.input_schema),
         "output_schema": None if spec.output_schema is None else json.dumps(spec.output_schema),
         "tags": json.dumps(spec.tags),
@@ -827,6 +840,59 @@ def _publish(db: sqlite3.Connection, spec: TaskTypeSpec) -> Published:
         moved=moved,
         unset=spec.limit_name is not None and queue.get_limit(db, spec.limit_name) is None,
     )
+
+
+def _run_of(started_at: float) -> int:
+    return int(started_at * 1_000_000)
+
+
+def _write_stream(db: sqlite3.Connection, parts: list[StreamPart]) -> None:
+    for part in parts:
+        started = db.execute(
+            "SELECT started_at FROM fronta_tasks WHERE id = ? AND token = ?",
+            (part.task_id, str(part.token)),
+        ).fetchone()
+        if started is not None:
+            run = _run_of(started[0])
+            db.execute(
+                "DELETE FROM fronta_stream WHERE task_id = ? AND (run, start) < (?, ?)",
+                (part.task_id, run, part.keep_from),
+            )
+            db.execute(
+                "INSERT OR IGNORE INTO fronta_stream (task_id, run, start, text)"
+                " VALUES (?, ?, ?, ?)",
+                (part.task_id, run, part.start, part.text),
+            )
+
+
+def _read_streams(db: sqlite3.Connection, places: list[StreamPlace]) -> list[StreamNews]:
+    rows: list[tuple[Any, ...]] = []
+    for number, place in enumerate(places, 1):
+        id = row_id(place.task_id)
+        # The state first: an ended task has no more text than what the next query finds.
+        task = db.execute(
+            "SELECT state IN ('succeeded', 'failed', 'cancelled'), started_at FROM fronta_tasks"
+            " WHERE id = ?",
+            (id,),
+        ).fetchone()
+        last = _run_of(task[1]) if task and task[1] else 0
+        begin = (place.run, place.end) if last in (0, place.run) else (last, 0)
+        texts = db.execute(
+            "SELECT run, start, text FROM fronta_stream"
+            " WHERE task_id = ? AND ? IN (0, run) AND (run, start) >= (?, ?)"
+            " ORDER BY run, start LIMIT ?",
+            (id, last, *begin, STREAM_ROWS),
+        ).fetchall()
+        state = (number, task is not None, bool(task and task[0]), last)
+        rows += [(*state, *text) for text in texts] or [(*state, None, None, None)]
+    return stream_news(len(places), rows)
+
+
+_OLD_STREAMS = """
+    SELECT s.task_id FROM (SELECT DISTINCT task_id FROM fronta_stream) s
+    LEFT JOIN fronta_tasks t ON t.id = s.task_id
+    WHERE t.id IS NULL OR t.finished_at < ? LIMIT ?
+"""
 
 
 _PARKED = (

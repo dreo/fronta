@@ -6,7 +6,7 @@ All notable changes to Fronta are documented here. The format follows
 contracts. Backward compatibility with older Fronta releases or schemas is not supported;
 follow each release's database initialization instructions.
 
-## [0.7.0] - 2026-12-22
+## [0.7.0] - 2026-12-23
 
 **This version needs a new, empty database. There is no upgrade path**, and the old API is gone: an application must
 change its calls ([tables below](#removed-or-renamed)). Let the old workers empty the queue, stop all old programs,
@@ -29,18 +29,21 @@ take a new database or drop the schema `fronta` with all its tasks, run `fronta 
 - **Pauses by tag.** `client.pause(tag="external")` or `fronta pause --tag external` stops all types with this tag.
 - **One transaction without a connection of your own:** `client.transaction()`. `batch.enqueue()` and `batch.run()`
   do the same in a feed. `enqueue_many()` adds many tasks in one commit.
-- **The sandbox opens single hosts:** `Sandbox(network=["api.example.com:443"])`. Memory, CPU time and processes
-  have limits without any setting, for the whole sandbox if the worker has its own cgroup. `max_seconds` replaces the
-  attempt timeout. The error says what was refused or stopped. [Rules](REFERENCE.md#sandboxed-processes).
-- **Machines for agents (experimental).** `fronta.machines` gives each chat a small Linux computer whose files stay:
-  virtual machines at Cloudflare, or Docker. Process tasks with `bwrap` stay beside it, for single programs.
-  [Which one to take, and the rules](REFERENCE.md#machines-for-agents).
+- **Programs in every task.** `ctx.execute(["claude", "-p"], sandbox=..., folder=..., on_stdout=...)` runs a script, a
+  tool or an agent from an ordinary task. `folder` keeps its files, `sandbox=None` starts an ordinary process (also on
+  macOS), and no process outlives the call. It replaces `process_task`. [Rules](REFERENCE.md#programs).
+- **The sandbox is gVisor**, with a kernel of its own for each program, in place of `bubblewrap`, which shares the
+  kernel of the host. It opens single hosts: `Sandbox(network=["api.example.com:443"])`, and its limits for memory,
+  CPU time and processes count for the whole program. [Rules](REFERENCE.md#sandbox).
+- **Live output.** `await ctx.stream(text)` in a task, `async for chunk in client.stream(task_id)` in any other
+  process. For watching, also a lot of text, not for keeping. [Rules](REFERENCE.md#live-output).
 - **You can see why.** `reason` says how the last attempt ended, `waiting` why a task does not start. The dashboard
   first says if the system is healthy, and if not, what blocks; it also shows runs, limits and pauses. REST and
   MCP have the same, and the terminal has `fronta stats`, `task`, `run`, `limit`, `pause` and `resume`.
 - `list_tasks`, `cancel`, `limits`, `list_runs` and `cancel_run` in Python.
-- The extras `fronta[mcp]`, `fronta[dashboard]`, `fronta[cloudflare]` and `fronta[bubblewrap]`. [What each one is
-  for](REFERENCE.md#server).
+- The extras `fronta[mcp]` and `fronta[dashboard]`. [What each one is for](REFERENCE.md#server).
+- An [example](examples/agents) with Claude Code as a chat agent in Docker Compose, and [rules for
+  agents](REFERENCE.md#agents).
 
 ### Changed
 
@@ -84,7 +87,10 @@ take a new database or drop the schema `fronta` with all its tasks, run `fronta 
 | `failures`; the errors `AttemptTimeout` and `LeaseExpired` | `attempt`; the reasons `timeout` and `worker_lost` |
 | `policy` of a task type in REST and MCP | `tags`, `limit_name` and `retries` |
 | `POST /api/v1/task-types/{type}/pause`, `/resume` | `POST /api/v1/pause`, `/resume` with `{task}` or `{tag}` |
-| `Sandbox(memory_bytes=, cpu_time_s=, tmpfs_bytes=, max_output_bytes=, ro_binds=)` | `Sandbox(memory=, cpu_seconds=, disk=, max_output=, files=)` |
+| `process_task(name, argv, input=, sandbox=)` | `@task(name, input=)` and in it `await ctx.execute(argv, sandbox=, stdin=job.model_dump_json())` |
+| `Sandbox(memory_bytes=, cpu_time_s=, max_pids=, tmpfs_bytes=, ro_binds=)` | `Sandbox(memory=, cpu_seconds=, max_processes=, disk=, files=)` |
+| `Sandbox(max_output_bytes=, env=)` | `ctx.execute(..., max_output=, env=)` |
+| `FRONTA_BWRAP_PATH`, `ProcessTaskDefinition` | `FRONTA_RUNSC_PATH`, `TaskDefinition` |
 | `FRONTA_POLL_INTERVAL_S`, `fronta db init --prune` | not necessary |
 | `Executor`, `InputValidationError`, `ResultSerializationError`, `TaskTypeRow` in `fronta` | not necessary: no public call gives, takes or raises them |
 

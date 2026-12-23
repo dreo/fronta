@@ -32,6 +32,7 @@ async def test_init_is_idempotent(conn):
         "pending_cancels",
         "run_events",
         "runs",
+        "stream",
         "subscriptions",
         "task_types",
         "tasks",

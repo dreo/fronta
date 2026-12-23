@@ -1,6 +1,5 @@
-"""Runs in the sandbox: `{"path": ...}` on stdin, the text of this HTML file on stdout."""
+"""Runs in the sandbox: writes the text of an HTML file to stdout."""
 
-import json
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
@@ -21,4 +20,4 @@ class Text(HTMLParser):
             sys.stdout.write(data.strip() + "\n")
 
 
-Text().feed(Path(json.load(sys.stdin)["path"]).read_text())
+Text().feed(Path(sys.argv[1]).read_text())

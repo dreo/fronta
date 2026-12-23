@@ -44,18 +44,16 @@ class Cleanup(BaseModel):
     days: int = KEEP_DAYS
 
 
-def converter(inbox: Path) -> fronta.ProcessTaskDefinition[Document]:
-    sandbox = fronta.Sandbox(
-        files=(*fronta.Sandbox().files, str(inbox), PROGRAM),
-        memory=256 << 20,
-        max_seconds=20,
-        max_output=400_000,
-    )
-    program = ["/usr/bin/python3", "-I", PROGRAM]
-    return fronta.process_task("convert", program, input=Document, sandbox=sandbox)
+SANDBOX = fronta.Sandbox(files=(*fronta.Sandbox().files, str(INBOX), PROGRAM), memory=256 << 20)
 
 
-convert = converter(INBOX)
+@fronta.task("convert", input=Document, timeout_s=20)
+async def convert(ctx: fronta.Context, job: Document) -> dict[str, str]:
+    program = ["/usr/bin/python3", "-I", PROGRAM, job.path]
+    result = await ctx.execute(program, sandbox=SANDBOX, max_output=400_000)
+    if result.truncated:
+        raise fronta.NonRetryableError("the text is too long")
+    return {"text": result.stdout.decode()}
 
 
 @fronta.task("report", input=Batch)
@@ -99,10 +97,8 @@ class Conversion:
             text, error = None, None
             if event.state != "succeeded":
                 error = event.error["message"] if event.error else event.reason
-            elif event.result["truncated"]:
-                error = "the text is too long"
             else:
-                text = event.result["stdout"]
+                text = event.result["text"]
             await run.conn.execute(
                 "INSERT INTO documents (batch, path, words, text, error) VALUES (?, ?, ?, ?, ?)",
                 (run.id, event.input["path"], len((text or "").split()), text, error),
@@ -113,7 +109,9 @@ class Conversion:
                 await run.enqueue(report, Batch(name=run.id), retries=5)
 
 
-worker = fronta.Worker(client, [convert, report, cleanup], workflows=[Conversion()])
+worker = fronta.Worker(
+    client, [convert, report, cleanup], workflows=[Conversion()], sandboxes=[SANDBOX]
+)
 
 
 # ---------------------------------------------------------------- the commands

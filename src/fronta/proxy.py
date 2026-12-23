@@ -1,9 +1,9 @@
 """The way out of a sandbox that has a list of hosts: an HTTP proxy in the worker.
 
-The sandbox has its own network namespace without any route. The only thing in it that leads
-outside is one listening socket of the worker on the loopback interface. The worker compares host
-and port with the list, resolves the name itself and connects to the address that it has checked, so
-a name server that changes its answer gains nothing.
+The sandbox has no network. The only thing in it that leads outside is one socket of the worker in
+its file system (see `gvisor`). The worker compares host and port with the list, resolves the name
+itself and connects to the address that it has checked, so a name server that changes its answer
+gains nothing.
 
 Everything that comes from the sandbox is hostile. A program can hold up only its own connections:
 their number, their memory and the time of each step have a limit, and no step keeps the event loop.
@@ -16,12 +16,10 @@ import contextlib
 import logging
 import re
 import socket
-import sys
 from ipaddress import IPv4Address, IPv6Address, IPv6Network, ip_address
 from typing import TYPE_CHECKING
 
-from fronta.cleanup import in_own_thread, started
-from fronta.errors import SandboxError
+from fronta.cleanup import in_own_thread
 from fronta.model import join_target, split_target
 
 if TYPE_CHECKING:
@@ -47,7 +45,6 @@ _HEAD_TIMEOUT_S = 30.0
 _RESOLVE_TIMEOUT_S = 30.0
 _CONNECT_TIMEOUT_S = 10.0
 _LINGER_S = 1.0
-_HELPER_TIMEOUT_S = 30.0
 _REQUEST = re.compile(r"([A-Za-z-]+) ([!-~]+) (HTTP/1\.[01])")
 _HEADER = re.compile(r"([!#$%&'*+.^_`|~0-9A-Za-z-]+):[^\x00\r\n]*")
 _HOP_HEADERS = {"host", "connection", "proxy-connection", "proxy-authorization", "keep-alive"}
@@ -56,56 +53,8 @@ _ANSWER_HOP_HEADERS = re.compile(
 )
 _MAX_INTERIM = 10
 
-# Only a process with one thread can enter a namespace; the worker has many. The helper first enters
-# the user namespace that owns the network (0xB701 is NS_GET_USERNS), which gives it the right to do
-# so. Option 15 (IP_FREEBIND) binds also before the loopback interface is up.
-_HELPER = f"""
-import fcntl, os, socket
-os.setns(fcntl.ioctl(0, 0xB701), os.CLONE_NEWUSER)
-os.setns(0, os.CLONE_NEWNET)
-listener = socket.socket()
-listener.setsockopt(socket.SOL_IP, 15, 1)
-listener.bind(("127.0.0.1", {PORT}))
-listener.listen({MAX_CONNECTIONS})
-socket.send_fds(socket.socket(fileno=1), [b"."], [listener.fileno()])
-"""
-
 _PUBLIC_IPV6 = IPv6Network("2000::/3")
 _NAT64 = IPv6Network("64:ff9b::/96")
-
-
-async def listen_inside(network_namespace: int, env: dict[str, str]) -> socket.socket:
-    """A socket that listens on the loopback interface of the namespace with this descriptor."""
-    ours, theirs = socket.socketpair()
-    with ours, theirs:
-        helper, cancelled = await started(
-            asyncio.create_subprocess_exec(
-                sys.executable,
-                *("-I", "-S", "-c", _HELPER),
-                stdin=network_namespace,
-                stdout=theirs.fileno(),
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-            )
-        )
-        try:
-            if cancelled:
-                raise asyncio.CancelledError
-            async with asyncio.timeout(_HELPER_TIMEOUT_S):
-                _, stderr = await helper.communicate()
-        finally:
-            if helper.returncode is None:
-                helper.kill()
-        if helper.returncode != 0:
-            reason = stderr.decode(errors="replace").strip().rpartition("\n")[2]
-            msg = f"cannot open the network list in the sandbox: {reason}"
-            raise SandboxError(msg)
-        ours.setblocking(False)
-        _, fds, _, _ = socket.recv_fds(ours, 1, 1)
-    listener = socket.socket(fileno=fds[0])
-    listener.set_inheritable(False)
-    listener.setblocking(False)
-    return listener
 
 
 def _is_address(host: str) -> bool:

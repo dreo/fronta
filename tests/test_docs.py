@@ -8,7 +8,6 @@ import contextlib
 import inspect
 import os
 import re
-import shutil
 import subprocess
 import sys
 from functools import partial
@@ -21,14 +20,15 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engin
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from fronta import Worker
-from tests.conftest import REPO, fronta_cli, wait_until
+from tests.conftest import REPO, fronta_cli, needs_gvisor, wait_until
 
 README, REFERENCE = ((REPO / name).read_text() for name in ("README.md", "REFERENCE.md"))
 
 # What a reader knows, or what the text says in words.
 IMPORTS = """
-import asyncio, contextlib, tempfile
+import asyncio, contextlib, json, multiprocessing, tempfile
 from collections.abc import AsyncIterator
+from concurrent.futures import ProcessPoolExecutor
 from datetime import UTC, datetime, timedelta
 import fronta, psycopg
 from pydantic import BaseModel
@@ -37,7 +37,21 @@ from words import Text, word_count
 AROUND_THE_README = """
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
 from tasks import Document, summarize
+
+class Question(BaseModel):
+    text: str
+
+class Message(BaseModel):
+    chat_id: str
+    text: str
+
+async def ask_model(text):
+    for word in "one", " two":
+        yield word
+
+AGENT_SANDBOX = fronta.Sandbox()
 """
 MY_APP = """
 async def load_text(id: int) -> str:
@@ -54,6 +68,9 @@ class Mail(BaseModel):
 
 class Page(BaseModel):
     url: str
+
+class Turn(BaseModel):
+    chat: str
 
 @fronta.task("send_mail", input=Mail)
 async def send_mail(ctx, mail): ...
@@ -238,12 +255,17 @@ async def test_readme(names, dsn, client, conn):
     rows = await (await conn.execute("SELECT * FROM documents ORDER BY id")).fetchall()
     assert rows == [(1, "a short story"), (2, "a long story")]
 
+    question = await client.enqueue(names["answer"], names["Question"](text="?"))
+    await Worker(client, [names["answer"]]).run(until_idle=True)
+    response = await names["live"](question)
+    assert "".join([text async for text in response.body_iterator]) == "one two"
+
     test: dict[str, Any] = {"__name__": "test_tasks"}
     await execute(named(README)["test_tasks.py"], test)
     await test["test_a_document_gets_its_summary"]()
 
 
-@pytest.mark.skipif(shutil.which("bwrap") is None, reason="needs bwrap")
+@needs_gvisor
 async def test_the_code_of_a_stranger_in_the_readme(client):
     (code,) = (code for code in blocks(README) if "run_python" in code)
     names: dict[str, Any] = {"__name__": "example"}
@@ -251,12 +273,11 @@ async def test_the_code_of_a_stranger_in_the_readme(client):
     await execute(code, names)
     good, bad = await client.enqueue_many(
         names["run_python"],
-        [names["Script"](code=c) for c in ("print(6 * 7)", "print(open('/etc/passwd').read())")],
+        [names["Script"](code=c) for c in ("print(6 * 7)", "print(open('/etc/shadow').read())")],
     )
     await Worker(client, [names["run_python"]]).run(until_idle=True)
-    result = (await client.get_task(good)).result
-    assert (result["stdout"], result["exit_code"]) == ("42\n", 0)
-    assert (await client.get_task(bad)).state == "failed"
+    assert (await client.get_task(good)).result == "42\n"
+    assert "FileNotFoundError" in (await client.get_task(bad)).error["message"]
 
 
 async def test_reference(names, dsn, client):
@@ -279,6 +300,15 @@ async def test_reference(names, dsn, client):
         if test := names.pop("test_page_is_fetched_again", None):
             await test()
     await engine.dispose()
+
+    text = names["Text"](text="one two")
+    live, size = [await client.enqueue(names[name], text) for name in ("tell", "count")]
+    await Worker(client, [names["tell"]]).run(until_idle=True)
+    await Worker(client, [names["count"]], lifespan=names["processes"]).run(until_idle=True)
+    messages = [message async for message in names["send_to_browser"](live)]
+    assert re.findall("data: (.*)", "".join(messages)) == ['"one two "']
+    assert (await client.get_task(size)).result == 7
+
     order = names["Order"](id="7")
     await names["ask"](order)
     assert [await names["answer"](order, text) for text in ("yes", "no")] == [True, False]

@@ -1,6 +1,5 @@
 """The pipeline of `examples/pipeline` on a temporary SQLite file."""
 
-import shutil
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -9,6 +8,7 @@ import pytest
 
 import fronta
 from examples.pipeline import pipeline
+from tests.conftest import needs_gvisor
 
 
 @pytest.fixture
@@ -34,7 +34,7 @@ async def fake_convert(ctx, job):
     del ctx
     if job.path.endswith("c.html"):
         raise fronta.NonRetryableError("empty")
-    return {"exit_code": 0, "stdout": "two words", "stderr": "", "truncated": False}
+    return {"text": "two words"}
 
 
 async def work(client, *tasks):
@@ -75,8 +75,8 @@ async def test_the_cleanup_deletes_old_documents(client):
     assert (await client.get_task(cleanup)).result == {"deleted": 1}
 
 
-@pytest.mark.skipif(not shutil.which("bwrap"), reason="the sandbox needs bubblewrap")
-async def test_the_sandbox_reads_only_the_inbox(client):
+@needs_gvisor
+async def test_the_sandbox_reads_only_the_inbox(client, monkeypatch):
     with tempfile.TemporaryDirectory(dir="/var/tmp") as name:  # it has its own /tmp
         inbox, secret = Path(name) / "in", Path(name) / "secret.html"
         inbox.mkdir()
@@ -84,6 +84,8 @@ async def test_the_sandbox_reads_only_the_inbox(client):
         secret.write_text("password")
         paths = [pipeline.Document(path=str(p)) for p in (inbox / "b.html", secret)]
         inside, outside = await client.enqueue_many(pipeline.convert, paths)
-        await fronta.Worker(client, [pipeline.converter(inbox)]).run(until_idle=True)
-    assert (await client.get_task(inside)).result["stdout"] == "one\n"
+        box = fronta.Sandbox(files=("/usr", str(inbox), pipeline.PROGRAM))
+        monkeypatch.setattr(pipeline, "SANDBOX", box)
+        await fronta.Worker(client, [pipeline.convert], sandboxes=[box]).run(until_idle=True)
+    assert (await client.get_task(inside)).result == {"text": "one\n"}
     assert "No such file" in (await client.get_task(outside)).error["stderr"]

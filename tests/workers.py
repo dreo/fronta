@@ -11,10 +11,10 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
 
-from fronta import Context, NonRetryableError, Sandbox, Worker, process_task, task
+from fronta import Context, NonRetryableError, Sandbox, TaskDefinition, Worker, task
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Sequence
 
     from fronta import Run, RunEvent
 
@@ -128,27 +128,46 @@ async def timed_task(ctx: Context[Any], inp: When) -> str:
     return inp.at.isoformat()
 
 
-echo_proc = process_task("echo_proc", ["/bin/sh", "-c", "cat; echo; env | sort; pwd"], input=In)
-sleep_proc = process_task("sleep_proc", ["/bin/sh", "-c", "sleep 60"], input=In)
-hostile_proc = process_task(
-    "hostile_proc",
-    ["/bin/sh", "-c", "trap '' TERM; setsid sleep 600 & sleep 600"],
-    input=In,
-    sandbox=Sandbox(max_pids=20),
-)
-long_proc = process_task("long_proc", ["/bin/sh", "-c", "sleep 600"], input=In)
+def program_task(
+    name: str,
+    argv: Sequence[str],
+    sandbox: Sandbox | None = None,
+    timeout_s: float | None = None,
+    **options: Any,
+) -> TaskDefinition[In, Any]:
+    """A task that gives its input to a program and returns what is left of it."""
+
+    async def run(ctx: Context[Any], inp: In) -> dict[str, Any]:
+        stdin = inp.model_dump_json()
+        result = await ctx.execute(argv, sandbox=sandbox, stdin=stdin, **options)
+        return {
+            "exit_code": result.exit_code,
+            "stdout": result.stdout.decode(errors="replace"),
+            "stderr": result.stderr.decode(errors="replace"),
+            "truncated": result.truncated,
+        }
+
+    return task(name, input=In, timeout_s=timeout_s)(run)
 
 
-class Program(BaseModel):
-    code: str
+HOSTILE = ["/bin/sh", "-c", "trap '' TERM; setsid sleep 600 & sleep 600"]
+echo_program = program_task("echo_program", ["/bin/sh", "-c", "cat; echo; env | sort; pwd"])
+hostile_program = program_task("hostile_program", HOSTILE)
+long_program = program_task("long_program", ["/bin/sh", "-c", "sleep 600"])
+boxed_program = program_task("boxed_program", ["/bin/sh", "-c", "sleep 600"], Sandbox())
 
 
-limited_program = process_task(
-    "limited_program",
-    ["/usr/bin/python3", "-c", "import json, sys; exec(json.load(sys.stdin)['code'])"],
-    input=Program,
-    sandbox=Sandbox(memory=128 << 20, max_pids=20, cpu_seconds=2),
-)
+@task("deaf_program", input=In)
+async def deaf_program(ctx: Context[Any], inp: In) -> None:
+    """The function that gets the output ignores its cancellation (the fatal path)."""
+    del inp
+
+    async def deaf(_text: str) -> None:
+        while True:
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.sleep(3600)
+
+    await ctx.execute(["/bin/sh", "-c", "echo x; sleep 600"], sandbox=None, on_stdout=deaf)
 
 
 class Ledger:

@@ -104,9 +104,9 @@ async def asked_in_state(client: Client) -> int:
 
 
 async def test_the_three_answers(client, run_worker):
+    begin = asyncio.get_running_loop().time()
     gate = Gate({1: [later(0.4), later(0.8)], 2: [Stop("not needed")]})
     async with run_worker(Worker(client, [job_task], workflows=[gate])):
-        begin = asyncio.get_running_loop().time()
         ids = await add(client, gate, "a", Job(n=0), Job(n=1), Job(n=2))
         await ended(client, ids)
 

@@ -1,9 +1,10 @@
 """The worker: claim loop, attempt controller, heartbeats, reaper, purger, listener, shutdown.
 
-One `Attempt` controls one claimed task. The handler (or sandbox) runs as its own task; the
-controller races it against the attempt timeout and stop requests, so no handler behavior can
-trap the controller. The stop cause is recorded before stopping and is the single source of the
-outcome. Heartbeats run until the attempt's final transition has committed.
+One `Attempt` controls one claimed task. The handler runs as its own asyncio task; the controller
+races it against the attempt timeout and stop requests, so no handler behavior can trap the
+controller. The stop cause is recorded before stopping and is the single source of the outcome.
+Heartbeats run until the attempt's final transition has committed, and no program of the handler
+runs any more when it is written.
 
 Lease renewals have their own connection and an end-to-end budget, so the ordinary connections
 (claims, progress, transitions, reaping, purging) can be saturated without a healthy attempt losing
@@ -30,38 +31,49 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Generic, Literal, cast
 from uuid import uuid4
 
-from fronta import cgroup, codec, sandbox
+from fronta import codec, processes
 from fronta.cleanup import finish_cleanup, in_own_thread
 from fronta.client import LOOK_S
-from fronta.definitions import ProcessTaskDefinition, StateT, check_definition
+from fronta.definitions import StateT, check_definition
 from fronta.delivery import Decision, Decisions, Deliveries, Question, WorkflowCode
 from fronta.errors import (
     ConfigurationError,
     InputValidationError,
     NonRetryableError,
+    ProgramFailed,
     ProgressTooLarge,
     ResultSerializationError,
 )
-from fronta.executors import AsyncioExecution, Execution, ProcessExecution, ProcessFailed
+from fronta.handlers import run_handler
 from fronta.model import Claim, Completion, Hint, Reason, State, Waiting
+from fronta.program import Host, Program, check_sandbox
 from fronta.schedule import Schedules
+from fronta.stream import StreamWriter
 from fronta.workflow import workflow_name
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-    from pathlib import Path
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
     from uuid import UUID
 
     from fronta.client import Client
     from fronta.config import Settings
     from fronta.definitions import TaskDefinition
-    from fronta.model import JSON, Applied, TaskRow, TypeStats, WorkflowStats
+    from fronta.model import (
+        JSON,
+        Applied,
+        ProgramResult,
+        Sandbox,
+        TaskRow,
+        TypeStats,
+        WorkflowStats,
+    )
+    from fronta.program import OnOutput
     from fronta.workflow import Workflow
 
 log = logging.getLogger("fronta.worker")
 
 EXIT_FATAL = 70
-"""Exit status when an asyncio handler ignored cancellation past the grace period."""
+"""Exit status when a handler ignored cancellation past the grace period."""
 
 EXIT_LOOP_FAILED = 71
 """Exit status when an essential background loop (listener, reaper, purger, watchdog tick) died
@@ -139,6 +151,47 @@ class TaskContext[ContextStateT]:
         if not stored:
             self._attempt.stop(Reason.WORKER_LOST)
 
+    async def stream(self, text: str) -> None:
+        self._attempt.check_open()
+        pause_s = self._attempt.worker._stream.add(self._attempt.lease, text)
+        await asyncio.sleep(pause_s)  # also 0 lets the others work
+
+    async def execute(  # noqa: PLR0913  # the interface of `Context`
+        self,
+        argv: Sequence[str | os.PathLike[str]],
+        *,
+        sandbox: Sandbox | None,
+        stdin: str | bytes = b"",
+        folder: str | os.PathLike[str] | None = None,
+        env: Mapping[str, str] | None = None,
+        on_stdout: OnOutput | None = None,
+        on_stderr: OnOutput | None = None,
+        timeout_s: float | None = None,
+        max_output: int = 1 << 20,
+        check: bool = True,
+    ) -> ProgramResult:
+        attempt = self._attempt
+        program = Program(
+            argv,
+            sandbox,
+            attempt.worker._host,
+            stdin=stdin.encode() if isinstance(stdin, str) else stdin,
+            folder=folder,
+            env=env or {},
+            own_env={"FRONTA_TASK_ID": str(self.task_id), "FRONTA_ATTEMPT": str(self.attempt)},
+            on_stdout=on_stdout,
+            on_stderr=on_stderr,
+            timeout_s=timeout_s,
+            max_output=max_output,
+            must_end=lambda: min(attempt.stop_at, attempt.ends),
+        )
+        result = await attempt.execute(program)
+        if check and (result.exit_code != 0 or result.stopped_by is not None):
+            raise ProgramFailed(
+                result.exit_code, result.stdout, result.stderr, result.stopped_by, result.problems
+            )
+        return result
+
 
 class Attempt:
     """Controller of one claimed task from claim to its final transition."""
@@ -153,6 +206,7 @@ class Attempt:
             row = replace(row, attempt=row.attempt + 1)  # what it will be when it starts
         self.row = row
         self.cause: Reason | None = None  # why this worker stops it
+        self.ends = math.inf  # time (monotonic) when the handler must have ended after a stop
         self.started = False  # user code ran, so the attempt counts
         self.lost = False  # the row belongs to the reaper or to a new attempt
         self._stop_event = asyncio.Event()
@@ -164,27 +218,14 @@ class Attempt:
         self.ctx = TaskContext(self, worker.state)
         definition = worker.definitions[row.type]
         self.timeout_s = definition.timeout_s or worker.settings.attempt_timeout_s
-        self.execution = self._make_execution()
+        self._closed = False  # the handler has ended
+        self._program: Program | None = None
+        self._program_task: asyncio.Task[ProgramResult] | None = None
+        self._problems: tuple[str, ...] = ()  # of the last program
         self.fatal = False
         self.task: asyncio.Task[None] | None = None
         if row.cancel_requested_at is not None:  # since the claim: the handler must not begin
             self.stop(Reason.CANCELLED)
-
-    def _make_execution(self) -> Execution:
-        definition = self.worker.definitions[self.row.type]
-        settings = self.worker.settings
-        if isinstance(definition, ProcessTaskDefinition):
-            return ProcessExecution(
-                definition,
-                self.row,
-                bwrap_path=settings.bwrap_path,
-                worker=self.worker.worker_id,
-                result_cap=settings.result_cap,
-                error_cap=settings.error_cap,
-                kill_timeout_s=settings.kill_timeout_s,
-                cgroups=self.worker.cgroups,
-            )
-        return AsyncioExecution(definition, self.row, self.ctx, settings.result_cap)
 
     @property
     def lease(self) -> tuple[int, UUID]:
@@ -235,7 +276,7 @@ class Attempt:
                 return
             self.started = self.cause is None and self.fresh and not self.worker._stopping.is_set()
             if self.started:
-                await self._run_execution()
+                await self._run_handler()
             else:
                 self.ctx.log.info("not started (%s); giving the task back", self.cause or "late")
                 await self._complete("release")
@@ -252,11 +293,49 @@ class Attempt:
             await self._complete(kind, data=error)
         return False
 
-    async def _run_execution(self) -> None:  # one settlement protocol
-        settings = self.worker.settings
-        deadline = time.monotonic() + self.timeout_s
+    def check_open(self) -> None:
+        if self._closed:
+            msg = f"the handler of task {self.row.id} has ended: await what it starts"
+            raise RuntimeError(msg)
+
+    async def execute(self, program: Program) -> ProgramResult:
+        """Run a program for the handler, and return only when it is dead.
+
+        A cancel of the handler first asks the program to end; a second one kills it.
+        """
+        self.check_open()
+        if self._program is not None:
+            msg = f"task {self.row.id} has a program that runs: wait for its end"
+            raise RuntimeError(msg)
+        if time.monotonic() >= program.must_end():  # the cleanup of a handler can still ask for one
+            msg = f"the time of task {self.row.id} is over: it cannot start a program"
+            raise RuntimeError(msg)
+        self._program, cancelled = program, False
+        running = self._program_task = asyncio.create_task(
+            program.run(), name=f"program-{self.row.id}"
+        )
+        while not running.done():
+            try:
+                await asyncio.wait({running})
+            except asyncio.CancelledError:
+                now = time.monotonic()
+                grace_ends = min(self.ends, now + self.worker.settings.kill_timeout_s)
+                if self.ends < math.inf:  # the whole attempt ends: the program gets all its time
+                    grace_ends = self.ends
+                program.stop(now if cancelled else grace_ends)
+                cancelled = True
+        self._program = None
+        if not running.cancelled() and running.exception() is None:
+            self._problems = running.result().problems
+        if cancelled:
+            raise asyncio.CancelledError
+        return running.result()
+
+    async def _run_handler(self) -> None:  # one settlement protocol
+        worker, deadline = self.worker, time.monotonic() + self.timeout_s
+        definition = worker.definitions[self.row.type]
         runner = asyncio.Task(
-            self.execution.run(),
+            run_handler(definition, self.row, self.ctx, worker.settings.result_cap),
             loop=asyncio.get_running_loop(),
             name=f"run-{self.row.id}",
             eager_start=True,
@@ -267,42 +346,29 @@ class Attempt:
             stopped = not runner.done()
             if stopped:
                 self.ctx.log.info("stopping attempt: %s", self.cause)
-                await self._grace(runner)
-            if not runner.done():
-                verified = await self._kill_execution()
-                await asyncio.wait({runner}, timeout=settings.kill_timeout_s)
-                if not runner.done():
-                    self.fatal = isinstance(self.execution, AsyncioExecution)
-                    self.ctx.log.error(
-                        "attempt did not end after the grace period and the kill"
-                        " (verified_dead=%s); %s",
-                        verified,
-                        "the worker will exit" if self.fatal else "cancelling the runner",
-                    )
-                    if not self.fatal:
-                        # A cancelled process runner kills whatever its spawn started.
-                        runner.cancel()
-                        await asyncio.wait({runner}, timeout=settings.kill_timeout_s)
-            if not isinstance(self.execution, AsyncioExecution):
-                # The sandbox is verified dead before any outcome is written: a transition may
-                # wait for the database, and nothing may run meanwhile. An init stuck in
-                # uninterruptible I/O with SIGKILL pending keeps the attempt (and its slot) open
-                # until the kernel releases it: "running" stays the honest state.
-                while not await self._kill_execution():
-                    self.ctx.log.error("sandbox not verified dead yet; waiting for it")
-                    await asyncio.sleep(min(1.0, settings.kill_timeout_s))
+                await self._stop_runner(runner)
+            await self._close()
+            if self.lost:
+                worker._stream.forget(self.lease)
+            else:
+                await worker._stream.finish(self.lease)
             if stopped:
                 await self._finish_stopped(runner)
             else:
                 await self._finish_completed(runner)
         finally:
-            await self._end_runner(runner)
+            if not runner.done() and not self.fatal:  # the controller was cancelled or failed
+                if self._program is not None:
+                    self._program.stop(time.monotonic())
+                await self._stop_runner(runner)
+            await finish_cleanup(self._close())
+            worker._stream.forget(self.lease)
             stop.cancel()
 
     async def _watch(
         self, runner: asyncio.Task[str], stop: asyncio.Task[Any], deadline: float
     ) -> None:
-        """Wait until the execution ends or must stop.
+        """Wait until the handler ends or must stop.
 
         The attempt watches its lease itself: the renewal loop can wait for a silent connection
         until long after the lease.
@@ -321,62 +387,46 @@ class Attempt:
                     return_when=asyncio.FIRST_COMPLETED,
                 )
 
-    async def _grace(self, runner: asyncio.Task[str]) -> None:
-        """Ask the execution to end and give it time for that.
+    async def _stop_runner(self, runner: asyncio.Task[str]) -> None:
+        """Cancel the handler and wait for its end: the grace period, and a little more.
 
-        A sandbox gets no time beyond its lease: the kill that follows ends it, also while the
-        request to end is still on its way. A handler cannot be killed, only the whole worker can
-        exit, so it keeps the full grace period.
+        Only the exit of the whole worker can end a handler that ignores this. A program is
+        different: it is killed at the end of the grace period, or of the lease if that is earlier.
+        The kernel can need longer to end it (a write to a dead disk). Until then "running" stays
+        the honest state, so the attempt and its slot wait too.
         """
-        sandboxed = isinstance(self.execution, ProcessExecution)
-        if sandboxed and self.lost:
-            return
-        ends = time.monotonic() + self.worker.settings.grace_s
-        asking = asyncio.Task(  # eager: a handler is cancelled also without any grace period
-            self._stop_execution(), loop=asyncio.get_running_loop(), eager_start=True
-        )
-        try:
-            while not runner.done():
-                left = (min(ends, self.stop_at) if sandboxed else ends) - time.monotonic()
-                if left <= 0:
-                    return
-                await asyncio.wait({runner}, timeout=left)
-        finally:
-            asking.cancel()
-
-    async def _end_runner(self, runner: asyncio.Task[str]) -> None:
-        """A controller owns its runner through cleanup, even if cancelled or failed early."""
         settings = self.worker.settings
-        if isinstance(self.execution, AsyncioExecution):
-            if not runner.done() and not self.fatal:
-                if not runner.cancelling():
-                    runner.cancel()
-                await asyncio.wait({runner}, timeout=settings.grace_s + settings.kill_timeout_s)
-                self.fatal = not runner.done()
+        self.ends = min(self.ends, time.monotonic() + settings.grace_s)
+        if not runner.cancelling():  # a second cancel would end the cleanup of the handler
+            runner.cancel()
+        patience = max(self.ends, time.monotonic()) + settings.kill_timeout_s
+        while not runner.done():
+            left = patience - time.monotonic()
+            if left <= 0:
+                if self._program is None or self._program.dead:
+                    self.fatal = True
+                    self.ctx.log.error("the handler ignored its cancellation; the worker will exit")
+                    return
+                left = settings.kill_timeout_s
+            await asyncio.wait({runner}, timeout=left)
+
+    async def _close(self) -> None:
+        """No program of the handler may run any more, also not one that it did not wait for."""
+        self._closed = True
+        program, running = self._program, self._program_task
+        if program is None or running is None or running.done():
             return
-        await self._kill_execution()
-        runner.cancel()
-        while not runner.done():  # its cleanup is bounded by the configured timeouts
-            await asyncio.wait({runner}, timeout=self.worker.settings.kill_timeout_s)
-            if not runner.done():
-                self.ctx.log.error("process runner still cleaning up; waiting for it")
-
-    async def _stop_execution(self) -> None:
-        try:
-            await self.execution.stop()
-        except OSError as exc:  # /proc or pidfd trouble: the hard kill is the backstop
-            self.ctx.log.error("graceful stop failed: %s", exc)
-
-    async def _kill_execution(self) -> bool:
-        try:
-            return await self.execution.kill(self.worker.settings.kill_timeout_s)
-        except OSError as exc:
-            self.ctx.log.error("kill failed: %s", exc)
-            await asyncio.sleep(min(1.0, self.worker.settings.kill_timeout_s))  # never spin
-            return False
+        if not self.fatal:
+            self.ctx.log.warning("the handler did not wait for the end of its program; killing it")
+        program.stop(time.monotonic())
+        while not program.dead and not running.done():
+            await asyncio.wait({running}, timeout=0.05)
+        # A function that gets the output can still be at work: only the exit of the worker ends it.
+        await asyncio.wait({running}, timeout=self.worker.settings.kill_timeout_s)
+        self.fatal = self.fatal or not running.done()
 
     async def _finish_completed(self, runner: asyncio.Task[str]) -> None:
-        """The execution ended on its own: its result or exception is the outcome."""
+        """The handler ended on its own: its result or exception is the outcome."""
         if self.cause is Reason.WORKER_LOST:
             self.ctx.log.warning("token lost; outcome discarded")
             return
@@ -386,8 +436,6 @@ class Attempt:
             return
         if exc is None:
             error = codec.encode({"type": "CancelledError", "message": "handler cancelled itself"})
-        elif isinstance(exc, ProcessFailed):
-            error = self._metadata_json(exc.metadata)
         else:
             error = self._error_json(exc)
         final = (reason for kind, reason in _FINAL_ERRORS.items() if isinstance(exc, kind))
@@ -423,9 +471,7 @@ class Attempt:
             self.ctx.log.warning("token lost; outcome discarded")
             return
         if self.cause is Reason.TIMEOUT:
-            message = f"attempt exceeded {self.timeout_s} s"
-            if isinstance(ended, ProcessFailed):
-                message += ended.problems
+            message = "; ".join([f"attempt exceeded {self.timeout_s} s", *self._problems])
             cap = self.worker.settings.error_cap
             error = codec.encode(codec.truncate({"message": message}, cap))
         elif self.cause is Reason.SHUTDOWN:
@@ -507,6 +553,9 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
 
     `workflows` are objects of your workflow classes: this worker brings the events of their runs to
     `on_events`. A worker can have only tasks, only workflows, or both.
+
+    The worker tries each of the `sandboxes` before it takes a task, and does not start if one does
+    not work on this host. `ctx.execute` also takes others.
     """
 
     def __init__(
@@ -515,6 +564,7 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
         tasks: Sequence[TaskDefinition[Any, Any]],
         *,
         workflows: Sequence[Workflow] = (),
+        sandboxes: Sequence[Sandbox] = (),
         lifespan: Callable[[Worker[StateT]], AbstractAsyncContextManager[StateT]] | None = None,
     ) -> None:
         if not tasks and not workflows:
@@ -536,10 +586,12 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
             self.definitions[definition.name] = definition
         self._limits = {d.limit for d in tasks if d.limit is not None}
         self.client = client
+        self.sandboxes = tuple(sandboxes)
         self.lifespan = lifespan
         self.state: StateT = cast("StateT", None)
         self.worker_id = ""  # `run()` sets it: the process can fork after this
-        self.cgroups: Path | None = None  # the parent for those of the sandboxes, if possible
+        self._host = Host("")  # the same, and the settings can change until then
+        self._stream: StreamWriter
         # Keyed by lease, not by task id: after a lost lease this worker can claim the same task
         # again while the earlier attempt is still winding down.
         self.attempts: dict[tuple[int, UUID], Attempt] = {}
@@ -626,7 +678,10 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
         """
         self._until_idle = until_idle
         self._code = WorkflowCode(self.client, self._workflow_stuck, until_idle=until_idle)
-        self.worker_id = sandbox.worker_id()
+        self.worker_id = processes.worker_id()
+        settings = self.settings
+        self._host = Host(self.worker_id, settings.runsc_path, settings.kill_timeout_s)
+        self._stream = StreamWriter(self.client.store, settings)
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, self.request_shutdown)
@@ -696,23 +751,9 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
         if self.workflows:
             async with store.long(workflow=True):  # the same for the first delivery
                 pass
-        probed: set[tuple[Any, ...]] = set()
-        for definition in self.definitions.values():
-            if isinstance(definition, ProcessTaskDefinition):
-                identity = definition.sandbox.identity()
-                if not probed:
-                    self.cgroups = cgroup.find_parent()
-                if identity not in probed:
-                    await sandbox.probe(
-                        self.settings.bwrap_path,
-                        definition.sandbox,
-                        self.worker_id,
-                        kill_timeout_s=self.settings.kill_timeout_s,
-                        cgroups=self.cgroups,
-                    )
-                    probed.add(identity)
-        if probed:
-            await self._scavenge()
+        await self._scavenge()
+        for sandbox in dict.fromkeys(self.sandboxes):
+            await check_sandbox(sandbox, self._host)
 
     async def _publish(self) -> None:
         store = self.client.store
@@ -741,12 +782,12 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
 
     async def _scavenge(self) -> None:
         try:
-            killed = await in_own_thread(sandbox.scavenge_orphans)
+            killed = await in_own_thread(processes.scavenge_orphans)
         except OSError as exc:
             log.warning("scavenger failed: %s", exc)
             return
         if killed:
-            log.warning("scavenged %d orphaned sandbox processes", killed)
+            log.warning("killed %d processes of programs whose worker is dead", killed)
 
     async def _serve(self) -> None:
         store = self.client.store
@@ -767,6 +808,7 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
             asyncio.create_task(self._reaper(), name="reaper"),
             asyncio.create_task(self._scheduler(), name="scheduler"),
             asyncio.create_task(self._purger(), name="purger"),
+            asyncio.create_task(self._stream.run(), name="stream"),
         ]
         deliveries = None
         if self.workflows:
@@ -812,7 +854,7 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
         Settling means each attempt's stop protocol (grace, kill) plus its fenced transition, which
         gives up at `_ends` if the database is gone. A second signal skips the handler grace, waits
         out both, then cancels whatever is still unsettled (a cancelled controller still kills its
-        sandbox on the way out) before the worker exits.
+        program on the way out) before the worker exits.
         """
         if self._decisions is not None:
             self._decisions.stop()
@@ -862,10 +904,10 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
     def _stop_budget_s(self) -> float:
         """Upper bound of one attempt's stop protocol.
 
-        Grace, then kill + runner wait + runner cancellation (with its own kill), then the
-        pre-transition verification, then the final kill and runner wait: six kill timeouts.
+        The grace period, the time until a handler counts as fatal, once more for a controller that
+        is cancelled, and the last text of `ctx.stream`.
         """
-        return self.settings.grace_s + 6 * self.settings.kill_timeout_s + 1.0
+        return self.settings.grace_s + 2 * self.settings.kill_timeout_s + 3.0
 
     async def _wait_all(
         self, tasks: set[asyncio.Task[None]], timeout: float | None, *, stop_on_immediate: bool
@@ -1211,7 +1253,6 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
     async def _reaper(self) -> None:
         settings, store = self.settings, self.client.store
         failures: tuple[type[Exception], ...] = (OSError, *store.ERRORS)
-        has_processes = any(isinstance(d, ProcessTaskDefinition) for d in self.definitions.values())
         warned_at = time.monotonic()
         for number in itertools.count():
             await asyncio.sleep(settings.reaper_interval_s * random.uniform(0.8, 1.2))  # noqa: S311
@@ -1230,8 +1271,7 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
                 if time.monotonic() - warned_at >= _WARN_INTERVAL_S:
                     warned_at = time.monotonic()
                     await self._warn_about_missing_workflows()
-                if has_processes:
-                    await self._scavenge()
+                await self._scavenge()
             except failures as exc:
                 log.warning("reaper failed: %s", exc)
 
@@ -1312,6 +1352,10 @@ class Worker(Generic[StateT]):  # noqa: UP046  # a default needs Python 3.13 the
                         break
                 if deleted:
                     log.info("purged %d terminal task(s)", deleted)
+                parts = -1
+                while parts:
+                    async with store.short() as tx:
+                        parts = await store.purge_streams(tx, settings.stream_retention_s)
             except failures as exc:
                 log.warning("purge failed: %s", exc)
 

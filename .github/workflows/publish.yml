@@ -45,7 +45,11 @@ jobs:
           git merge-base --is-ancestor "${GITHUB_SHA}" origin/main || { echo "tag ${GITHUB_REF_NAME} is not on main"; exit 1; }
           version_re="${version//./\\.}"
           grep -qE "^## \[?${version_re}\]?( |$)" CHANGELOG.md || { echo "CHANGELOG.md has no section for ${version}"; exit 1; }
-      - run: sudo apt-get update && sudo apt-get install -y bubblewrap util-linux
+      # The same as in ci.yml: gVisor for the sandbox tests.
+      - run: |
+          curl -fsSLO https://storage.googleapis.com/gvisor/releases/release/20261221.0/x86_64/gvisor.tar.zstd
+          echo "d0c91b4fc45192c864f18097fbe455f475c7841c361fa1509686769693525e5eb4f3d30e1ddebc2fa3bd49aca3b9ef954c2459c108c12a290df95ba237db116f  gvisor.tar.zstd" | sha512sum -c
+          sudo tar -C /usr/local/bin -xf gvisor.tar.zstd && rm gvisor.tar.zstd && runsc --version
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - run: uv lock --check
       - run: uv sync --all-extras --locked

@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol
 
 from fronta.errors import KeyInUse, NotRequeueable, TaskNotFound
-from fronta.model import State
+from fronta.model import State, StreamNews
 
 if TYPE_CHECKING:
     import asyncio
@@ -36,6 +36,8 @@ if TYPE_CHECKING:
         RunDetail,
         RunEvent,
         RunRow,
+        StreamPart,
+        StreamPlace,
         TaskEvent,
         TaskFilter,
         TaskRow,
@@ -71,6 +73,25 @@ def key_cancelled(owner_id: int, task: NewTask) -> KeyInUse:
 
 def not_of_run(run: RunRow, task_id: int) -> TaskNotFound:
     return TaskNotFound(f"run {run.key!r} has no task {task_id}, or it was purged")
+
+
+STREAM_ROWS = 1000
+"""`read_streams` returns at most this number of parts for each place."""
+
+
+STREAM_TASKS = 100
+
+
+def stream_news(places: int, rows: Iterable[tuple[Any, ...]]) -> list[StreamNews]:
+    """The answer of `read_streams`: place (from 1), known, ended, last run, run, start, text."""
+    news = [StreamNews(known=False, ended=False, run=0, parts=[]) for _ in range(places)]
+    for number, known, ended, last, *part in rows:
+        parts = news[number - 1].parts
+        if part[0] is not None:
+            parts.append((part[0], part[1], part[2]))
+        complete = len(parts) < STREAM_ROWS
+        news[number - 1] = StreamNews(known, bool(ended) and complete, last, parts)
+    return news
 
 
 def retried(run: RunRow, task_id: int, outcome: str, task_type: str | None) -> str | None:
@@ -326,6 +347,18 @@ class Store[TxT](Protocol):
 
         The tasks of a run stay while the run has undelivered events.
         """
+
+    async def purge_streams(self, tx: TxT, retention_s: float) -> int:
+        """Delete the live text of up to `STREAM_TASKS` tasks that ended before, or are gone.
+
+        Returns the number of its parts; 0: there is no more.
+        """
+
+    async def write_stream(self, tx: TxT, parts: list[StreamPart]) -> None:
+        """Store the text of the tasks whose token is still valid, and forget what it replaces."""
+
+    async def read_streams(self, tx: TxT, places: list[StreamPlace]) -> list[StreamNews]:
+        """What is new after each place, in this order."""
 
     async def purge_events(self, tx: TxT, retention_s: float, batch: int) -> dict[str, int]:
         """Delete up to `batch` old feed events: subscription -> number."""

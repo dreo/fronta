@@ -24,13 +24,12 @@ async def word_count(ctx: fronta.Context, job: Text) -> dict[str, int]:
 
 ## Scope
 
-- The client, the server and workers for functions run on Linux and macOS, workers with
-  [process tasks](#sandboxed-processes) only on Linux. Python 3.12 or later. Windows is not supported.
+- Everything runs on Linux and macOS, except the [sandbox](#sandbox), which needs Linux. Python 3.12 or later. Windows is
+  not supported.
 - The database is PostgreSQL 16 or later (18 is recommended) or [SQLite](#sqlite). Nothing else is necessary.
 - A task goes to any worker that has its type. There are no other queue names.
 - Fronta does not have: replay of workflow code, an end time for waiting tasks, a higher priority for old tasks,
-  cancellation of the tasks that a task has added, streaming of results, a global order, separate
-  tenants. It cannot make effects outside of the database happen exactly once.
+  cancellation of the tasks that a task has added, a global order, separate tenants. It cannot make effects outside of the database happen exactly once.
 
 ## Promises
 
@@ -123,8 +122,6 @@ worker = fronta.Worker(client, [resize], lifespan=resources)
   is 0. A new number does not change tasks that wait already.
 - `timeout_s=120` is the time limit of [one attempt](#cancel-and-timeout). Without it, the
   [setting](#configuration) `FRONTA_ATTEMPT_TIMEOUT_S` of the worker counts.
-- `fronta.process_task(name, argv, input=, sandbox=, limit=, tags=, retries=)` runs a
-  [program](#sandboxed-processes). Its time limit is `Sandbox(max_seconds=)`.
 - A worker has only the types in its list. At its start, after its checks and its `lifespan` have succeeded, it
   stores each definition in the database (name, JSON schemas, tags, limit, retries), where the server and the limits use
   it. If two workers have different definitions with the same name, the last start counts, also for its limit,
@@ -142,16 +139,37 @@ The handler gets `ctx` with:
 | `log` | a logger that puts the id, the attempt and the type in front of each line |
 | `client` | the client of the worker. A task that it enqueues does not depend on the end of this one, so a second attempt adds it again: give it a `key` |
 | `await progress(value)` | stores a JSON value that `get_task` shows |
+| `await stream(text)` | shows [live text](#live-output) to those who watch the task |
+| `await execute(argv, sandbox=...)` | runs a [program](#programs) |
 | `cancelled` | an `asyncio.Event`, set after a cancel request |
 
-A handler must let `asyncio.CancelledError` pass after its cleanup, and it must not block the event loop: put
-blocking calls into `asyncio.to_thread`.
+A handler must let `asyncio.CancelledError` pass after its cleanup, and it must not block the event loop, which all
+tasks of the worker share:
+
+- Put a blocking call into `await asyncio.to_thread(...)`.
+- Put a long calculation in Python into other processes. Open them in the `lifespan`:
+
+```python
+@contextlib.asynccontextmanager
+async def processes(worker: fronta.Worker) -> AsyncIterator[ProcessPoolExecutor]:
+    with ProcessPoolExecutor(2, mp_context=multiprocessing.get_context("spawn")) as pool:
+        yield pool
+
+
+@fronta.task("count", input=Text)
+async def count(ctx: fronta.Context[ProcessPoolExecutor], job: Text) -> int:
+    return await asyncio.get_running_loop().run_in_executor(ctx.state, len, job.text)
+```
+
+  A cancel does not stop such a calculation, and if one of these processes crashes, the pool does not work any more:
+  each later call raises `BrokenProcessPool` until the worker starts again. If you must stop it, or it can crash, make it
+  a [program](#programs).
 
 ### Inputs and results
 
 - The database stores the JSON of the input model with its aliases. The worker validates it again and also
   accepts the field names. `enqueue` makes the same check, so an input that the worker could not read raises
-  `InvalidInput` at once. A process task gets this JSON on stdin.
+  `InvalidInput` at once.
 - A result is checked against the JSON schema of `output`. Without `output` it can be any JSON value.
 - A value that cannot be stored is an error: not JSON, not finite, circular, more than 200 levels deep, with a
   NUL character or a lone surrogate. In error messages and in the output of programs, these characters become
@@ -343,8 +361,8 @@ last attempt ended:
 | `reason` | The attempt ended because | Next state |
 |---|---|---|
 | null | the handler returned, or the program ended with exit code 0 | `succeeded` |
-| `error` | the handler raised, the program had another exit code, or its sandbox could not start | `queued` after the backoff if a start is left, else `failed` |
-| `timeout` | it took longer than `FRONTA_ATTEMPT_TIMEOUT_S`, or `max_seconds` of its sandbox | as `error` |
+| `error` | the handler raised | `queued` after the backoff if a start is left, else `failed` |
+| `timeout` | it took longer than its `timeout_s` or `FRONTA_ATTEMPT_TIMEOUT_S` | as `error` |
 | `shutdown` | the worker stopped, and the grace period was too short | `queued` at once, and the attempt does not count |
 | `worker_lost` | its lease ended | `queued` at once if a start is left, else `failed` |
 | `non_retryable` | the handler raised `fronta.NonRetryableError` | `failed` |
@@ -811,53 +829,95 @@ async def test_page_is_fetched_again() -> None:
 - `run()` needs the main thread, because it handles signals. `asyncio.run`, pytest-asyncio and anyio are fine.
 - Your own SQL in `tx.conn` is not the same on both databases. Run the tests that have some on PostgreSQL too:
   create an empty database for them, give its address, and call `client.init()`.
-- Process tasks need Linux with `bwrap`, also in tests.
+- A [sandbox](#sandbox) needs Linux with gVisor, also in tests.
 
-## Sandboxed processes
+## Programs
+
+A handler can run any program: a script, a tool like `ffmpeg`, or an agent like `claude` or `codex`.
 
 ```python
-review = fronta.process_task(
-    "review",
-    ["/usr/bin/python3", "/opt/tools/review.py"],
-    input=Text,
-    sandbox=fronta.Sandbox(
-        network=["api.example.com:443", "*.example.org:443"],  # default None: no network; or "full"
-        max_seconds=600,  # replaces FRONTA_ATTEMPT_TIMEOUT_S; default None
-        cpu_seconds=3600,  # this and the next four are the defaults
-        memory=2 << 30,  # bytes; None: no limit, also for cpu_seconds and max_pids
-        max_pids=256,  # processes and threads
-        disk=256 << 20,  # bytes, for each of /work, /tmp and /dev/shm
-        max_output=256 << 10,  # bytes that are kept, for each of stdout and stderr
-        files=[*fronta.Sandbox().files, "/opt/tools"],  # it can read them; default: the system
-        env={"MODE": "strict"},  # more environment variables; default: none
-    ),
+SANDBOX = fronta.Sandbox(
+    network=["api.example.com:443", "*.example.org:443"],  # default None: no network; or "full"
+    files=[*fronta.Sandbox().files, "/opt/tools"],  # it can read them; default: the system
+    memory=2 << 30,  # bytes; this and the next three are the defaults
+    cpu_seconds=3600,
+    max_processes=256,
+    disk=256 << 20,  # bytes, for each of /tmp and /dev/shm, and /work without a `folder`
 )
+
+
+@fronta.task("review", input=Text, timeout_s=900)
+async def review(ctx: fronta.Context, job: Text) -> dict[str, str]:
+    result = await ctx.execute(
+        ["/usr/bin/python3", "/opt/tools/review.py"],
+        sandbox=SANDBOX,  # None: an ordinary process with all rights of the worker
+        stdin=job.text,
+        folder="/srv/reviews",  # it works here, in a sandbox as /work; the files stay
+        env={"MODE": "strict"},
+        on_stdout=ctx.stream,  # an async function that gets the text while the program runs
+        timeout_s=600,  # besides the time limit of the task
+    )
+    return {"review": result.stdout.decode()}
+
+
+worker = fronta.Worker(client, [review], sandboxes=[SANDBOX])  # tries it at the start
 ```
 
-- **The host** needs `bwrap` (package `bubblewrap`) and unprivileged user namespaces; a container needs seccomp and
-  AppArmor rules that permit them. A worker tries each sandbox at its start and refuses to run if one does not work.
-- **The program** gets the JSON of the input on stdin, the private directory `/work`, and `FRONTA_TASK_ID`,
-  `FRONTA_ATTEMPT`, `FRONTA_WORKER_ID` and `FRONTA_SANDBOX_ID` in its environment.
-- **The result** is `{"exit_code", "stdout", "stderr", "truncated"}`. More output than `max_output` is thrown away and
-  `truncated` is true. With another exit code than 0, the same values are in `error`, and `message` says what the
-  sandbox has refused or stopped: `exit code 1; example.net:443 is not on the network list`. After a success, the
-  log of the worker says it.
-- **Its end:** after `max_seconds` or a cancel request, all its processes get SIGTERM, and SIGKILL after
-  `FRONTA_GRACE_S`. They also end with the worker. The place of the task is free only when all are gone.
+- **`sandbox` has no default**, so nobody forgets it. `None` is for programs that you trust.
+- **The result** has `exit_code`, `stdout` and `stderr` (bytes), `truncated`, `stopped_by` and `problems`. Of each
+  output it has the last `max_output` bytes (1 MiB). Nothing of it is stored: return or save what you need.
+- **A failure** raises `ProgramFailed`: an exit code other than 0, or a stop by a limit. `check=False` returns the result
+  instead. The message has the exit code, what the network list refused, and the last line of stderr; `error` of the task
+  has the end of both outputs. The exit code is 127 if there is no such program, and 128 + N after the signal N.
+- **`stopped_by`** is `"time"`, `"memory"`, `"cpu"` or `"processes"`.
+- **Its end.** All its processes are dead before `ctx.execute` returns or raises, also those in the background. They get
+  SIGTERM after `timeout_s`, after a cancel or time limit of the task and when the worker stops, and SIGKILL after
+  `FRONTA_KILL_TIMEOUT_S`, or `FRONTA_GRACE_S` if the task has to end. If the worker dies, they die with it.
+- **One at a time** for each task, so the [limits](#limits) count programs too. For more, add more tasks.
+- **Without a sandbox**, the program inherits the environment of the worker, with its secrets, and works on macOS too.
+  There, Fronta ends only its process group, and nothing ends it if the worker is killed.
+- The program sees `FRONTA_TASK_ID` and `FRONTA_ATTEMPT`. Other names that begin with `FRONTA_` are refused in `env`.
+- A user or a model wrote an argument? Give it on stdin, or after `--`: as an argument, `-x` is an option.
+
+### Sandbox
+
+The sandbox is [gVisor](https://gvisor.dev): each program gets a kernel of its own, which runs as an ordinary process and
+costs about 50 ms and 20 MB. It needs Linux 5.9 or later on x86-64 or ARM64, but no root, no service and no hardware
+virtualization, so it also works on a small virtual server. [Install](https://gvisor.dev/docs/user_guide/install/)
+`runsc`, or set `FRONTA_RUNSC_PATH`.
+
+The host must permit unprivileged user namespaces. Ubuntu 24.04 and later restrict them:
+`sysctl kernel.apparmor_restrict_unprivileged_userns=0`, or an AppArmor profile for `runsc`.
+
+**In a container**, the worker starts gVisor itself. It needs no access to Docker, no `privileged` and no capability, but
+two options, because Docker forbids namespaces:
+
+```yaml
+security_opt:
+  - no-new-privileges:true
+  - seccomp=./seccomp.json    # Docker's own list and 16 system calls more
+  - apparmor=unconfined
+cap_drop: [ALL]
+```
+
+The file and a complete example are in [`examples/agents`](examples/agents). Give such a worker its own container and a
+user that is not root.
+
+A worker with `sandboxes=[...]` tries each of them at its start, and does not start if one fails. Without the list, the
+first task finds out.
 
 ### Threat model
 
 The program may be hostile: its input can have taken it over, or a model wrote it. It must not reach a host
-that is not on the list, a private address, the database, or the files, environment and secrets of the worker, and it
-must not use more than its limits. The application that defines the task and the kernel are trusted.
+that is not on the list, a private address, the database, another program, or the files, environment and secrets of the
+worker, and it must not use more than its limits. The application that defines the task is trusted.
 
-- **Namespaces** for users, processes, files, network, IPC and host name. No nested ones, no capabilities.
-- **Files:** only `files`, read-only. A path of yours must exist and cannot be below `/work`, `/tmp`, `/dev` or
-  `/proc`. The program writes only to memory, never to the host.
-- **Environment:** PATH, HOME, LANG, `FRONTA_*`, the proxy and `env`, which cannot set `FRONTA_*`. The process list of
-  the host does not show the values.
-- **System calls** (x86-64 and ARM64): sockets only of the families UNIX, INET, INET6 and NETLINK; no `io_uring`, no
-  kernel keyring, no 32-bit programs.
+- **Kernel:** gVisor answers its system calls. The kernel of the host gets only the few that gVisor itself needs.
+- **Files:** `files`, read-only, and `folder`. A path of yours must exist and cannot be below `/work`, `/tmp`, `/dev`,
+  `/proc`, `/sys` or `/run`. `/work` and `/tmp` are in the memory and end with the program.
+- **Environment:** PATH, HOME (`/work`), LANG, `FRONTA_TASK_ID`, `FRONTA_ATTEMPT`, the proxy and `env`. The process list
+  of the host does not show the values.
+- **User:** root inside, without rights outside. The files in `folder` belong to the user of the worker.
 
 ### Network list
 
@@ -876,154 +936,97 @@ certificates of the host are readable.
 
 ### Limits of a sandbox
 
-| | Worker with its own cgroup | Otherwise |
-|---|---|---|
-| `memory` | the whole sandbox, with its files; no swap | the private memory of each process |
-| `cpu_seconds` | the whole sandbox | each process, rounded up to seconds |
-| `max_pids` | the whole sandbox | the whole sandbox, but no limit if the worker runs as root |
-| `disk` | the content of files; `memory` counts all of a file | only the content of files |
-| `max_seconds`, `max_output` | the whole sandbox | the whole sandbox |
+They count for all processes of the sandbox together. The worker looks about 20 times in a second and then kills it, so
+a program can use more for a moment: in a test it had 320 to 360 MB at a limit of 300 MB.
 
-The worker says at its start which column is true. It needs a cgroup v2 with the controllers `memory` and `pids`
-that belongs to it alone. With systemd:
+| | |
+|---|---|
+| `memory` | all memory of the sandbox, with its files in `/tmp`, `/dev/shm` and `/work`, and what gVisor needs for it (about 20 MB) |
+| `cpu_seconds` | the time on all cores together |
+| `max_processes` | about this many processes or threads that work at one time; more end the sandbox |
+| `disk` | the size of each directory in the memory: "No space left on device" |
 
-```ini
-[Service]
-ExecStart=/opt/app/.venv/bin/fronta worker tasks:worker
-Delegate=yes
-```
-
-In a terminal: `systemd-run --user --scope -p Delegate=yes fronta worker tasks:worker`.
-
-Without a cgroup, a process over `cpu_seconds` ends with the exit code 152. And `memory` then also counts memory
-that a program only reserves: Node.js with four or more worker threads ends with `Failed to reserve virtual memory
-for CodeRange` and needs a higher `memory` or None. Each thread counts with its stack, 8 MiB on every host.
+The memory of the whole worker is not limited by this. Give its container or service a limit, and use
+`FRONTA_CONCURRENCY` or a [limit](#limits) for the number of programs.
 
 ### What the sandbox does not do
 
-- **The kernel is shared.** A hole in the kernel opens the sandbox. For the code of strangers, put the worker into
-  a virtual machine.
+- **A hole in gVisor opens it**, with the rights of the worker. For more distance, put the worker into its own container
+  or on its own server, with a database that has only its tasks.
 - **A listed host gets what the program knows.** The proxy does not look into TLS. A CDN can pass requests on to
   other hosts, and a listed service can accept uploads. Do not give the program a secret that these may not have.
-- **Without a cgroup of its own, the limits are weak** against a hostile program: 256 processes can each use
-  `memory` and `cpu_seconds`, and shared memory counts nowhere. Millions of empty files take several GiB of the
-  kernel.
+- **`folder` has no size limit**, and the program can leave anything in it, also links to files of the host. They open
+  nothing for a program in a sandbox, but your own code follows them: check a path with `Path.resolve()` before you read it.
 - **`files` opens what is there**, also a UNIX socket. Do not list a home directory, `/run` or a path with secrets.
-- A flood of output or connections takes a part of one core of the worker, and up to 64 descriptors for each
-  sandbox. Disk and network traffic have no limit over time.
-- The program can see the id of the worker, which has the host name in it, the kernel version, the CPUs and the
-  memory of the host.
+- **Many small files are slow:** Git with 3,000 files took 2 to 3 s in place of 0.4 s.
+- Disk and network traffic have no limit over time. The program can see the CPUs of the host.
 
-## Machines for agents
+## Live output
 
-**Experimental.** A small Linux computer for each key, for example for each chat of an agent. It starts with the
-first command. It stops when nobody uses it, and its folder `/work` is there again at the next command, also months
-later. One application can use all three ways to run work:
-
-| | Function (`@fronta.task`) | [Process task](#sandboxed-processes) | Machine |
-|---|---|---|---|
-| For | your own code | a program that you do not trust | an agent that works with a shell |
-| Runs in | the worker | a `bwrap` sandbox on Linux, next to the worker | Docker, or a virtual machine at Cloudflare |
-| Starts | in a running worker | clean, for each task | once for each key; its commands build on each other |
-| Files | those of the worker | gone at the end | `/work` stays, also for months |
+`ctx.stream(text)` shows text to everybody who watches the task, in any process that reaches the database:
 
 ```python
-from fronta.machines.docker import DockerMachines
-
-machines = DockerMachines("my-agent-image", name="myapp")
-
-
-class Chat(BaseModel):
-    id: str  # a uuid4, never used again
+@fronta.task("tell", input=Text)
+async def tell(ctx: fronta.Context, job: Text) -> None:
+    for word in job.text.split():  # or the pieces that a model writes
+        await ctx.stream(word + " ")
 
 
-class Script(BaseModel):
-    chat_id: str
-    command: str
-
-
-# For slow commands. `running_per_key=1` and `limit_key=chat_id` run one at a time in each chat.
-@fronta.task("run_script", input=Script, limit="chat")
-async def run_script(ctx: fronta.Context, script: Script) -> dict[str, object]:
-    result = await machines.run(script.chat_id, script.command, timeout_s=1800)
-    return result._asdict()
-
-
-@fronta.task("delete_machine", input=Chat)
-async def delete_machine(ctx: fronta.Context, chat: Chat) -> None:
-    await machines.delete(chat.id)
-
-
-async def delete_chat(chat: Chat) -> None:
-    async with client.transaction() as tx:
-        await tx.conn.execute("DELETE FROM chats WHERE id = %s", (chat.id,))
-        await tx.enqueue(delete_machine, chat, retries=20)  # its files go when this has run
+async def send_to_browser(task_id: int, after: str | None = None) -> AsyncIterator[str]:
+    async for chunk in client.stream(task_id, after=after):
+        if chunk.restarted:
+            yield "event: restart\ndata:\n\n"  # clear the page
+        yield f"id: {chunk.position}\ndata: {json.dumps(chunk.text)}\n\n"
 ```
 
-The machines are independent of the queue. Your API process calls them directly, so that a short command does not
-wait and its output reaches the browser at once. A task calls them for slow commands, and for the delete.
+**It is for watching, not for keeping.** Save the final text in your own tables.
 
-| Call | What it does |
-|---|---|
-| `await machines.run(key, command, stdin=b"", timeout_s=120, max_output=1 << 20, on_output=None)` | Runs a shell command in `/work` as the user 1000. Returns `exit_code`, `output` (stdout and stderr) and `truncated`. `await on_output(text)` gets the output while it runs |
-| `await machines.read(key, path)`, `await machines.write(key, path, data)` | A file as `bytes`, at most 32 MiB. A write replaces the whole file or nothing |
-| `await machines.delete(key)` | Deletes the machine and its files. You can repeat it |
+- **`client.stream(id)`** gives all text until now, then the new text, and ends when the task has ended. New text comes
+  after about 0.3 s.
+- **After a lost connection**, `after=chunk.position` continues there, for example with the header `Last-Event-ID`.
+- **A new start** of the task writes from the beginning. The first chunk has `restarted=True`: forget the text before it.
+  If the new start writes nothing, this chunk comes too, with an empty text.
+- **A lot of text** does not harm the database. A worker writes about five times in a second, for all its tasks together:
+  at most 64 KiB for each task and 1 MiB in total. Of what is over this, it keeps the end. `chunk.skipped` says how
+  many bytes are missing before a chunk. `ctx.stream` pauses a task for 1 ms after each 64 KiB, so the other tasks go on.
+- **The database has only the newest `FRONTA_STREAM_CAP` bytes** of a task (1 MiB), and deletes them
+  `FRONTA_STREAM_RETENTION_S` after its end (one hour). On PostgreSQL, the table is `UNLOGGED`: it is empty after a crash of
+  the server.
+- `ctx.stream` never fails because of the database: without an answer, the text waits, up to the limits above. The end of
+  the task waits for the write of its last text: usually up to 0.2 s, never more than 2 s. If a worker is killed, its
+  last 0.2 s of text are lost.
+- Many readers in one process cost one small query about five times in a second.
 
-- **A key** has 1 to 100 letters, digits, `-` and `_`. **Never use one again for another chat**, else it finds the old
-  files until the delete has run. Row numbers can come back, so store a `uuid4` with the chat. Whoever can choose the
-  key can reach the files: take it from your own row, after you have checked its owner.
-- **Each command is a new shell.** `cd` and variables do not stay, files and programs in the background do. Outside of
-  `/work`, nothing is safe. A program in the background ends when the machine stops.
-- **Several commands can run at once** in one machine. If they must not, make them tasks with a
-  [limit](#limits) for each key.
-- **The end of a command:** exit code 124 after `timeout_s`, 137 if it was killed. If your call is cancelled, or
-  `on_output` raises, the command is stopped.
-- **`fronta.MachineError`** says that there is no result. The command can have run, so repeat only what does no harm.
-- **After a delete**, a command with the same key makes a new, empty machine. End the work of a chat before you delete it.
+## Agents
 
-### Docker
+An agent is a task like others, but it is slow, expensive, and works with text of strangers. These rules help:
 
-`DockerMachines(image, name="fronta", network=False, memory="1g", cpus=1, max_pids=512, idle_s=600, options=())`
+- **Its own worker**, with its own process and limits. If an agent blocks the event loop or takes the memory, the other
+  workers go on.
+- **Its commands never run in the worker.** Use `ctx.execute` with a sandbox, or a remote machine.
+- **Its keys stay outside of the sandbox.** Everything in a sandbox can be stolen by the text that the agent reads. Put a
+  small proxy that adds the key between the sandbox and the model.
+- **A person confirms what cannot be undone**: mails, payments, deletions. [How to wait for it](#a-person-with-a-time-limit).
 
-- For development and tests, it needs only the program `docker`. Each key is one container and one volume, both with the
-  name `{name}.{key}`. The user 1000 must own `/work` in the image. Start with the
-  [Dockerfile](cloudflare/Dockerfile) for Cloudflare: then both run the same.
-- `network=True` opens the whole network, also your private one. There is no list of hosts.
-- A container ends `idle_s` after the time limit of its last command. New settings and a new image count from its next
-  start.
-- **In production**, a normal container is a weak wall against hostile commands, because it shares the kernel. Take a
-  server that has nothing else, with Docker and [gVisor](https://gvisor.dev/docs/user_guide/install/), and set
-  `options=["--runtime=runsc"]` and `DOCKER_HOST=ssh://user@server` for your program. Each command is an SSH
-  connection: raise `MaxStartups` of its `sshd` (default 10). Whoever has the SSH key controls that server. The files
-  are only on its disk, without a limit for each key, so watch its space and make backups. A hostile command can keep
-  its own container running.
+**A finished agent**, like `claude` or `codex`: one message is one task and one program, and `folder` is the memory of the
+chat. `running_per_key=1` with `limit_key=chat_id` answers one message at a time in each chat.
+[`examples/agents`](examples/agents) has all parts: worker, container, proxy and live output.
 
-### Cloudflare
+**Your own loop:** do not put the whole turn into one long task. Make each call of the model and each tool a short task
+that saves its result and adds the next task in the same transaction:
 
-`CloudflareMachines(url, token)` needs `fronta[cloudflare]` and is opened with `async with`. Each key is a virtual
-machine with its own kernel, behind a small Worker in your account. It needs the plan Workers Paid. You pay for the
-memory while a machine runs, and for the CPU in use.
+```python
+@fronta.task("think", input=Turn, limit="model", retries=3, timeout_s=300)
+async def think(ctx: fronta.Context, turn: Turn) -> None:
+    answer = await ask_model(await load_messages(turn))
+    async with ctx.client.transaction() as tx:
+        if await save_message(tx.conn, turn, answer):  # False: an earlier attempt has saved it
+            for call in answer.tool_calls:
+                await tx.enqueue(run_tool, call)
+```
 
-1. Copy the folder [cloudflare](cloudflare/wrangler.jsonc) of this repository into your project. Set a name, the hosts that a
-   machine can reach, and the size in `wrangler.jsonc`, and your packages in `Dockerfile`.
-2. `npx wrangler r2 bucket create fronta-machines`
-3. `npx wrangler deploy`
-4. `npx wrangler secret put TOKEN` with a long random value, which your application also gets. Until then, the
-   Worker refuses all requests.
-
-- **Files:** `/work` is copied to your R2 bucket `SAVE_S` (30 s) after the last command, and again before the machine
-  stops, `IDLE_S` (10 min) after it. If Cloudflare loses the machine before, the changes since the last copy are lost.
-  During a copy, new commands wait and the programs in the background stand still.
-- **The bucket** keeps one copy for each key, without an end date. Do not change or expire it. Parts of an upload that
-  failed are deleted by R2 after 7 days, also after a `delete`.
-- **Network:** only HTTPS to the hosts in `HOSTS`. The Worker opens the TLS connection and checks the host name again.
-  `SSL_CERT_FILE` and similar variables give the programs its certificate. A host that accepts uploads is a way out for the
-  files of a chat.
-- **EU:** set `JURISDICTION` to `eu` and create the bucket with `--jurisdiction eu`, before the first use.
-- A command that writes 64 MiB more than `max_output` is killed.
-- **An update** with `npx wrangler deploy` does not stop machines. One with a running command can stay on the old version
-  until the command ends. A new image counts from the next start of a machine.
-- It uses functions that are in beta at Cloudflare.
+Then a deployment or a crash costs one step and not the turn, the limit counts each call of the model, and each step has
+its own retries.
 
 ## Server
 
@@ -1035,8 +1038,6 @@ extra (the table has all of them):
 | `fronta` | the client, the worker and the other commands |
 | `fronta[server]` or `fronta[dashboard]` | the server without `/mcp`; both are the same |
 | `fronta[mcp]` | the server with `/mcp` (streamable HTTP) |
-| `fronta[cloudflare]` | [machines at Cloudflare](#cloudflare) |
-| `fronta[bubblewrap]` | no packages; `bwrap` comes from the [operating system](#sandboxed-processes) |
 
 | | REST | MCP tool |
 |---|---|---|
@@ -1110,7 +1111,7 @@ the prefix. Wrong values are an error at the start. Times are in seconds, sizes 
 | `FRONTA_POOL_SIZE` | 4 | connections of a client for its calls, and as many again for open `transaction()` blocks |
 | `FRONTA_CONNECT_TIMEOUT_S` | 10 | for a connection |
 | `FRONTA_STATEMENT_TIMEOUT_S` | 30 | for a statement of Fronta; an answer can take the sum of both. On PostgreSQL it also limits each of your statements on a connection of Fronta (`tx.conn`, `run.conn`, `batch.conn`): `QueryCanceled`. On your own connection with `bind(conn)`, only your limit counts |
-| `FRONTA_ATTEMPT_TIMEOUT_S` | 3600 | for an attempt; `timeout_s` of the [definition](#definitions) or `Sandbox(max_seconds=)` replaces it |
+| `FRONTA_ATTEMPT_TIMEOUT_S` | 3600 | for an attempt; `timeout_s` of the [definition](#definitions) replaces it |
 | `FRONTA_BACKOFF_S` | 1 | before the first [retry](#retries-and-reasons), 0 to 3600 |
 | `FRONTA_GRACE_S` | 30 | time to end for a stopped attempt |
 | `FRONTA_KILL_TIMEOUT_S` | 5 | for each step of a hard stop |
@@ -1122,10 +1123,11 @@ the prefix. Wrong values are an error at the start. Times are in seconds, sizes 
 | `FRONTA_PURGE_INTERVAL_S`, `FRONTA_PURGE_BATCH` | 600, 1000 | how often, and rows in one step |
 | `FRONTA_PAYLOAD_CAP`, `FRONTA_RESULT_CAP`, `FRONTA_PROGRESS_CAP`, `FRONTA_ERROR_CAP` | 1 MiB, 1 MiB, 64 KiB, 64 KiB | [sizes](#inputs-and-results) |
 | `FRONTA_RUN_STATE_CAP` | 64 KiB | `run.state` |
+| `FRONTA_STREAM_CAP`, `FRONTA_STREAM_RETENTION_S` | 1 MiB, 3600 | the [live text](#live-output) of a task: how much stays, and how long after its end |
 | `FRONTA_LIST_PAGE_SIZE`, `FRONTA_LIST_PAGE_MAX` | 50, 200 | a page of a list of the server |
 | `FRONTA_SERVER_HOST`, `FRONTA_SERVER_PORT`, `FRONTA_SERVER_TOKEN` | 127.0.0.1, 8000, | the [server](#server) |
 | `FRONTA_SERVER_ALLOWED_HOSTS`, `FRONTA_SERVER_ALLOWED_ORIGINS` | | for `/mcp` behind a [proxy](#reverse-proxy) |
-| `FRONTA_BWRAP_PATH` | `bwrap` | the program for the sandbox |
+| `FRONTA_RUNSC_PATH` | `runsc` | gVisor, for the [sandbox](#sandbox) |
 | `LOG_LEVEL_OURS`, `LOG_LEVEL_LIBS` | INFO, WARNING | the log of the commands, for Fronta and for libraries |
 
 ## Database
@@ -1306,10 +1308,11 @@ the server logs for its clients could fill the socket of a claim while it holds 
 
 ## Security
 
-- **Database.** Inputs, results, progress and errors are in your database as JSON without encryption.
+- **Database.** Inputs, results, progress, live text and errors are in your database without encryption.
 - **Server.** A token, and only the local host by default: [access](#server).
-- **Sandbox.** It holds a hostile program as far as the shared kernel does:
+- **Sandbox.** It holds a hostile program as far as gVisor does:
   [what it does not do](#what-the-sandbox-does-not-do).
+- **Programs without a sandbox** have all rights of the worker.
 - **Functions** run in the worker with all its rights. They are trusted code.
 
 Report vulnerabilities privately to the maintainer named in `pyproject.toml`, not in a public issue.

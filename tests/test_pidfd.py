@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from fronta import sandbox
+from fronta import processes
 
 
 @pytest.mark.parametrize("native", [False, True])
@@ -24,17 +24,17 @@ def test_open_preserves_process_lookup_and_system_errors(monkeypatch, native, er
         ctypes.set_errno(error or 0)
         return -1 if error else 123
 
-    monkeypatch.setattr(sandbox, "_syscall", syscall)
+    monkeypatch.setattr(processes, "_syscall", syscall)
     if native:
         monkeypatch.setattr(os, "pidfd_open", open_native, raising=False)
     else:
         monkeypatch.delattr(os, "pidfd_open", raising=False)
     if error in (None, errno.ESRCH):
-        handle = sandbox.Pidfd.open(42)
+        handle = processes.Pidfd.open(42)
         assert (handle.fd if handle else None) == (123 if error is None else None)
     else:
         with pytest.raises(OSError, match=os.strerror(error)) as raised:
-            sandbox.Pidfd.open(42)
+            processes.Pidfd.open(42)
         assert raised.value.errno == error
 
 
@@ -49,12 +49,12 @@ def test_signal_preserves_process_lookup_and_system_errors(monkeypatch, native, 
         ctypes.set_errno(error or 0)
         return -1 if error else 0
 
-    monkeypatch.setattr(sandbox, "_syscall", syscall)
+    monkeypatch.setattr(processes, "_syscall", syscall)
     if native:
         monkeypatch.setattr(signal, "pidfd_send_signal", send_native, raising=False)
     else:
         monkeypatch.delattr(signal, "pidfd_send_signal", raising=False)
-    handle = sandbox.Pidfd(123)
+    handle = processes.Pidfd(123)
     if error in (None, errno.ESRCH):
         assert handle.send_signal(signal.SIGTERM) is (error is None)
     else:
@@ -77,7 +77,7 @@ async def test_real_process_signal_wait_and_close(monkeypatch, missing, close_wh
             monkeypatch.delattr(os, "pidfd_open", raising=False)
         if "signal" in missing:
             monkeypatch.delattr(signal, "pidfd_send_signal", raising=False)
-        handle = sandbox.Pidfd.open(proc.pid)
+        handle = processes.Pidfd.open(proc.pid)
         assert handle is not None
         assert not os.get_inheritable(handle.fd)
         assert await handle.wait_exit(0.01) is False

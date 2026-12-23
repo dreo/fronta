@@ -43,7 +43,6 @@ from fronta.model import (
     Applied,
     Claim,
     Completion,
-    Executor,
     Hint,
     LimitRow,
     PauseRow,
@@ -59,14 +58,22 @@ from fronta.model import (
 from fronta.pace import Pace
 from fronta.postgres_runs import PostgresRuns
 from fronta.silence import GIVE_UP_LIMIT_S, Connection
-from fronta.store import key_in_use
+from fronta.store import STREAM_ROWS, STREAM_TASKS, key_in_use, stream_news
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
     from uuid import UUID
 
     from fronta.config import Settings
-    from fronta.model import NewLimit, NewTask, TaskFilter, TaskTypeSpec
+    from fronta.model import (
+        NewLimit,
+        NewTask,
+        StreamNews,
+        StreamPart,
+        StreamPlace,
+        TaskFilter,
+        TaskTypeSpec,
+    )
 
 log = logging.getLogger(__name__)
 
@@ -74,7 +81,7 @@ type Conn = psycopg.AsyncConnection[Any]
 """Any connection. SQL that runs on a caller's connection must set its own row factory; Fronta's
 own connections return tuples."""
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 """Raise it with every change of the tables or functions. Clients require exactly it."""
 
 _OTHER_SCHEMA = (
@@ -117,7 +124,7 @@ _SUMMARY_COLUMNS = (
 )  # fmt: skip
 
 _TASK_TYPE_COLUMNS = (
-    "name", "executor", "input_schema", "output_schema", "tags", "limit_name", "retries",
+    "name", "input_schema", "output_schema", "tags", "limit_name", "retries",
     "paused", "fingerprint", "updated_at",
 )  # fmt: skip
 
@@ -399,6 +406,47 @@ WITH deleted AS (
 SELECT subscription, count(*) FROM deleted GROUP BY subscription
 """)
 
+# The row comparison covers earlier runs and old text in one range of the primary key.
+_WRITE_STREAM = sql.SQL("""
+WITH parts AS MATERIALIZED (
+    SELECT p.*, (extract(epoch FROM t.started_at) * 1000000)::bigint AS run
+    FROM unnest(%s::bigint[], %s::uuid[], %s::bigint[], %s::text[], %s::bigint[])
+        AS p(task_id, token, start, text, keep_from)
+    JOIN fronta.tasks t ON t.id = p.task_id AND t.token = p.token
+), old AS (
+    DELETE FROM fronta.stream s USING parts p
+    WHERE s.task_id = p.task_id AND (s.run, s.start) < (p.run, p.keep_from)
+)
+INSERT INTO fronta.stream (task_id, run, start, text)
+SELECT task_id, run, start, text FROM parts ON CONFLICT DO NOTHING
+""")
+
+# One snapshot for the text and the state: an ended task has no more text than this. A task that has
+# started has only the text since then: `last.same` says if the reader has seen some of it.
+_READ_STREAMS = sql.SQL("""
+SELECT r.n, t.id IS NOT NULL, coalesce(t.state IN ('succeeded', 'failed', 'cancelled'), false),
+    last.run, s.run, s.start, s.text
+FROM unnest(%s::bigint[], %s::bigint[], %s::bigint[]) WITH ORDINALITY AS r(task_id, run, ending, n)
+LEFT JOIN fronta.tasks t ON t.id = r.task_id
+CROSS JOIN LATERAL (
+    SELECT coalesce((extract(epoch FROM t.started_at) * 1000000)::bigint, 0) AS run) started
+CROSS JOIN LATERAL (SELECT started.run, started.run IN (0, r.run) AS same) last
+LEFT JOIN LATERAL (
+    SELECT s.run, s.start, s.text FROM fronta.stream s
+    WHERE s.task_id = r.task_id AND last.run IN (0, s.run) AND (s.run, s.start) >= (
+        CASE WHEN last.same THEN r.run ELSE last.run END,
+        CASE WHEN last.same THEN r.ending ELSE 0 END)
+    ORDER BY s.run, s.start LIMIT %s) s ON true
+ORDER BY r.n, s.run, s.start
+""")
+
+_PURGE_STREAMS = sql.SQL("""
+DELETE FROM fronta.stream WHERE task_id IN (
+    SELECT s.task_id FROM (SELECT DISTINCT task_id FROM fronta.stream) s
+    LEFT JOIN fronta.tasks t ON t.id = s.task_id
+    WHERE t.id IS NULL OR t.finished_at < now() - make_interval(secs => %s) LIMIT %s)
+""")
+
 _REGISTER = sql.SQL("""
 INSERT INTO fronta.subscriptions (name, states, types, backfill)
 VALUES (%(name)s, %(states)s, %(types)s, CASE WHEN %(backfill)s THEN jsonb_build_object(
@@ -576,7 +624,7 @@ def _summary(rec: dict[str, Any]) -> TaskSummary:
 
 
 def _task_type(rec: dict[str, Any]) -> TaskTypeRow:
-    return TaskTypeRow(**{**rec, "executor": Executor(rec["executor"])})
+    return TaskTypeRow(**rec)
 
 
 def _shared_params(task: NewTask) -> dict[str, Any]:
@@ -1226,7 +1274,6 @@ class PostgresStore(PostgresRuns):
             types = [
                 {
                     "name": s.name,
-                    "executor": s.executor.value,
                     "input_schema": s.input_schema,
                     "output_schema": s.output_schema,
                     "tags": s.tags,
@@ -1303,6 +1350,19 @@ class PostgresStore(PostgresRuns):
     async def purge_events(self, conn: Conn, retention_s: float, batch: int) -> dict[str, int]:
         cur = await conn.execute(_PURGE_EVENTS, {"retention_s": retention_s, "batch": batch})
         return dict(await cur.fetchall())
+
+    # ------------------------------------------------------------------ streams
+
+    async def write_stream(self, conn: Conn, parts: list[StreamPart]) -> None:
+        await conn.execute(_WRITE_STREAM, [list(column) for column in zip(*parts, strict=True)])
+
+    async def read_streams(self, conn: Conn, places: list[StreamPlace]) -> list[StreamNews]:
+        columns = [list(column) for column in zip(*places, strict=True)]
+        rows = await (await conn.execute(_READ_STREAMS, [*columns, STREAM_ROWS])).fetchall()
+        return stream_news(len(places), rows)
+
+    async def purge_streams(self, conn: Conn, retention_s: float) -> int:
+        return (await conn.execute(_PURGE_STREAMS, (retention_s, STREAM_TASKS))).rowcount
 
     # ------------------------------------------------------------------ feeds
 

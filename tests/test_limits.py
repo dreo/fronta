@@ -500,8 +500,8 @@ async def test_each_claim_uses_a_start_of_the_rate(client, conn, monkeypatch):
         return done
 
     monkeypatch.setattr(client.store, "claim", claim)
-    ends = time.monotonic() + 3
-    while time.monotonic() < ends:
+    began = time.monotonic()
+    while (age := time.monotonic() - began) < 3 or (len(answers.given) <= 40 and age < 30):
         worker = Worker(client, [limited_task], workflows=[answers])
         assert await asyncio.wait_for(worker.run(), 10) == 0
     for first, (begin, _, _) in enumerate(claims):

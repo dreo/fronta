@@ -1,4 +1,4 @@
-"""Task definitions: the `task` / `process_task` decorators and what a handler receives.
+"""Task definitions: the `task` decorator and what a handler receives.
 
 Stored inputs are the model's JSON-mode dump by alias (the shape the published validation schema
 describes and the server stores), made round-trippable (`round_trip=True`, so `Json[T]` fields
@@ -21,14 +21,15 @@ from typing_extensions import TypeVar
 
 from fronta import codec
 from fronta.errors import InvalidInput, PayloadTooLarge
-from fronta.model import Executor, Sandbox, TaskTypeSpec, check_name, check_retries
+from fronta.model import TaskTypeSpec, check_name, check_retries
 
 if TYPE_CHECKING:
     import asyncio
     import logging
+    import os
 
     from fronta.client import Client
-    from fronta.model import JSON
+    from fronta.model import JSON, ProgramResult, Sandbox
 
 
 # The defaults permit `fronta.Context`, `list[fronta.TaskDefinition]` and a `Worker` without a
@@ -53,6 +54,39 @@ class Context(Protocol[StateT]):
     async def progress(self, value: JSON) -> None:
         """Store progress (any JSON value up to the progress cap; over-cap raises)."""
 
+    async def stream(self, text: str) -> None:
+        """Show this text to all who read `client.stream(task_id)`. It does not wait for them.
+
+        For watching, not for keeping: only the newest `stream_cap` bytes stay, and they go soon
+        after the end of the task. Store what you need in your own tables.
+        """
+
+    async def execute(  # noqa: PLR0913  # one keyword for each option of a program
+        self,
+        argv: Sequence[str],
+        *,
+        sandbox: Sandbox | None,
+        stdin: str | bytes = b"",
+        folder: str | os.PathLike[str] | None = None,
+        env: Mapping[str, str] | None = None,
+        on_stdout: Callable[[str], Awaitable[None]] | None = None,
+        on_stderr: Callable[[str], Awaitable[None]] | None = None,
+        timeout_s: float | None = None,
+        max_output: int = 1 << 20,
+        check: bool = True,
+    ) -> ProgramResult:
+        """Run a program and wait for its end. None of its processes outlives this call.
+
+        `sandbox=None` runs it like any child process of the worker, with the rights of the worker.
+        In a sandbox, `folder` is `/work`; its files stay. Without a sandbox, it is the working
+        directory. `on_stdout` and `on_stderr` get the output while it comes, for example
+        `on_stdout=ctx.stream`. The result has the last `max_output` bytes of each.
+
+        Raises `ProgramFailed` for an exit code other than 0 and after a stop by a limit, except
+        with `check=False`. A stop (`timeout_s`, a cancel of the task, the end of the worker) is
+        SIGTERM first and SIGKILL later. A task runs one program at a time.
+        """
+
 
 type Handler[InputT: BaseModel, OutputT] = Callable[[Context[Any], InputT], Awaitable[OutputT]]
 
@@ -72,9 +106,7 @@ def load_input[M: BaseModel](model: type[M], text: str) -> M:
 
 
 class TaskDefinition(Generic[InputT, OutputT]):
-    """An asyncio task type: name, models, limits and the handler."""
-
-    executor = Executor.ASYNCIO
+    """A task type: name, models, limits and the handler."""
 
     def __init__(  # noqa: PLR0913  # one keyword per field
         self,
@@ -82,7 +114,7 @@ class TaskDefinition(Generic[InputT, OutputT]):
         *,
         input_model: type[InputT],
         output_model: type[BaseModel] | None,
-        handler: Handler[InputT, OutputT] | None,
+        handler: Handler[InputT, OutputT],
         limit: str | None,
         tags: Sequence[str],
         retries: int = 0,
@@ -116,7 +148,6 @@ class TaskDefinition(Generic[InputT, OutputT]):
     def spec(self) -> TaskTypeSpec:
         return TaskTypeSpec(
             name=self.name,
-            executor=self.executor,
             input_schema=self.input_model.model_json_schema(mode="validation"),
             output_schema=(
                 None
@@ -156,46 +187,10 @@ class TaskDefinition(Generic[InputT, OutputT]):
         return text
 
 
-class ProcessTaskDefinition(TaskDefinition[InputT, dict[str, Any]]):
-    """A sandboxed executable: input on stdin, result `{exit_code, stdout, stderr, truncated}`."""
-
-    executor = Executor.PROCESS
-
-    def __init__(  # noqa: PLR0913  # one keyword per field
-        self,
-        name: str,
-        *,
-        argv: tuple[str, ...],
-        input_model: type[InputT],
-        sandbox: Sandbox,
-        limit: str | None,
-        tags: Sequence[str],
-        retries: int = 0,
-    ) -> None:
-        if not argv:
-            msg = "argv must not be empty"
-            raise ValueError(msg)
-        super().__init__(
-            name,
-            input_model=input_model,
-            output_model=None,
-            handler=None,
-            limit=limit,
-            tags=tags,
-            retries=retries,
-            timeout_s=sandbox.max_seconds,
-        )
-        self.argv = argv
-        self.sandbox = sandbox
-
-
 def check_definition(task: object) -> None:
     """Raise a clear error for something else, like the name of a task or its function."""
     if not isinstance(task, TaskDefinition):
-        msg = (
-            "a task is the object that `@fronta.task` or `fronta.process_task` returns, got"
-            f" {task!r}"
-        )
+        msg = f"a task is the object that `@fronta.task` returns, got {task!r}"
         raise TypeError(msg)
 
 
@@ -229,7 +224,7 @@ def task[InputT: BaseModel, OutputT](  # noqa: PLR0913  # one keyword per field
     retries: int = 0,
     timeout_s: float | None = None,
 ) -> Callable[[Handler[InputT, OutputT]], TaskDefinition[InputT, OutputT]]:
-    """Declare an asyncio task type. Decorates `async def handler(ctx, input) -> output`.
+    """Declare a task type. Decorates `async def handler(ctx, input) -> output`.
 
     `limit` names a limit that `Client.set_limit` sets; until then the tasks wait. Several types can
     share one limit. `Client.pause` can stop all types that have one of these `tags`.
@@ -257,31 +252,3 @@ def task[InputT: BaseModel, OutputT](  # noqa: PLR0913  # one keyword per field
         )
 
     return decorate
-
-
-def process_task[InputT: BaseModel](  # noqa: PLR0913  # one keyword per field
-    name: str,
-    argv: tuple[str, ...] | list[str],
-    *,
-    input: type[InputT],
-    sandbox: Sandbox | None = None,
-    limit: str | None = None,
-    tags: Sequence[str] = (),
-    retries: int = 0,
-) -> ProcessTaskDefinition[InputT]:
-    """Declare a sandboxed process task type. `argv[0]` is resolved inside the sandbox.
-
-    The time limit of an attempt is `Sandbox.max_seconds`.
-    """
-    if isinstance(argv, (str, bytes)):
-        msg = f"argv must be a list with one text for each argument, got the single text {argv!r}"
-        raise InvalidInput(msg)
-    return ProcessTaskDefinition(
-        name,
-        argv=tuple(argv),
-        input_model=input,
-        sandbox=sandbox or Sandbox(),
-        limit=limit,
-        tags=tags,
-        retries=retries,
-    )
